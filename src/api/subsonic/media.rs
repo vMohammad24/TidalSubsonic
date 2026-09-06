@@ -348,7 +348,7 @@ pub async fn download(
 					"flac"
 				};
 
-				let stream = build_dash_segment_stream(manifest.urls, client, 15);
+				let stream = build_dash_segment_stream(manifest.urls, client, 3);
 
 				return HttpResponse::Ok()
 					.content_type(content_type)
