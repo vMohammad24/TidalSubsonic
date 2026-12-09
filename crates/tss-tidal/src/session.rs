@@ -1,10 +1,10 @@
+use crate::observability::{NoopTidalObserver, TidalObserver};
 use crate::tidal::{
 	config,
 	error::TidalError,
 	models::{AudioMode, Quality, VideoQuality},
 };
 use crate::util::http_client;
-use crate::observability::{NoopTidalObserver, TidalObserver};
 use chrono::Utc;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -302,11 +302,8 @@ impl Session {
 	) -> Result<T, TidalError> {
 		let api_version_label = api_version.as_label();
 		let method_label = method_label(&method);
-		let observation = RequestObservation::new(
-			Arc::clone(&self.observer),
-			api_version_label,
-			method_label,
-		);
+		let observation =
+			RequestObservation::new(Arc::clone(&self.observer), api_version_label, method_label);
 		let result = self
 			.request_full_inner(method, path, query, form, json, api_version)
 			.await;

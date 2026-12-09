@@ -1,6 +1,8 @@
 use actix_web::{HttpRequest, HttpResponse, web};
-use prometheus::{HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
 use prometheus::{Encoder, TextEncoder};
+use prometheus::{
+	HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+};
 use tss_tidal::observability::TidalObserver;
 use tss_tidal::session::Session;
 
@@ -54,7 +56,10 @@ impl Metrics {
 			"Tidal user clients currently loaded in memory",
 		)?;
 		let tidal_requests = IntCounterVec::new(
-			Opts::new("tss_tidal_requests_total", "Logical Tidal API requests by outcome"),
+			Opts::new(
+				"tss_tidal_requests_total",
+				"Logical Tidal API requests by outcome",
+			),
 			&["api_version", "method", "outcome"],
 		)?;
 		let tidal_request_duration = HistogramVec::new(
@@ -65,7 +70,10 @@ impl Metrics {
 			&["api_version", "method"],
 		)?;
 		let tidal_errors = IntCounterVec::new(
-			Opts::new("tss_tidal_errors_total", "Tidal API request errors by category"),
+			Opts::new(
+				"tss_tidal_errors_total",
+				"Tidal API request errors by category",
+			),
 			&["api_version", "error"],
 		)?;
 		let tidal_requests_in_flight = IntGaugeVec::new(
@@ -112,7 +120,10 @@ impl Metrics {
 			&["cache"],
 		)?;
 		let cache_evictions = IntCounterVec::new(
-			Opts::new("tss_cache_evictions_total", "Cache removals by cache and cause"),
+			Opts::new(
+				"tss_cache_evictions_total",
+				"Cache removals by cache and cause",
+			),
 			&["cache", "cause"],
 		)?;
 
@@ -134,10 +145,12 @@ impl Metrics {
 		);
 		#[cfg(target_os = "linux")]
 		if enabled {
-			registry.register(Box::new(prometheus::process_collector::ProcessCollector::new(
-				std::process::id() as prometheus::process_collector::pid_t,
-				"",
-			)))?;
+			registry.register(Box::new(
+				prometheus::process_collector::ProcessCollector::new(
+					std::process::id() as prometheus::process_collector::pid_t,
+					"",
+				),
+			))?;
 		}
 
 		Ok(Self {
@@ -165,9 +178,7 @@ impl Metrics {
 			self.playback_active_streams.inc();
 			self.playback_active_streams.clone()
 		});
-		ActivePlaybackStream {
-			gauge,
-		}
+		ActivePlaybackStream { gauge }
 	}
 
 	pub fn observe_tidal_session(&self, session: Session) -> Session {
@@ -191,16 +202,10 @@ impl Metrics {
 		if !self.enabled {
 			return;
 		}
-		self.playback_requests
-			.with_label_values(&[outcome])
-			.inc();
+		self.playback_requests.with_label_values(&[outcome]).inc();
 	}
 
-	pub fn record_playback_started(
-		&self,
-		delivery: &'static str,
-		started_at: std::time::Instant,
-	) {
+	pub fn record_playback_started(&self, delivery: &'static str, started_at: std::time::Instant) {
 		if !self.enabled {
 			return;
 		}
@@ -333,9 +338,7 @@ pub async fn endpoint(req: HttpRequest, metrics: web::Data<Metrics>) -> HttpResp
 		return HttpResponse::NotFound().finish();
 	}
 
-	let is_localhost = req
-		.peer_addr()
-		.is_some_and(|addr| addr.ip().is_loopback());
+	let is_localhost = req.peer_addr().is_some_and(|addr| addr.ip().is_loopback());
 	if !is_localhost {
 		return HttpResponse::Forbidden().finish();
 	}
@@ -384,7 +387,10 @@ mod tests {
 		.await;
 		let request = test::TestRequest::get()
 			.uri("/metrics")
-			.peer_addr(SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 1234))
+			.peer_addr(SocketAddr::new(
+				IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+				1234,
+			))
 			.to_request();
 
 		let response = test::call_service(&app, request).await;
@@ -401,7 +407,10 @@ mod tests {
 		.await;
 		let request = test::TestRequest::get()
 			.uri("/metrics")
-			.peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 1234))
+			.peer_addr(SocketAddr::new(
+				IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+				1234,
+			))
 			.to_request();
 
 		let response = test::call_service(&app, request).await;

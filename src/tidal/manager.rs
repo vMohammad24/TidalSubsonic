@@ -195,10 +195,9 @@ impl TidalClientManager {
 			..Default::default()
 		};
 
-		let mut session = self.metrics.observe_tidal_session(Session::new(
-			options,
-			Some(self.token_update_tx.clone()),
-		));
+		let mut session = self
+			.metrics
+			.observe_tidal_session(Session::new(options, Some(self.token_update_tx.clone())));
 		if let Ok(id) = tidal_user_id.parse::<i64>() {
 			session.user_id = Some(id);
 		}
