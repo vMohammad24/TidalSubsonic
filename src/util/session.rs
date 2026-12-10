@@ -54,7 +54,7 @@ pub async fn get_users_info(tidal_user_id: &str, db: &DbManager) -> Vec<UserInfo
 	let rows = sqlx::query!(
 		r#"
 		SELECT
-			u.username,
+			u.username as "username!",
 			u.use_playlists as "use_playlists!",
 			u.use_favorites as "use_favorites!",
 			u.use_event_batch as "use_event_batch!",

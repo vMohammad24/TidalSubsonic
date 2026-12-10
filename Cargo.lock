@@ -3317,6 +3317,7 @@ name = "tss-tidal"
 version = "0.1.0"
 dependencies = [
  "actix-web",
+ "base64 0.23.1",
  "chrono",
  "dotenvy",
  "moka",
@@ -3326,6 +3327,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

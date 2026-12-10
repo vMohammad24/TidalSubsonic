@@ -21,6 +21,8 @@ struct UserResponse {
 	use_playlists: bool,
 	#[serde(rename = "useFavorites")]
 	use_favorites: bool,
+	#[serde(rename = "useEventBatch")]
+	use_event_batch: bool,
 	scrobbles: i64,
 }
 
@@ -58,6 +60,7 @@ async fn get_users(req: HttpRequest, manager: web::Data<TidalClientManager>) -> 
 			lastfm_username: u.lastfm_username,
 			use_playlists: u.use_playlists,
 			use_favorites: u.use_favorites,
+			use_event_batch: u.use_event_batch,
 			scrobbles: u.scrobbles,
 		})
 		.collect();
@@ -166,7 +169,7 @@ async fn update_features(
 		);
 	}
 
-	let (_, _, mut use_playlists, mut use_favorites, use_event_batch) =
+	let (_, _, mut use_playlists, mut use_favorites, mut use_event_batch) =
 		match manager.db.get_user_details(username).await {
 			Ok(Some(d)) => d,
 			_ => {
@@ -180,6 +183,8 @@ async fn update_features(
 		use_playlists = enabled;
 	} else if feature == "useFavorites" {
 		use_favorites = enabled;
+	} else if feature == "useEventBatch" {
+		use_event_batch = enabled;
 	} else {
 		return HttpResponse::BadRequest()
 			.json(serde_json::json!({ "error": "Invalid feature flag" }));

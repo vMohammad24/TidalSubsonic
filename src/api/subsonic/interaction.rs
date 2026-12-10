@@ -2,10 +2,12 @@ use crate::api::lastfm::{LASTFM_CLIENT, ScrobbleTrack};
 use crate::api::subsonic::models::{PlayQueue, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::{DbManager, PlayQueue as DbPlayQueue};
+use crate::tidal::event_batch::PlaybackEvent;
 use actix_web::{Responder, web};
 use serde::Deserialize;
 use serde_qs::actix::QsQuery;
 use std::collections::HashMap;
+use tracing::Instrument;
 
 #[derive(Deserialize)]
 pub struct SetRatingQuery {
@@ -87,6 +89,7 @@ pub async fn scrobble(
 		}
 	} else {
 		let mut scrobbles = Vec::with_capacity(ids.len().min(50));
+		let mut event_batch = Vec::new();
 		for (i, id_str) in ids.iter().enumerate() {
 			if scrobbles.len() >= 50 {
 				break;
@@ -105,6 +108,29 @@ pub async fn scrobble(
 					.record_scrobble(&subsonic_ctx.user, id_str, played_at, true)
 					.await;
 
+				if subsonic_ctx.use_event_batch && track.id > 0 {
+					let duration_secs = track.duration.max(0);
+					let end_ts_ms = (played_at.timestamp_millis() + duration_secs * 1000)
+						.min(chrono::Utc::now().timestamp_millis());
+					let quality = track
+						.audio_quality
+						.clone()
+						.unwrap_or_else(|| "LOSSLESS".to_string());
+					let audio_mode = track
+						.audio_modes
+						.as_ref()
+						.and_then(|modes| modes.first().cloned())
+						.unwrap_or_else(|| "STEREO".to_string());
+
+					event_batch.push(PlaybackEvent {
+						track_id: track.id,
+						duration_secs,
+						end_ts_ms,
+						quality,
+						audio_mode,
+					});
+				}
+
 				scrobbles.push(ScrobbleTrack {
 					track: track.title,
 					artist: track.artist.name,
@@ -113,6 +139,17 @@ pub async fn scrobble(
 					timestamp,
 				});
 			}
+		}
+
+		if !event_batch.is_empty() {
+			let api = api.clone();
+			let span = tracing::Span::current();
+			tokio::spawn(
+				async move {
+					let _ = api.send_event_batch(&event_batch).await;
+				}
+				.instrument(span),
+			);
 		}
 
 		if !scrobbles.is_empty()

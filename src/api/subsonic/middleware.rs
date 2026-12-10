@@ -36,6 +36,7 @@ pub struct SubsonicContext {
 	pub tidal_api: TidalApi,
 	pub use_playlists: bool,
 	pub use_favorites: bool,
+	pub use_event_batch: bool,
 	pub visibility: crate::api::subsonic::visibility::VisibilityPolicy,
 }
 
@@ -161,14 +162,16 @@ where
 						let mut authenticated = false;
 						let mut use_playlists = true;
 						let mut use_favorites = true;
+						let mut use_event_batch = false;
 
 						if let Some(ref db) = (db)
-							&& let Ok(Some((_, enc_password, up, uf, _))) =
+							&& let Ok(Some((_, enc_password, up, uf, ueb))) =
 								db.get_user_details(&username).await
 							&& let Ok(plain_password) = crypto::decrypt_string(&enc_password)
 						{
 							use_playlists = up;
 							use_favorites = uf;
+							use_event_batch = ueb;
 							if let (Some(t), Some(s)) = (&t, &s) {
 								let token_expected = format!(
 									"{:x}",
@@ -257,6 +260,7 @@ where
 							tidal_api,
 							use_playlists,
 							use_favorites,
+							use_event_batch,
 							visibility,
 						});
 						record_auth_attempt(metrics.as_ref(), "success");

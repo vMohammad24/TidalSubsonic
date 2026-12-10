@@ -1102,6 +1102,13 @@ impl TidalApi {
 			Response::Object { items } => items,
 		})
 	}
+
+	pub async fn send_event_batch(
+		&self,
+		events: &[crate::tidal::event_batch::PlaybackEvent],
+	) -> Result<(), TidalError> {
+		self.session.send_event_batch(events).await
+	}
 }
 
 #[cfg(test)]

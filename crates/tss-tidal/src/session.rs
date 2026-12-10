@@ -2,6 +2,10 @@ use crate::observability::{NoopTidalObserver, TidalObserver};
 use crate::tidal::{
 	config,
 	error::TidalError,
+	event_batch::{
+		self, CachedDeviceMetadata, ClientsResponse, DEVICE_METADATA_CACHE, DeviceMetadata,
+		EVENT_BATCH_URL, MAX_EVENTS_PER_BATCH, PlaybackEvent, TokenClaims,
+	},
 	models::{AudioMode, Quality, VideoQuality},
 };
 use crate::util::http_client;
@@ -571,6 +575,142 @@ impl Session {
 		}
 
 		Ok(token_resp)
+	}
+
+	async fn resolve_device_metadata(&self, claims: &TokenClaims) -> DeviceMetadata {
+		let Some(user_id) = self
+			.user_id
+			.or_else(|| claims.uid.and_then(|u| i64::try_from(u).ok()))
+		else {
+			return DeviceMetadata::default();
+		};
+
+		let cache_key = (user_id, claims.cid);
+		if let Some(cached) = DEVICE_METADATA_CACHE.get(&cache_key).await {
+			return cached.metadata;
+		}
+
+		let path = format!("/users/{user_id}/clients");
+		let entry = match self
+			.request::<ClientsResponse>(Method::GET, &path, None, None, ApiVersion::V1)
+			.await
+		{
+			Ok(resp) => CachedDeviceMetadata {
+				metadata: event_batch::device_metadata_from_clients(&resp.into_vec(), claims.cid),
+				from_api: true,
+			},
+			Err(_) => CachedDeviceMetadata {
+				metadata: DeviceMetadata::default(),
+				from_api: false,
+			},
+		};
+
+		let metadata = entry.metadata.clone();
+		DEVICE_METADATA_CACHE.insert(cache_key, entry).await;
+		metadata
+	}
+
+	fn current_access_token(&self) -> Result<String, TidalError> {
+		let opts = self.options.read().unwrap_or_else(|e| e.into_inner());
+		opts.access_token.clone().ok_or_else(|| {
+			TidalError::Authentication("OAuth token required for event batch.".to_string())
+		})
+	}
+
+	pub async fn send_event_batch(&self, events: &[PlaybackEvent]) -> Result<(), TidalError> {
+		if events.is_empty() {
+			return Ok(());
+		}
+
+		let mut last_device = DeviceMetadata::default();
+		let mut last_status = 0u16;
+		let result: Result<(), TidalError> = async {
+			let mut access_token = self.current_access_token()?;
+			let mut claims = event_batch::extract_token_claims(&access_token);
+			let mut device = self.resolve_device_metadata(&claims).await;
+			last_device = device.clone();
+
+			for chunk in events.chunks(MAX_EVENTS_PER_BATCH) {
+				let mut refreshed = false;
+				loop {
+					let form = event_batch::build_batch_form(
+						chunk,
+						*config::CLIENT_ID,
+						&access_token,
+						&claims,
+						Utc::now().timestamp_millis(),
+						&device,
+					);
+
+					let response = tokio::time::timeout(
+						std::time::Duration::from_secs(15),
+						self.client
+							.post(EVENT_BATCH_URL)
+							.header("Authorization", format!("Bearer {access_token}"))
+							.form(&form)
+							.send(),
+					)
+					.await
+					.map_err(|_| {
+						TidalError::Unexpected("Event batch request timed out".into())
+					})??;
+
+					let status = response.status();
+					last_status = status.as_u16();
+					let body = response.text().await.unwrap_or_default();
+
+					if status == reqwest::StatusCode::UNAUTHORIZED
+						|| status == reqwest::StatusCode::FORBIDDEN
+					{
+						if !refreshed {
+							refreshed = true;
+							let _ = self.refresh_access_token().await?;
+							access_token = self.current_access_token()?;
+							claims = event_batch::extract_token_claims(&access_token);
+							device = self.resolve_device_metadata(&claims).await;
+							last_device = device.clone();
+							continue;
+						}
+						return Err(TidalError::Authentication(format!(
+							"Event batch auth failed with status {last_status}"
+						)));
+					}
+
+					if !status.is_success() || body.contains("<BatchResultErrorEntry") {
+						return Err(TidalError::ApiError(last_status, body));
+					}
+
+					break;
+				}
+			}
+
+			Ok(())
+		}
+		.await;
+
+		match &result {
+			Ok(()) => {
+				tracing::debug!(
+					count = events.len(),
+					status = last_status,
+					device_model = %last_device.model,
+					device_vendor = %last_device.vendor,
+					"Tidal event batch succeeded"
+				);
+			}
+			Err(error) => {
+				tracing::warn!(
+					count = events.len(),
+					status = last_status,
+					device_model = %last_device.model,
+					device_vendor = %last_device.vendor,
+					%error,
+					"Tidal event batch failed"
+				);
+			}
+		}
+
+		result
 	}
 }
 
