@@ -1,8 +1,6 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <title>Tidal Subsonic</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+{% extends "base.html" %}
+
+{% block head %}
     <script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.10/dist/htmx.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" crossorigin="anonymous"></script>
     <script>
         document.addEventListener('htmx:afterSwap', function(evt) {
@@ -11,144 +9,15 @@
             }
         });
 
-        function setupNotificationTimeout() {
-            const notification = document.querySelector('#notification .notification.success');
-            if (notification) {
-                setTimeout(() => {
-                    notification.classList.add('fade-out');
-                    setTimeout(() => {
-                        notification.innerHTML = '';
-                        notification.className = 'notification';
-                        notification.style.opacity = '1';
-                    }, 500);
-                }, 5000);
-            }
-        }
-
-        document.addEventListener('DOMContentLoaded', setupNotificationTimeout);
-
         document.addEventListener('copyToClipboard', function(evt) {
             if (evt.detail.value) {
                 navigator.clipboard.writeText(evt.detail.value);
             }
         });
     </script>
-    <style>
-        :root {
-            --bg-color: #121212;
-            --card-bg: #1e1e1e;
-            --text-color: #e0e0e0;
-            --accent-color: #7f5af0;
-            --error-color: #ff4d4f;
-            --success-color: #52c41a;
-            --separator: rgba(255, 255, 255, 0.1);
-            --radius: 8px;
-        }
+{% endblock %}
 
-        * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-        }
-
-        body {
-            background-color: var(--bg-color);
-            color: var(--text-color);
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-            line-height: 1.6;
-            padding: 2rem;
-            max-width: 1000px;
-            margin: 0 auto;
-        }
-
-        h1, h2 {
-            margin-bottom: 1rem;
-            color: white;
-        }
-
-        h1 {
-            font-size: 2.5rem;
-            font-weight: 700;
-            text-align: center;
-            padding-bottom: 1rem;
-            margin-bottom: 2rem;
-            border-bottom: 1px solid var(--separator);
-        }
-
-        h2 {
-            font-size: 1.5rem;
-            margin-top: 1.5rem;
-            margin-bottom: 1rem;
-            padding-bottom: 0.5rem;
-            border-bottom: 1px solid var(--separator);
-        }
-
-        section {
-            margin-bottom: 3rem;
-        }
-
-        .card {
-            background: var(--card-bg);
-            border-radius: var(--radius);
-            padding: 1.5rem;
-            margin-bottom: 1.5rem;
-            border: 1px solid var(--separator);
-        }
-
-        .notification {
-            padding: 1rem;
-            border-radius: var(--radius);
-            margin-bottom: 1.5rem;
-            transition: opacity 0.5s ease-out;
-        }
-
-        .notification.fade-out {
-            opacity: 0;
-        }
-
-        .notification:empty {
-            display: none;
-        }
-
-        .success {
-            background-color: rgba(82, 196, 26, 0.2);
-            color: var(--success-color);
-            border-left: 4px solid var(--success-color);
-        }
-
-        .error {
-            background-color: rgba(255, 77, 79, 0.2);
-            color: var(--error-color);
-            border-left: 4px solid var(--error-color);
-        }
-
-        button, .button {
-            background: var(--accent-color);
-            color: white;
-            border: none;
-            border-radius: var(--radius);
-            padding: 0.6rem 1.2rem;
-            font-size: 0.95rem;
-            font-weight: 500;
-            cursor: pointer;
-            transition: opacity 0.2s;
-            text-decoration: none;
-            display: inline-block;
-        }
-
-        button:hover, .button:hover {
-            opacity: 0.9;
-        }
-
-        button.danger {
-            background-color: var(--error-color);
-        }
-
-        button.small {
-            font-size: 0.8rem;
-            padding: 0.3rem 0.8rem;
-        }
-
+{% block styles %}
         .auth-status {
             display: flex;
             flex-direction: column;
@@ -176,7 +45,7 @@
         }
 
         .status.disconnected::before {
-            background-color: #aaa;
+            background-color: var(--muted-color);
         }
 
         .info-list {
@@ -223,11 +92,11 @@
 
         .lastfm-username {
             font-size: 0.9rem;
-            color: #aaa;
+            color: var(--muted-color);
         }
         .scrobble-count {
             font-size: 0.9rem;
-            color: #aaa;
+            color: var(--muted-color);
         }
         .lastfm-username.not-linked {
             font-style: italic;
@@ -271,28 +140,13 @@
             text-align: center;
         }
 
-        .buttons {
-            display: flex;
-            align-items: center;
-            gap: 0.5rem;
-            flex-wrap: wrap;
-        }
-
         .buttons form {
             display: block;
             margin: 0;
         }
 
-        .auth-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 1rem;
-        }
-
         .empty-users {
-            color: #aaa;
+            color: var(--muted-color);
             font-style: italic;
             text-align: center;
             padding: 1rem;
@@ -305,29 +159,7 @@
             margin-top: 1.5rem;
         }
 
-        input {
-            padding: 0.6rem;
-            background-color: rgba(0, 0, 0, 0.3);
-            border: 1px solid var(--separator);
-            border-radius: var(--radius);
-            color: var(--text-color);
-            font-size: 1rem;
-        }
-
-        input:focus {
-            outline: none;
-            border-color: var(--accent-color);
-        }
-
-        strong {
-            color: white;
-        }
-
         @media (max-width: 768px) {
-            body {
-                padding: 1rem;
-            }
-
             form.create-form {
                 grid-template-columns: 1fr;
             }
@@ -342,11 +174,10 @@
                 flex-wrap: wrap;
             }
         }
-    </style>
-</head>
-<body hx-boost="true">
-    <h1>Tidal Subsonic</h1>
+{% endblock %}
 
+{% block content %}
+<main hx-boost="true">
     <div id="notification">
         {% if let Some(msg) = status_message %}
             {% match msg %}
@@ -367,6 +198,7 @@
                     <div class="auth-header">
                         <div class="tidal-user">Account: <strong>{{ tidal_username }}</strong></div>
                         <div class="buttons">
+                            <a href="/portal" class="button secondary" hx-boost="false">User Portal</a>
                             <form action="/logout" method="post" hx-boost="false">
                                 <button type="submit" class="button">Logout</button>
                             </form>
@@ -380,7 +212,10 @@
                     </div>
                 {% else %}
                     <div class="status disconnected">Not connected to Tidal</div>
-                    <a href="/login" class="button" hx-boost="false">Connect to Tidal</a>
+                    <div class="buttons">
+                        <a href="/login" class="button" hx-boost="false">Connect to Tidal</a>
+                        <a href="/portal" class="button secondary" hx-boost="false">User Portal</a>
+                    </div>
                 {% endif %}
             </div>
         </div>
@@ -416,5 +251,5 @@
         </div>
     </section>
     {% endif %}
-</body>
-</html>
+</main>
+{% endblock %}

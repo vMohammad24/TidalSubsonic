@@ -49,17 +49,16 @@ pub async fn scrobble(
 		return SubsonicResponder(SubsonicResponseWrapper::ok());
 	}
 
-	let lastfm_details = match db.get_lastfm_details(&subsonic_ctx.user).await {
-		Ok(Some(details)) => details,
-		_ => return SubsonicResponder(SubsonicResponseWrapper::ok()),
-	};
-	let session_key = lastfm_details.0;
-
 	let api = &subsonic_ctx.tidal_api;
-
-	if !LASTFM_CLIENT.is_configured() {
-		return SubsonicResponder(SubsonicResponseWrapper::ok());
-	}
+	let lastfm_session_key = if LASTFM_CLIENT.is_configured() {
+		db.get_lastfm_details(&subsonic_ctx.user)
+			.await
+			.ok()
+			.flatten()
+			.map(|details| details.0)
+	} else {
+		None
+	};
 
 	if !submission {
 		if let Ok(tid) = ids[0].parse::<i64>()
@@ -74,15 +73,17 @@ pub async fn scrobble(
 				.record_scrobble(&subsonic_ctx.user, &ids[0], played_at, false)
 				.await;
 
-			let _ = LASTFM_CLIENT
-				.now_playing(
-					&session_key,
-					&track.title,
-					&track.artist.name,
-					Some(&track.album.title),
-					Some(track.duration),
-				)
-				.await;
+			if let Some(session_key) = &lastfm_session_key {
+				let _ = LASTFM_CLIENT
+					.now_playing(
+						session_key,
+						&track.title,
+						&track.artist.name,
+						Some(&track.album.title),
+						Some(track.duration),
+					)
+					.await;
+			}
 		}
 	} else {
 		let mut scrobbles = Vec::with_capacity(ids.len().min(50));
@@ -114,8 +115,10 @@ pub async fn scrobble(
 			}
 		}
 
-		if !scrobbles.is_empty() {
-			let _ = LASTFM_CLIENT.scrobble(&session_key, &scrobbles).await;
+		if !scrobbles.is_empty()
+			&& let Some(session_key) = &lastfm_session_key
+		{
+			let _ = LASTFM_CLIENT.scrobble(session_key, &scrobbles).await;
 		}
 	}
 
@@ -206,6 +209,7 @@ async fn get_play_queue_impl(
 				for id_str in db_queue.track_ids.iter() {
 					if let Ok(tid) = id_str.parse::<i64>()
 						&& let Ok(track) = api.get_track(tid).await
+						&& ctx.visibility.allows_track(&track)
 					{
 						songs.push(crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
 							&track,
@@ -217,10 +221,14 @@ async fn get_play_queue_impl(
 				}
 			}
 
+			let current = db_queue
+				.current_track_id
+				.filter(|current| songs.iter().any(|song| song.id == *current));
+			let position = current.as_ref().and(db_queue.position_ms);
 			let entry = if songs.is_empty() { None } else { Some(songs) };
 			let play_queue = PlayQueue {
-				current: db_queue.current_track_id,
-				position: db_queue.position_ms,
+				current,
+				position,
 				username: ctx.user,
 				changed,
 				changed_schema: db_queue.updated_at.timestamp_millis(),

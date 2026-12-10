@@ -37,6 +37,9 @@ pub async fn get_starred(
 						|e| tracing::warn!(track_id = %id, error = ?e, "Failed to fetch favorited track"),
 					)
 					.ok()?;
+				if !ctx_clone.visibility.allows_track(&track) {
+					return None;
+				}
 				Some(crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
 					&track,
 					Some(ctx_clone),
@@ -66,6 +69,9 @@ pub async fn get_starred(
 						|e| tracing::warn!(album_id = %id, error = ?e, "Failed to fetch favorited album"),
 					)
 					.ok()?;
+				if !ctx_clone.visibility.allows_album(&album) {
+					return None;
+				}
 				Some(crate::api::subsonic::mapping::map_tidal_album_to_subsonic(
 					&album,
 					Some(ctx_clone),
@@ -94,6 +100,9 @@ pub async fn get_starred(
 						|e| tracing::warn!(artist_id = %id, error = ?e, "Failed to fetch favorited artist"),
 					)
 					.ok()?;
+				if !ctx_clone.visibility.allows_artist(&artist) {
+					return None;
+				}
 				Some(crate::api::subsonic::mapping::map_tidal_artist_to_subsonic(
 					&artist,
 					Some(ctx_clone),
@@ -128,6 +137,9 @@ pub async fn get_starred(
 				.items
 				.sort_unstable_by(|a, b| b.created.cmp(&a.created));
 			for track in fav_tracks.items {
+				if !subsonic_ctx.visibility.allows_track(&track.item) {
+					continue;
+				}
 				songs.push(crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
 					&track.item,
 					Some(&subsonic_ctx),
@@ -140,6 +152,9 @@ pub async fn get_starred(
 		if let Ok(fav_albums) = api.get_favorite_albums(user_id, 500, 0).await {
 			for tidal_album in fav_albums.items {
 				let tidal_album = tidal_album.item;
+				if !subsonic_ctx.visibility.allows_album(&tidal_album) {
+					continue;
+				}
 				albums.push(crate::api::subsonic::mapping::map_tidal_album_to_subsonic(
 					&tidal_album,
 					Some(&subsonic_ctx),
@@ -151,6 +166,9 @@ pub async fn get_starred(
 		if let Ok(fav_artists) = api.get_favorite_artists(user_id, 500, 0).await {
 			for tidal_artist in fav_artists.items {
 				let tidal_artist = tidal_artist.item;
+				if !subsonic_ctx.visibility.allows_artist(&tidal_artist) {
+					continue;
+				}
 				artists.push(crate::api::subsonic::mapping::map_tidal_artist_to_subsonic(
 					&tidal_artist,
 					Some(&subsonic_ctx),

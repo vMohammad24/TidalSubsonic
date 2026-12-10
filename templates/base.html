@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Tidal Subsonic</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    {% block head %}{% endblock %}
+    <style>
+        :root {
+            --bg-color: #121212;
+            --card-bg: #1e1e1e;
+            --text-color: #e0e0e0;
+            --muted-color: #aaa;
+            --accent-color: #7f5af0;
+            --error-color: #ff4d4f;
+            --success-color: #52c41a;
+            --separator: rgba(255, 255, 255, 0.1);
+            --radius: 8px;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            line-height: 1.6;
+            padding: 2rem;
+            max-width: 1000px;
+            margin: 0 auto;
+        }
+
+        body.narrow { max-width: 600px; }
+        h1, h2, strong { color: white; }
+
+        h1 {
+            font-size: 2.5rem;
+            font-weight: 700;
+            text-align: center;
+            padding-bottom: 1rem;
+            margin-bottom: 2rem;
+            border-bottom: 1px solid var(--separator);
+        }
+
+        h2 {
+            font-size: 1.5rem;
+            margin: 1.5rem 0 1rem;
+            padding-bottom: 0.5rem;
+            border-bottom: 1px solid var(--separator);
+        }
+
+        section { margin-bottom: 3rem; }
+
+        .card {
+            background: var(--card-bg);
+            border: 1px solid var(--separator);
+            border-radius: var(--radius);
+            padding: 1.5rem;
+            margin-bottom: 1.5rem;
+        }
+
+        .notification {
+            padding: 1rem;
+            border-radius: var(--radius);
+            margin-bottom: 1.5rem;
+            transition: opacity 0.5s ease-out;
+        }
+
+        .notification:empty { display: none; }
+        .notification.fade-out { opacity: 0; }
+
+        .success {
+            background-color: rgba(82, 196, 26, 0.2);
+            color: var(--success-color);
+            border-left: 4px solid var(--success-color);
+        }
+
+        .error {
+            background-color: rgba(255, 77, 79, 0.2);
+            color: var(--error-color);
+            border-left: 4px solid var(--error-color);
+        }
+
+        button, .button {
+            display: inline-block;
+            background: var(--accent-color);
+            color: white;
+            border: none;
+            border-radius: var(--radius);
+            padding: 0.6rem 1.2rem;
+            font-size: 0.95rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: opacity 0.2s;
+            text-decoration: none;
+        }
+
+        button:hover, .button:hover { opacity: 0.9; }
+        button.danger { background-color: var(--error-color); }
+        button.secondary, .button.secondary { background: transparent; border: 1px solid var(--separator); }
+        button.small, .button.small { font-size: 0.8rem; padding: 0.3rem 0.8rem; }
+
+        input {
+            min-width: 0;
+            padding: 0.6rem;
+            background-color: rgba(0, 0, 0, 0.3);
+            border: 1px solid var(--separator);
+            border-radius: var(--radius);
+            color: var(--text-color);
+            font-size: 1rem;
+        }
+
+        input:focus { outline: none; border-color: var(--accent-color); }
+
+        .auth-header, .section-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 1rem;
+            flex-wrap: wrap;
+        }
+
+        .section-header {
+            margin: 1.5rem 0 1rem;
+            padding-bottom: 0.5rem;
+            border-bottom: 1px solid var(--separator);
+        }
+
+        .section-header h2 {
+            margin: 0;
+            padding-bottom: 0;
+            border-bottom: none;
+        }
+
+        .buttons {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+        }
+
+        @media (max-width: 768px) {
+            body { padding: 1rem; }
+        }
+
+        {% block styles %}{% endblock %}
+    </style>
+</head>
+<body class="{% block body_class %}{% endblock %}">
+    <h1>{% block heading %}Tidal Subsonic{% endblock %}</h1>
+    {% block content %}{% endblock %}
+    <script>
+        function setupNotificationTimeout() {
+            document.querySelectorAll('.notification.success').forEach((notification) => {
+                if (notification.dataset.autoFadeBound) return;
+                notification.dataset.autoFadeBound = 'true';
+                setTimeout(() => {
+                    notification.classList.add('fade-out');
+                    setTimeout(() => {
+                        notification.innerHTML = '';
+                        notification.className = 'notification';
+                        notification.style.opacity = '1';
+                    }, 500);
+                }, 5000);
+            });
+        }
+
+        document.addEventListener('DOMContentLoaded', setupNotificationTimeout);
+    </script>
+    {% block scripts %}{% endblock %}
+</body>
+</html>

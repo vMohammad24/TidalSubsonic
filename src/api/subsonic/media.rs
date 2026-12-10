@@ -25,70 +25,97 @@ pub async fn get_cover_art(
 	query: web::Query<GetCoverArtQuery>,
 	req: actix_web::HttpRequest,
 ) -> impl Responder {
-	let id = &query.id;
+	let id = query.id.trim();
 
-	if id.starts_with("http") {
+	if let Some(image_url) = resolve_tidal_cover_art_url(id) {
 		return HttpResponse::Found()
-			.append_header(("Location", id.as_str()))
+			.append_header(("Location", image_url))
 			.finish();
 	}
 
-	let mut image_url = String::new();
-	let is_uuid = id.len() == 36 && id.chars().filter(|c| *c == '-').count() == 4;
-
-	if is_uuid {
-		image_url = format!(
-			"https://resources.tidal.com/images/{}/750x750.jpg",
-			id.replace("-", "/")
-		);
-	} else if let Ok(numeric_id) = id.parse::<i64>() {
+	if let Ok(numeric_id) = id.parse::<i64>() {
 		let api = req
 			.extensions()
 			.get::<crate::api::subsonic::middleware::SubsonicContext>()
 			.map(|ctx| ctx.tidal_api.clone());
 
 		if let Some(api) = api {
-			let mut cover_uuid = None;
+			let mut cover_ref = None;
 
 			if let Ok(track) = api.get_track(numeric_id).await {
-				cover_uuid = track.album.cover;
+				cover_ref = track.album.cover;
 			}
 
-			if cover_uuid.is_none()
+			if cover_ref.is_none()
 				&& let Ok(album) = api.get_album(numeric_id).await
 			{
-				cover_uuid = album.cover;
+				cover_ref = album.cover;
 			}
 
-			if cover_uuid.is_none()
+			if cover_ref.is_none()
 				&& let Ok(artist) = api.get_artist(numeric_id).await
 			{
-				cover_uuid = artist.picture.or(artist.selected_album_cover_fallback);
+				cover_ref = artist.picture.or(artist.selected_album_cover_fallback);
 			}
 
-			if let Some(uuid) = cover_uuid {
-				image_url = format!(
-					"https://resources.tidal.com/images/{}/750x750.jpg",
-					uuid.replace("-", "/")
-				);
+			if let Some(image_url) = cover_ref.as_deref().and_then(resolve_tidal_cover_art_url) {
+				return HttpResponse::Found()
+					.append_header(("Location", image_url))
+					.finish();
 			}
 		}
-	} else if let Some(stripped) = id.strip_prefix("COLLAGE:")
-		&& let Some(first) = stripped.split(',').next()
-	{
-		image_url = format!(
-			"https://resources.tidal.com/images/{}/750x750.jpg",
-			first.replace("-", "/")
-		);
-	}
-
-	if !image_url.is_empty() {
-		return HttpResponse::Found()
-			.append_header(("Location", image_url))
-			.finish();
 	}
 
 	HttpResponse::NotFound().finish()
+}
+
+fn is_valid_tidal_uuid(value: &str) -> bool {
+	value.len() == 36
+		&& value.chars().filter(|c| *c == '-').count() == 4
+		&& uuid::Uuid::parse_str(value).is_ok()
+}
+
+fn is_valid_collage_segment(value: &str) -> bool {
+	!value.is_empty()
+		&& value
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn resolve_tidal_cover_art_url(reference: &str) -> Option<String> {
+	if reference.contains("://") {
+		let parsed = reqwest::Url::parse(reference).ok()?;
+		if !matches!(parsed.scheme(), "http" | "https") {
+			return None;
+		}
+		if !parsed.username().is_empty() || parsed.password().is_some() {
+			return None;
+		}
+		let host = parsed.host_str()?;
+		if !host.eq_ignore_ascii_case("resources.tidal.com") {
+			return None;
+		}
+		return Some(parsed.to_string());
+	}
+
+	if is_valid_tidal_uuid(reference) {
+		return Some(format!(
+			"https://resources.tidal.com/images/{}/750x750.jpg",
+			reference.replace('-', "/")
+		));
+	}
+
+	if let Some(stripped) = reference.strip_prefix("COLLAGE:")
+		&& let Some(first) = stripped.split(',').next()
+		&& is_valid_collage_segment(first)
+	{
+		return Some(format!(
+			"https://resources.tidal.com/images/{}/750x750.jpg",
+			first.replace('-', "/")
+		));
+	}
+
+	None
 }
 
 #[derive(Deserialize)]
@@ -129,28 +156,48 @@ pub fn build_dash_segment_stream(
 		.map(move |url| {
 			let client = client.clone();
 			async move {
-				let fetch_fut = client.get(&url).send();
-				match tokio::time::timeout(std::time::Duration::from_secs(10), fetch_fut).await {
-					Ok(Ok(res)) if res.status().is_success() => Ok(res
-						.bytes_stream()
-						.map_err(actix_web::error::ErrorInternalServerError)),
-					Ok(Ok(res)) => {
+				let download = async {
+					let res = client.get(&url).send().await.map_err(|e| {
 						tracing::error!(
-							"DASH segment returned non-success status: {}",
-							res.status()
+							error = %e,
+							url = %url,
+							"Network error fetching DASH segment"
 						);
-						Err(actix_web::error::ErrorInternalServerError(
+
+						actix_web::error::ErrorInternalServerError("DASH segment network error")
+					})?;
+
+					if !res.status().is_success() {
+						tracing::error!(
+							status = %res.status(),
+							url = %url,
+							"DASH segment returned non-success status"
+						);
+
+						return Err(actix_web::error::ErrorInternalServerError(
 							"DASH segment fetch error",
-						))
+						));
 					}
-					Ok(Err(e)) => {
-						tracing::error!(error = %e, "Network error fetching DASH segment");
-						Err(actix_web::error::ErrorInternalServerError(
-							"DASH segment network error",
-						))
-					}
+
+					res.bytes().await.map_err(|e| {
+						tracing::error!(
+							error = %e,
+							url = %url,
+							"Error reading DASH segment body"
+						);
+
+						actix_web::error::ErrorInternalServerError("DASH segment body error")
+					})
+				};
+
+				match tokio::time::timeout(std::time::Duration::from_secs(30), download).await {
+					Ok(result) => result,
 					Err(_) => {
-						tracing::error!("Timeout fetching DASH segment URL: {}", url);
+						tracing::error!(
+							url = %url,
+							"Timeout downloading DASH segment"
+						);
+
 						Err(actix_web::error::ErrorGatewayTimeout(
 							"DASH segment fetch timeout",
 						))
@@ -159,11 +206,6 @@ pub fn build_dash_segment_stream(
 			}
 		})
 		.buffered(concurrency)
-		.map(|res| match res {
-			Ok(st) => st.left_stream(),
-			Err(e) => stream::once(async { Err(e) }).right_stream(),
-		})
-		.flatten()
 }
 
 fn parse_dash_manifest(xml: &str) -> Result<DashManifest, String> {
@@ -286,19 +328,67 @@ pub async fn download(
 			return HttpResponse::BadRequest().finish();
 		}
 	};
+	let playback_infos: Vec<(PlaybackInfo, String)> = if subsonic_ctx.visibility.is_empty() {
+		match api.get_stream_url(id).await {
+			Ok(info) => vec![(info, format!("track_{}", id))],
+			Err(_) => {
+				let album = match api.get_album_tracks(id, 500, 0).await {
+					Ok(a) => a,
+					Err(_) => {
+						tracing::error!(id, "failed to fetch album download tracks");
+						return HttpResponse::NotFound().finish();
+					}
+				};
 
-	let playback_infos: Vec<(PlaybackInfo, String)> = match api.get_stream_url(id).await {
-		Ok(info) => vec![(info, format!("track_{}", id))],
-		Err(e) => {
-			let album = match api.get_album_tracks(id, 500, 0).await {
-				Ok(a) => a,
-				Err(_) => {
-					tracing::error!("Failed to fetch stream_url/album for id {}: {}", id, e);
+				stream::iter(album.items)
+					.map(|track| async move {
+						match api.get_stream_url(track.id).await {
+							Ok(info) => Some((info, track.title)),
+							Err(_) => None,
+						}
+					})
+					.buffered(15)
+					.filter_map(std::future::ready)
+					.collect()
+					.await
+			}
+		}
+	} else {
+		let track = api.get_track(id).await.ok();
+		if track
+			.as_ref()
+			.is_some_and(|track| !subsonic_ctx.visibility.allows_track(track))
+		{
+			return HttpResponse::NotFound().finish();
+		}
+
+		match track {
+			Some(_) => match api.get_stream_url(id).await {
+				Ok(info) => vec![(info, format!("track_{}", id))],
+				Err(error) => {
+					tracing::error!(%error, id, "failed to fetch track download URL");
 					return HttpResponse::NotFound().finish();
 				}
-			};
+			},
+			None => {
+				match api.get_album(id).await {
+					Ok(album) if subsonic_ctx.visibility.allows_album(&album) => album,
+					_ => return HttpResponse::NotFound().finish(),
+				};
+				let album = match api.get_album_tracks(id, 500, 0).await {
+					Ok(a) => a,
+					Err(_) => {
+						tracing::error!(id, "failed to fetch album download tracks");
+						return HttpResponse::NotFound().finish();
+					}
+				};
 
-			stream::iter(album.items)
+				stream::iter(
+					album
+						.items
+						.into_iter()
+						.filter(|track| subsonic_ctx.visibility.allows_track(track)),
+				)
 				.map(|track| async move {
 					match api.get_stream_url(track.id).await {
 						Ok(info) => Some((info, track.title)),
@@ -309,6 +399,7 @@ pub async fn download(
 				.filter_map(std::future::ready)
 				.collect()
 				.await
+			}
 		}
 	};
 
@@ -462,6 +553,16 @@ pub async fn stream(
 			return HttpResponse::NotFound().finish();
 		}
 	};
+	if !subsonic_ctx.visibility.is_empty() {
+		let track = match api.get_track(id).await {
+			Ok(track) if subsonic_ctx.visibility.allows_track(&track) => track,
+			_ => {
+				metrics.record_playback_outcome("not_found");
+				return HttpResponse::NotFound().finish();
+			}
+		};
+		drop(track);
+	}
 
 	let playback_info = match api.get_stream_url(id).await {
 		Ok(info) => info,
@@ -591,14 +692,23 @@ pub async fn get_lyrics(
 		value: "".to_string(),
 	};
 
-	if let Some(id) = track_id
-		&& let Ok(lyrics) = api.get_lyrics(id).await
-	{
-		subsonic_lyrics.value = if !lyrics.subtitles.is_empty() {
-			lyrics.subtitles
+	if let Some(id) = track_id {
+		let allowed = if subsonic_ctx.visibility.is_empty() {
+			true
+		} else if !subsonic_ctx.visibility.allows_track_id(id) {
+			false
 		} else {
-			lyrics.lyrics
+			api.get_track(id)
+				.await
+				.is_ok_and(|track| subsonic_ctx.visibility.allows_track(&track))
 		};
+		if allowed && let Ok(lyrics) = api.get_lyrics(id).await {
+			subsonic_lyrics.value = if !lyrics.subtitles.is_empty() {
+				lyrics.subtitles
+			} else {
+				lyrics.lyrics
+			};
+		}
 	}
 
 	SubsonicResponder(SubsonicResponseWrapper::ok().with_lyrics(subsonic_lyrics))
@@ -660,26 +770,6 @@ mod tests {
 	}
 
 	#[actix_web::test]
-	async fn test_get_cover_art_http_redirect() {
-		let req = test::TestRequest::get().to_http_request();
-		let query = web::Query(GetCoverArtQuery {
-			id: "http://example.com/cover.png".to_string(),
-		});
-
-		let resp = get_cover_art(query, req).await.respond_to(
-			&test::TestRequest::get()
-				.uri("/rest/getCoverArt?id=http://example.com/cover.png")
-				.to_http_request(),
-		);
-
-		assert_eq!(resp.status(), actix_web::http::StatusCode::FOUND);
-		assert_eq!(
-			resp.headers().get("Location").unwrap(),
-			"http://example.com/cover.png"
-		);
-	}
-
-	#[actix_web::test]
 	async fn test_get_cover_art_uuid_transformation() {
 		let req = test::TestRequest::get().to_http_request();
 		let query = web::Query(GetCoverArtQuery {
@@ -717,5 +807,53 @@ mod tests {
 			resp.headers().get("Location").unwrap(),
 			"https://resources.tidal.com/images/aaaa/bbbb/cccc/750x750.jpg"
 		);
+	}
+
+	#[actix_web::test]
+	async fn test_get_cover_art_allows_tidal_cdn_url() {
+		let url = "https://resources.tidal.com/images/aaaa/bbbb/cccc/750x750.jpg";
+		let req = test::TestRequest::get().to_http_request();
+		let query = web::Query(GetCoverArtQuery {
+			id: url.to_string(),
+		});
+
+		let resp = get_cover_art(query, req).await.respond_to(
+			&test::TestRequest::get()
+				.uri("/rest/getCoverArt")
+				.to_http_request(),
+		);
+
+		assert_eq!(resp.status(), actix_web::http::StatusCode::FOUND);
+		assert_eq!(resp.headers().get("Location").unwrap(), url);
+	}
+
+	#[actix_web::test]
+	async fn test_get_cover_art_rejects_external_urls_and_unknown_schemes() {
+		for bad_id in [
+			"http://example.com/cover.png",
+			"https://evil.example/resources.tidal.com/cover.jpg",
+			"https://resources.tidal.com.evil.example/cover.jpg",
+			"https://user@resources.tidal.com/images/a.jpg",
+			"ftp://resources.tidal.com/images/a.jpg",
+			"javascript:alert(1)",
+			"COLLAGE:../../etc/passwd",
+		] {
+			let req = test::TestRequest::get().to_http_request();
+			let query = web::Query(GetCoverArtQuery {
+				id: bad_id.to_string(),
+			});
+
+			let resp = get_cover_art(query, req).await.respond_to(
+				&test::TestRequest::get()
+					.uri("/rest/getCoverArt")
+					.to_http_request(),
+			);
+
+			assert_eq!(
+				resp.status(),
+				actix_web::http::StatusCode::NOT_FOUND,
+				"expected 404 for {bad_id}"
+			);
+		}
 	}
 }

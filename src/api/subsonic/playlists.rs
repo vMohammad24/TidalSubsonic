@@ -195,7 +195,7 @@ pub async fn update_playlist(
 use crate::api::subsonic::mapping::{
 	map_local_playlist_to_subsonic, map_tidal_playlist_to_subsonic, map_tidal_track_to_subsonic,
 };
-use crate::api::subsonic::models::{Playlist as SubsonicPlaylist, Playlists};
+use crate::api::subsonic::models::{Playlist as SubsonicPlaylist, Playlists, Song};
 use futures_util::future::join_all;
 use uuid::Uuid;
 
@@ -283,11 +283,14 @@ pub async fn get_playlist(
 						.await
 						.map_err(|e| tracing::warn!(track_id = %track_id_i64, error = ?e, "Failed to fetch track for mix playlist"))
 						.ok()?;
+					if !ctx.visibility.allows_track(&track) {
+						return None;
+					}
 					Some(map_tidal_track_to_subsonic(&track, Some(ctx), None, None))
 				})
 				.await;
 
-				let sub_playlist = SubsonicPlaylist {
+				let mut sub_playlist = SubsonicPlaylist {
 					id: playlist_id,
 					name: detail.name,
 					owner: Some("Tidal".to_string()),
@@ -300,6 +303,7 @@ pub async fn get_playlist(
 					comment: detail.description,
 					entry: Some(songs),
 				};
+				set_playlist_entries(&mut sub_playlist);
 				resp.response.playlist = Some(sub_playlist);
 			}
 			Err(e) => {
@@ -337,11 +341,15 @@ pub async fn get_playlist(
 						.await
 						.map_err(|e| tracing::warn!(track_id = %track_id_i64, error = ?e, "Failed to fetch track for playlist"))
 						.ok()?;
+					if !ctx.visibility.allows_track(&track) {
+						return None;
+					}
 					Some(map_tidal_track_to_subsonic(&track, Some(ctx), None, None))
 				})
 				.await;
 
 				sub_playlist.entry = Some(songs);
+				set_playlist_entries(&mut sub_playlist);
 			}
 
 			resp.response.playlist = Some(sub_playlist);
@@ -354,10 +362,12 @@ pub async fn get_playlist(
 			let songs: Vec<_> = tracks_res
 				.items
 				.into_iter()
+				.filter(|item| subsonic_ctx.visibility.allows_track(item))
 				.map(|item| map_tidal_track_to_subsonic(&item, Some(&subsonic_ctx), None, None))
 				.collect();
 
 			sub_playlist.entry = Some(songs);
+			set_playlist_entries(&mut sub_playlist);
 		}
 
 		resp.response.playlist = Some(sub_playlist);
@@ -365,4 +375,12 @@ pub async fn get_playlist(
 	}
 
 	SubsonicResponder(SubsonicResponseWrapper::error(70, "Playlist not found"))
+}
+
+fn set_playlist_entries(playlist: &mut SubsonicPlaylist) {
+	let Some(entries) = &playlist.entry else {
+		return;
+	};
+	playlist.song_count = entries.len() as i32;
+	playlist.duration = entries.iter().map(|song: &Song| song.duration).sum();
 }

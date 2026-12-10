@@ -75,16 +75,6 @@ async fn create_user(
 	req: HttpRequest,
 	manager: web::Data<TidalClientManager>,
 ) -> impl Responder {
-	let client_ip = req
-		.connection_info()
-		.realip_remote_addr()
-		.unwrap_or("unknown")
-		.to_string();
-	if !CREATE_USER_LIMITER.check_and_increment(&client_ip) {
-		return HttpResponse::TooManyRequests().json(serde_json::json!({
-			"error": "Rate limit exceeded"
-		}));
-	}
 	if let Err(errors) = req_body.validate() {
 		return HttpResponse::BadRequest().json(serde_json::json!({
 			"error": "Input validation failed",
@@ -95,6 +85,11 @@ async fn create_user(
 		return HttpResponse::Unauthorized()
 			.json(serde_json::json!({ "error": "User ID not found" }));
 	};
+	if !CREATE_USER_LIMITER.check_and_increment(&tidal_user_id) {
+		return HttpResponse::TooManyRequests().json(serde_json::json!({
+			"error": "Rate limit exceeded"
+		}));
+	}
 
 	let Some(username) = &req_body.username else {
 		return HttpResponse::BadRequest()

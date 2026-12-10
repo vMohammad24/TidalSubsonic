@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::net::IpAddr;
 
 fn env_flag_enabled(value: Option<&str>) -> bool {
 	value.is_some_and(|value| {
@@ -22,6 +23,15 @@ pub struct AppConfig {
 	pub cache_ttl_secs: u64,
 	pub prometheus_enabled: bool,
 	pub prometheus_port: u16,
+	pub trusted_proxy_ips: Vec<IpAddr>,
+}
+
+fn parse_trusted_proxy_ips(value: Option<&str>) -> Vec<IpAddr> {
+	value
+		.into_iter()
+		.flat_map(|value| value.split(','))
+		.filter_map(|value| value.trim().parse().ok())
+		.collect()
 }
 
 impl AppConfig {
@@ -59,6 +69,9 @@ impl AppConfig {
 				.unwrap_or_else(|_| "9090".into())
 				.parse()
 				.unwrap_or(9090),
+			trusted_proxy_ips: parse_trusted_proxy_ips(
+				std::env::var("TRUSTED_PROXY_IPS").ok().as_deref(),
+			),
 		}
 	}
 }
@@ -89,5 +102,18 @@ mod tests {
 		for value in [None, Some("0"), Some("false"), Some("no"), Some("")] {
 			assert!(!env_flag_enabled(value));
 		}
+	}
+
+	#[test]
+	fn test_trusted_proxy_ips_parse_valid_addresses_only() {
+		let proxies = parse_trusted_proxy_ips(Some("127.0.0.1, 10.0.0.2, invalid, 2001:db8::1"));
+		assert_eq!(
+			proxies,
+			vec![
+				"127.0.0.1".parse::<IpAddr>().expect("IPv4 address"),
+				"10.0.0.2".parse::<IpAddr>().expect("IPv4 address"),
+				"2001:db8::1".parse::<IpAddr>().expect("IPv6 address"),
+			]
+		);
 	}
 }

@@ -1,0 +1,181 @@
+{% extends "base.html" %}
+
+{% block styles %}
+    .search-form {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 1rem;
+        margin-top: 1rem;
+    }
+
+    .search-form label { grid-column: 1 / -1; font-weight: 500; color: white; }
+    .item-list { list-style: none; }
+
+    .item {
+        display: grid;
+        grid-template-columns: 56px minmax(0, 1fr) auto;
+        gap: 1rem;
+        align-items: center;
+        padding: 1rem 0;
+        border-bottom: 1px solid var(--separator);
+    }
+
+    .item:last-child { border-bottom: none; }
+
+    .item img, .art-placeholder {
+        width: 56px;
+        height: 56px;
+        border-radius: var(--radius);
+        object-fit: cover;
+        background: rgba(0, 0, 0, 0.3);
+    }
+
+    .item-details { min-width: 0; }
+    .item-title { color: white; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .item-subtitle, .item-date, .empty { color: var(--muted-color); }
+    .item-date { font-size: 0.85rem; }
+    .kind { color: var(--accent-color); font-size: 0.8rem; font-weight: 600; text-transform: capitalize; }
+    .badge-blocked {
+        display: inline-block;
+        margin-left: 0.4rem;
+        padding: 0.1rem 0.45rem;
+        border-radius: 999px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        background: rgba(255, 77, 79, 0.2);
+        color: var(--error-color);
+        vertical-align: middle;
+    }
+    .item-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; justify-content: flex-end; }
+    .item-actions form { display: inline; }
+    .empty { font-style: italic; text-align: center; padding: 1rem; }
+
+    .search-group { padding: 0; overflow: hidden; }
+    .search-group summary {
+        list-style: none;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 1rem 1.5rem;
+        cursor: pointer;
+        user-select: none;
+        color: white;
+        font-weight: 600;
+    }
+    .search-group summary::-webkit-details-marker { display: none; }
+    .search-group summary .group-title { display: inline-flex; align-items: center; gap: 0.5rem; }
+    .search-group summary .group-title::before {
+        content: "▸";
+        display: inline-block;
+        color: var(--muted-color);
+        transition: transform 0.15s ease;
+    }
+    .search-group[open] summary .group-title::before { transform: rotate(90deg); }
+    .search-group summary .group-count { color: var(--muted-color); font-size: 0.85rem; font-weight: 400; }
+    .search-group[open] summary { border-bottom: 1px solid var(--separator); }
+    .search-group .item-list { padding: 0 1.5rem; }
+
+    @media (max-width: 768px) {
+        .search-form { grid-template-columns: 1fr; }
+        .search-form label { grid-column: auto; }
+        .item { grid-template-columns: 48px minmax(0, 1fr); }
+        .item img, .art-placeholder { width: 48px; height: 48px; }
+        .item-actions { grid-column: 1 / -1; justify-content: flex-start; }
+    }
+{% endblock %}
+
+{% block content %}
+    {% if let Some(message) = notice %}<div class="notification success" role="status">{{ message }}</div>{% endif %}
+    {% if let Some(message) = error %}<div class="notification error" role="alert">Error: {{ message }}</div>{% endif %}
+
+    <section>
+        <h2>User Portal</h2>
+        <div class="card auth-header">
+            <div>Signed in as <strong>{{ username }}</strong></div>
+            <div class="buttons">
+                <a href="/" class="button secondary">Home</a>
+                <form method="post" action="/portal/logout"><button type="submit">Logout</button></form>
+            </div>
+        </div>
+        <div class="card">
+            <p>Block artists, albums, or tracks from appearing in your Subsonic clients.</p>
+            <form class="search-form" method="get" action="/portal" role="search">
+                <label for="q">Find music to block</label>
+                <input id="q" name="q" value="{{ query }}" placeholder="Artist, album, or track" autocomplete="off">
+                <button type="submit">Search</button>
+            </form>
+        </div>
+    </section>
+
+    {% if !results.is_empty() %}
+    <section>
+        <div class="section-header"><h2>Search Results</h2><span>{{ results.total() }} results</span></div>
+        {% if !results.artists.is_empty() %}
+        <details class="card search-group" open>
+            <summary><span class="group-title">Artists</span><span class="group-count">{{ results.artists.len() }}</span></summary>
+            <ul class="item-list">
+            {% for item in results.artists %}<li class="item">
+                {% if let Some(src) = item.image_url %}<img src="{{ src }}" alt="" loading="lazy">{% else %}<div class="art-placeholder" aria-hidden="true"></div>{% endif %}
+                <div class="item-details"><div class="item-title">{{ item.title }}{% if item.blocked %}<span class="badge-blocked">Blocked</span>{% endif %}</div></div>
+                <div class="item-actions">{% if item.blocked %}<form method="post" action="/portal/unblock"><input type="hidden" name="kind" value="{{ item.kind }}"><input type="hidden" name="id" value="{{ item.id }}"><button class="small secondary" type="submit">Unblock</button></form>{% else %}<form method="post" action="/portal/block"><input type="hidden" name="kind" value="{{ item.kind }}"><input type="hidden" name="id" value="{{ item.id }}"><button class="small" type="submit">Block</button></form>{% endif %}</div>
+            </li>{% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+        {% if !results.albums.is_empty() %}
+        <details class="card search-group" open>
+            <summary><span class="group-title">Albums</span><span class="group-count">{{ results.albums.len() }}</span></summary>
+            <ul class="item-list">
+            {% for item in results.albums %}<li class="item">
+                {% if let Some(src) = item.image_url %}<img src="{{ src }}" alt="" loading="lazy">{% else %}<div class="art-placeholder" aria-hidden="true"></div>{% endif %}
+                <div class="item-details"><div class="item-title">{{ item.title }}{% if item.blocked %}<span class="badge-blocked">Blocked</span>{% endif %}</div>{% if !item.subtitle.is_empty() %}<div class="item-subtitle">{{ item.subtitle }}</div>{% endif %}</div>
+                <div class="item-actions">{% if item.blocked %}<form method="post" action="/portal/unblock"><input type="hidden" name="kind" value="{{ item.kind }}"><input type="hidden" name="id" value="{{ item.id }}"><button class="small secondary" type="submit">Unblock</button></form>{% else %}<form method="post" action="/portal/block"><input type="hidden" name="kind" value="{{ item.kind }}"><input type="hidden" name="id" value="{{ item.id }}"><button class="small" type="submit">Block</button></form>{% endif %}</div>
+            </li>{% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+        {% if !results.tracks.is_empty() %}
+        <details class="card search-group" open>
+            <summary><span class="group-title">Tracks</span><span class="group-count">{{ results.tracks.len() }}</span></summary>
+            <ul class="item-list">
+            {% for item in results.tracks %}<li class="item">
+                {% if let Some(src) = item.image_url %}<img src="{{ src }}" alt="" loading="lazy">{% else %}<div class="art-placeholder" aria-hidden="true"></div>{% endif %}
+                <div class="item-details"><div class="item-title">{{ item.title }}{% if item.blocked %}<span class="badge-blocked">Blocked</span>{% endif %}</div>{% if !item.subtitle.is_empty() %}<div class="item-subtitle">{{ item.subtitle }}</div>{% endif %}</div>
+                <div class="item-actions">{% if item.blocked %}<form method="post" action="/portal/unblock"><input type="hidden" name="kind" value="{{ item.kind }}"><input type="hidden" name="id" value="{{ item.id }}"><button class="small secondary" type="submit">Unblock</button></form>{% else %}<form method="post" action="/portal/block"><input type="hidden" name="kind" value="{{ item.kind }}"><input type="hidden" name="id" value="{{ item.id }}"><button class="small" type="submit">Block</button></form>{% endif %}</div>
+            </li>{% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+    </section>
+    {% endif %}
+
+    <section>
+        <div class="section-header"><h2>Recently Played</h2><span>Quick actions for recent music</span></div>
+        <div class="card">
+        {% if recent.is_empty() %}<p class="empty">Your recent plays will show up here.</p>{% else %}<ul class="item-list">
+        {% for item in recent %}<li class="item">
+            {% if let Some(src) = item.track.image_url %}<img src="{{ src }}" alt="" loading="lazy">{% else %}<div class="art-placeholder" aria-hidden="true"></div>{% endif %}
+            <div class="item-details"><div class="item-title">{{ item.track.title }}{% if item.track.blocked || item.album.blocked || item.artist.blocked %}<span class="badge-blocked">Blocked</span>{% endif %}</div><div class="item-subtitle">{{ item.track.subtitle }}</div><div class="item-date">{{ item.played_at.format("%b %-d, %Y") }}</div></div>
+            <div class="item-actions">
+                {% if item.track.blocked %}<form method="post" action="/portal/unblock"><input type="hidden" name="kind" value="track"><input type="hidden" name="id" value="{{ item.track.id }}"><button class="small secondary" type="submit">Unblock track</button></form>{% else %}<form method="post" action="/portal/block"><input type="hidden" name="kind" value="track"><input type="hidden" name="id" value="{{ item.track.id }}"><button class="small" type="submit">Block track</button></form>{% endif %}
+                {% if item.album.blocked %}<form method="post" action="/portal/unblock"><input type="hidden" name="kind" value="album"><input type="hidden" name="id" value="{{ item.album.id }}"><button class="small secondary" type="submit">Unblock album</button></form>{% else %}<form method="post" action="/portal/block"><input type="hidden" name="kind" value="album"><input type="hidden" name="id" value="{{ item.album.id }}"><button class="small secondary" type="submit">Block album</button></form>{% endif %}
+                {% if item.artist.blocked %}<form method="post" action="/portal/unblock"><input type="hidden" name="kind" value="artist"><input type="hidden" name="id" value="{{ item.artist.id }}"><button class="small secondary" type="submit">Unblock artist</button></form>{% else %}<form method="post" action="/portal/block"><input type="hidden" name="kind" value="artist"><input type="hidden" name="id" value="{{ item.artist.id }}"><button class="small secondary" type="submit">Block artist</button></form>{% endif %}
+            </div>
+        </li>{% endfor %}
+        </ul>{% endif %}
+        </div>
+    </section>
+
+    <section>
+        <div class="section-header"><h2>Blocked Content</h2><span>{{ blocked.len() }} items</span></div>
+        <div class="card">
+        {% if blocked.is_empty() %}<p class="empty">Nothing blocked yet.</p>{% else %}<ul class="item-list">
+        {% for item in blocked %}<li class="item">
+            {% if let Some(src) = item.image_url %}<img src="{{ src }}" alt="" loading="lazy">{% else %}<div class="art-placeholder" aria-hidden="true"></div>{% endif %}
+            <div class="item-details"><div class="kind">{{ item.entity_kind }}</div><div class="item-title">{% if let Some(name) = item.display_name %}{{ name }}{% else %}Unknown item{% endif %}</div><div class="item-subtitle">{% if let Some(text) = item.subtitle %}{{ text }}{% endif %}</div><div class="item-date">Blocked {{ item.created_at.format("%b %-d, %Y") }}</div></div>
+            <div class="item-actions"><form method="post" action="/portal/unblock"><input type="hidden" name="kind" value="{{ item.entity_kind }}"><input type="hidden" name="id" value="{{ item.entity_id }}"><button class="small secondary" type="submit">Unblock</button></form></div>
+        </li>{% endfor %}
+        </ul>{% endif %}
+        </div>
+    </section>
+{% endblock %}

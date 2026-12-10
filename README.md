@@ -35,6 +35,10 @@ Prometheus exports the following service-specific metric families:
 *   **Data Export:** supports exporting all of your users' data for backup or migration to a new instance.
 *   **Authentication:** secure user authentication with full encryption of tidal tokens (access/refresh) and subsonic user passwords.
 
+When deploying behind a reverse proxy, set `TRUSTED_PROXY_IPS` to a comma-separated list of the
+proxy socket IP addresses. Forwarded client addresses are ignored unless the immediate peer is in
+this list.
+
 ## TODO
 - [ ] **Playlists:** implement adding/removing tracks to a tidal playlist.
 - [ ] **API Migration:** migrate from old Tidal APIs to the OpenAPI endpoints (mostly just search).

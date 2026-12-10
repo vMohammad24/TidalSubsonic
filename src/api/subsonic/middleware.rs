@@ -2,7 +2,7 @@ use crate::db::DbManager;
 use crate::metrics::Metrics;
 use crate::tidal::{api::TidalApi, manager::TidalClientManager};
 use crate::util::crypto;
-use actix_web::error::ErrorUnauthorized;
+use actix_web::error::{ErrorInternalServerError, ErrorUnauthorized};
 use actix_web::{
 	HttpMessage,
 	dev::{Service, ServiceRequest, Transform, forward_ready},
@@ -36,6 +36,7 @@ pub struct SubsonicContext {
 	pub tidal_api: TidalApi,
 	pub use_playlists: bool,
 	pub use_favorites: bool,
+	pub visibility: crate::api::subsonic::visibility::VisibilityPolicy,
 }
 
 impl SubsonicContext {
@@ -199,6 +200,42 @@ where
 							crate::tidal::favorites::set_local_favorites_map(&username, favs);
 						}
 
+						let visibility = if let Some(cached) =
+							crate::api::subsonic::visibility::get_cached_visibility_policy(
+								&username,
+							) {
+							cached
+						} else if let Some(db) = &db {
+							let blocked =
+								db.list_blocked_entities(&username).await.map_err(|error| {
+									tracing::error!(%error, %username, "failed to load content visibility policy");
+									ErrorInternalServerError(
+										"Unable to load content visibility policy",
+									)
+								})?;
+							let mut visibility =
+								crate::api::subsonic::visibility::VisibilityPolicy::default();
+							for entity in blocked {
+								if visibility
+									.insert(entity.entity_kind, &entity.entity_id)
+									.is_err()
+								{
+									tracing::warn!(
+										entity_id = %entity.entity_id,
+										%username,
+										"ignoring invalid blocked Tidal entity ID"
+									);
+								};
+							}
+							crate::api::subsonic::visibility::set_cached_visibility_policy(
+								&username,
+								visibility.clone(),
+							);
+							visibility
+						} else {
+							return Err(ErrorInternalServerError("Database manager not available"));
+						};
+
 						let tidal_api = if let Some(manager) = manager {
 							match manager.get_client_for_subsonic_user(&username).await {
 								Ok(session) => TidalApi::new(session),
@@ -220,6 +257,7 @@ where
 							tidal_api,
 							use_playlists,
 							use_favorites,
+							visibility,
 						});
 						record_auth_attempt(metrics.as_ref(), "success");
 

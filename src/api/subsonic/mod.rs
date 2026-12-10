@@ -11,6 +11,7 @@ pub mod search;
 pub mod starred;
 pub mod system;
 pub mod user;
+pub mod visibility;
 
 use actix_web::web;
 

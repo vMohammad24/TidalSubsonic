@@ -56,7 +56,7 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 		.route("/request_data", web::post().to(request_data));
 }
 
-use crate::util::rate_limit::RateLimiter;
+use crate::util::rate_limit::{RateLimiter, client_peer_key};
 
 static LOGIN_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(5, 60));
 static DATA_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(2, 86400));
@@ -66,11 +66,7 @@ async fn initiate_login(
 	manager: web::Data<TidalClientManager>,
 	store: web::Data<DeviceAuthStore>,
 ) -> impl Responder {
-	let client_ip = req
-		.connection_info()
-		.realip_remote_addr()
-		.unwrap_or("unknown")
-		.to_string();
+	let client_ip = client_peer_key(&req);
 	if !LOGIN_LIMITER.check_and_increment(&client_ip) {
 		return HttpResponse::TooManyRequests()
 			.body("Too many login attempts. Please try again later.");
@@ -370,14 +366,6 @@ async fn delete_account(
 }
 
 async fn request_data(req: HttpRequest, manager: web::Data<TidalClientManager>) -> impl Responder {
-	let client_ip = req
-		.connection_info()
-		.realip_remote_addr()
-		.unwrap_or("unknown")
-		.to_string();
-	if !DATA_LIMITER.check_and_increment(&client_ip) {
-		return HttpResponse::TooManyRequests().body("Rate limit exceeded for data requests.");
-	}
 	let cookie_value = req
 		.cookie("tidal_subsonic_wsid")
 		.map(|c| c.value().to_string());
@@ -391,6 +379,9 @@ async fn request_data(req: HttpRequest, manager: web::Data<TidalClientManager>) 
 		Ok(Some(data)) => data,
 		_ => return HttpResponse::Unauthorized().finish(),
 	};
+	if !DATA_LIMITER.check_and_increment(&tidal_user_id) {
+		return HttpResponse::TooManyRequests().body("Rate limit exceeded for data requests.");
+	}
 
 	let stored_tokens = match manager.db.get_tokens_by_tidal_id(&tidal_user_id).await {
 		Ok(Some(tokens)) => tokens,

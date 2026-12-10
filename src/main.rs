@@ -136,6 +136,7 @@ async fn main() -> std::io::Result<()> {
 			.route("/health", web::get().to(api::health::health_check))
 			.configure(api::auth::config)
 			.configure(api::lastfm::config)
+			.configure(api::portal::config)
 			.configure(api::subsonic::config)
 			.configure(api::ui::config)
 			.configure(api::users::config)

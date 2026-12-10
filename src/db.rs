@@ -2,6 +2,57 @@ use chrono::{DateTime, Utc};
 use sqlx::{Pool, Postgres, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+#[derive(
+	Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize, sqlx::Type,
+)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "blocked_entity_kind", rename_all = "lowercase")]
+pub enum BlockedEntityKind {
+	Artist,
+	Album,
+	Track,
+}
+
+impl std::fmt::Display for BlockedEntityKind {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str(match self {
+			Self::Artist => "artist",
+			Self::Album => "album",
+			Self::Track => "track",
+		})
+	}
+}
+
+impl std::str::FromStr for BlockedEntityKind {
+	type Err = ();
+
+	fn from_str(value: &str) -> Result<Self, Self::Err> {
+		match value {
+			"artist" => Ok(Self::Artist),
+			"album" => Ok(Self::Album),
+			"track" => Ok(Self::Track),
+			_ => Err(()),
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
+pub struct BlockedEntity {
+	pub username: String,
+	pub entity_kind: BlockedEntityKind,
+	pub entity_id: String,
+	pub display_name: Option<String>,
+	pub subtitle: Option<String>,
+	pub image_url: Option<String>,
+	pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RecentScrobble {
+	pub track_id: String,
+	pub played_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct StoredTokens {
 	pub access_token: Option<String>,
@@ -275,6 +326,21 @@ impl DbManager {
 		.execute(&self.pool)
 		.await?;
 		Ok(())
+	}
+
+	pub async fn list_recent_scrobbles(
+		&self,
+		username: &str,
+		limit: i64,
+	) -> Result<Vec<RecentScrobble>, sqlx::Error> {
+		sqlx::query_as::<_, RecentScrobble>(
+			"SELECT track_id, MAX(played_at) AS played_at FROM scrobbles \
+			 WHERE username = $1 GROUP BY track_id ORDER BY played_at DESC LIMIT $2",
+		)
+		.bind(username)
+		.bind(limit.max(0))
+		.fetch_all(&self.pool)
+		.await
 	}
 
 	pub async fn save_web_session(
@@ -741,6 +807,116 @@ impl DbManager {
 
 		Ok(favorites)
 	}
+
+	pub async fn block_entity(
+		&self,
+		username: &str,
+		entity_kind: BlockedEntityKind,
+		entity_id: &str,
+		display_name: Option<&str>,
+		subtitle: Option<&str>,
+		image_url: Option<&str>,
+	) -> Result<BlockedEntity, sqlx::Error> {
+		sqlx::query_as::<_, BlockedEntity>(
+			"INSERT INTO blocked_entities \
+			 (username, entity_kind, entity_id, display_name, subtitle, image_url) \
+			 VALUES ($1, $2, $3, $4, $5, $6) \
+			 ON CONFLICT (username, entity_kind, entity_id) DO UPDATE \
+			 SET display_name = COALESCE(EXCLUDED.display_name, blocked_entities.display_name), \
+			 subtitle = COALESCE(EXCLUDED.subtitle, blocked_entities.subtitle), \
+			 image_url = COALESCE(EXCLUDED.image_url, blocked_entities.image_url) \
+			 RETURNING username, entity_kind, entity_id, display_name, subtitle, image_url, \
+			 created_at",
+		)
+		.bind(username)
+		.bind(entity_kind)
+		.bind(entity_id)
+		.bind(display_name)
+		.bind(subtitle)
+		.bind(image_url)
+		.fetch_one(&self.pool)
+		.await
+	}
+
+	pub async fn unblock_entity(
+		&self,
+		username: &str,
+		entity_kind: BlockedEntityKind,
+		entity_id: &str,
+	) -> Result<bool, sqlx::Error> {
+		let result = sqlx::query(
+			"DELETE FROM blocked_entities \
+			 WHERE username = $1 AND entity_kind = $2 AND entity_id = $3",
+		)
+		.bind(username)
+		.bind(entity_kind)
+		.bind(entity_id)
+		.execute(&self.pool)
+		.await?;
+
+		Ok(result.rows_affected() > 0)
+	}
+
+	pub async fn list_blocked_entities(
+		&self,
+		username: &str,
+	) -> Result<Vec<BlockedEntity>, sqlx::Error> {
+		sqlx::query_as::<_, BlockedEntity>(
+			"SELECT username, entity_kind, entity_id, display_name, subtitle, image_url, created_at \
+			 FROM blocked_entities \
+			 WHERE username = $1 \
+			 ORDER BY created_at DESC, entity_kind, entity_id",
+		)
+		.bind(username)
+		.fetch_all(&self.pool)
+		.await
+	}
+
+	pub async fn save_portal_session(
+		&self,
+		token_hash: &str,
+		username: &str,
+		expires_at: DateTime<Utc>,
+	) -> Result<(), sqlx::Error> {
+		sqlx::query(
+			"INSERT INTO portal_sessions (token_hash, username, expires_at) VALUES ($1, $2, $3) \
+			 ON CONFLICT (token_hash) DO UPDATE SET username = EXCLUDED.username, \
+			 expires_at = EXCLUDED.expires_at",
+		)
+		.bind(token_hash)
+		.bind(username)
+		.bind(expires_at)
+		.execute(&self.pool)
+		.await?;
+		Ok(())
+	}
+
+	pub async fn get_portal_session(
+		&self,
+		token_hash: &str,
+	) -> Result<Option<String>, sqlx::Error> {
+		sqlx::query_scalar(
+			"SELECT username FROM portal_sessions WHERE token_hash = $1 AND expires_at > NOW()",
+		)
+		.bind(token_hash)
+		.fetch_optional(&self.pool)
+		.await
+	}
+
+	pub async fn delete_portal_session(&self, token_hash: &str) -> Result<(), sqlx::Error> {
+		sqlx::query("DELETE FROM portal_sessions WHERE token_hash = $1")
+			.bind(token_hash)
+			.execute(&self.pool)
+			.await?;
+		Ok(())
+	}
+
+	pub async fn delete_expired_portal_sessions(&self) -> Result<u64, sqlx::Error> {
+		let result = sqlx::query("DELETE FROM portal_sessions WHERE expires_at <= NOW()")
+			.execute(&self.pool)
+			.await?;
+		Ok(result.rows_affected())
+	}
 }
 
 #[cfg(test)]
@@ -1017,6 +1193,170 @@ mod tests {
 				.await
 				.unwrap()
 				.is_empty()
+		);
+	}
+
+	#[sqlx::test]
+	async fn test_db_blocked_entities_crud(pool: sqlx::PgPool) {
+		let db = DbManager { pool };
+		let (username, _) = setup_test_user(&db).await;
+
+		let blocked = db
+			.block_entity(
+				&username,
+				BlockedEntityKind::Artist,
+				"303030",
+				Some("Test Artist"),
+				None,
+				None,
+			)
+			.await
+			.expect("Block artist");
+		assert_eq!(blocked.entity_kind, BlockedEntityKind::Artist);
+		assert_eq!(blocked.entity_id, "303030");
+
+		let duplicate = db
+			.block_entity(
+				&username,
+				BlockedEntityKind::Artist,
+				"303030",
+				None,
+				Some("Artist"),
+				None,
+			)
+			.await
+			.expect("Block artist idempotently");
+		assert_eq!(duplicate.created_at, blocked.created_at);
+
+		db.block_entity(
+			&username,
+			BlockedEntityKind::Track,
+			"1056708",
+			Some("Test Track"),
+			Some("Test Artist"),
+			None,
+		)
+		.await
+		.expect("Block track");
+		let artists: Vec<_> = db
+			.list_blocked_entities(&username)
+			.await
+			.expect("List blocked entities")
+			.into_iter()
+			.filter(|entity| entity.entity_kind == BlockedEntityKind::Artist)
+			.collect();
+		assert_eq!(artists.len(), 1);
+		assert_eq!(artists[0].display_name.as_deref(), Some("Test Artist"));
+		assert_eq!(artists[0].subtitle.as_deref(), Some("Artist"));
+		assert_eq!(
+			db.list_blocked_entities(&username)
+				.await
+				.expect("List all blocked entities")
+				.len(),
+			2
+		);
+
+		assert!(
+			db.unblock_entity(&username, BlockedEntityKind::Track, "1056708")
+				.await
+				.expect("Unblock track")
+		);
+		assert!(
+			!db.unblock_entity(&username, BlockedEntityKind::Track, "1056708")
+				.await
+				.expect("Unblock absent track")
+		);
+	}
+
+	#[sqlx::test]
+	async fn test_db_recent_scrobbles_are_deduplicated_and_ordered(pool: sqlx::PgPool) {
+		let db = DbManager { pool };
+		let (username, _) = setup_test_user(&db).await;
+		let now = DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros())
+			.expect("Current timestamp");
+		db.record_scrobble(
+			&username,
+			"track-1",
+			now - chrono::Duration::minutes(3),
+			false,
+		)
+		.await
+		.expect("Record first play");
+		db.record_scrobble(
+			&username,
+			"track-2",
+			now - chrono::Duration::minutes(2),
+			true,
+		)
+		.await
+		.expect("Record second track");
+		db.record_scrobble(
+			&username,
+			"track-1",
+			now - chrono::Duration::minutes(1),
+			true,
+		)
+		.await
+		.expect("Record latest play");
+
+		let recent = db
+			.list_recent_scrobbles(&username, 12)
+			.await
+			.expect("List recent scrobbles");
+		assert_eq!(recent.len(), 2);
+		assert_eq!(recent[0].track_id, "track-1");
+		assert_eq!(recent[0].played_at, now - chrono::Duration::minutes(1));
+		assert_eq!(recent[1].track_id, "track-2");
+	}
+
+	#[sqlx::test]
+	async fn test_db_portal_session_expiry_and_deletion(pool: sqlx::PgPool) {
+		let db = DbManager { pool };
+		let (username, _) = setup_test_user(&db).await;
+
+		db.save_portal_session(
+			"active_hash",
+			&username,
+			Utc::now() + chrono::Duration::hours(1),
+		)
+		.await
+		.expect("Save active portal session");
+		assert_eq!(
+			db.get_portal_session("active_hash")
+				.await
+				.expect("Get active portal session")
+				.as_deref(),
+			Some(username.as_str())
+		);
+
+		db.save_portal_session(
+			"expired_hash",
+			&username,
+			Utc::now() - chrono::Duration::hours(1),
+		)
+		.await
+		.expect("Save expired portal session");
+		assert!(
+			db.get_portal_session("expired_hash")
+				.await
+				.expect("Get expired portal session")
+				.is_none()
+		);
+		assert_eq!(
+			db.delete_expired_portal_sessions()
+				.await
+				.expect("Delete expired portal sessions"),
+			1
+		);
+
+		db.delete_portal_session("active_hash")
+			.await
+			.expect("Delete active portal session");
+		assert!(
+			db.get_portal_session("active_hash")
+				.await
+				.expect("Get deleted portal session")
+				.is_none()
 		);
 	}
 

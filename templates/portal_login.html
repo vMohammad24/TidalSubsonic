@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+
+{% block body_class %}narrow{% endblock %}
+{% block heading %}Subsonic User Login{% endblock %}
+
+{% block styles %}
+    h1 { font-size: 2rem; }
+    p { margin-bottom: 1rem; }
+
+    label {
+        display: block;
+        font-weight: 500;
+        color: white;
+        margin: 1rem 0 0.35rem;
+    }
+
+    input { width: 100%; }
+    button { width: 100%; margin-top: 1.5rem; }
+    .back-link { margin-top: 1rem; }
+{% endblock %}
+
+{% block content %}
+    {% if error %}
+    <div class="notification error" role="alert">Unable to sign in. Check your credentials and try again.</div>
+    {% endif %}
+
+    <div class="card">
+        <p>Sign in with the same username and password you use in your Subsonic client.</p>
+        <form method="post" action="/portal/login">
+            <label for="username">Username</label>
+            <input id="username" name="username" autocomplete="username" required autofocus>
+
+            <label for="password">Password</label>
+            <input id="password" name="password" type="password" autocomplete="current-password" required>
+
+            <button type="submit">Login</button>
+        </form>
+    </div>
+
+    <a href="/" class="button secondary back-link">Back to Tidal Subsonic</a>
+{% endblock %}
