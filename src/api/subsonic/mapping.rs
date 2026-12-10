@@ -50,7 +50,7 @@ fn format_date(date_str: Option<&str>) -> String {
 	String::new()
 }
 
-fn extract_year(date_str: Option<&str>) -> Option<i32> {
+pub(crate) fn extract_year(date_str: Option<&str>) -> Option<i32> {
 	let date_str = date_str?.trim();
 
 	if let Ok(dt) = DateTime::parse_from_rfc3339(date_str) {

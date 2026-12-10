@@ -15,8 +15,8 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 #[derive(Serialize)]
 struct UserResponse {
 	username: String,
-	#[serde(rename = "lastFmUsername")]
-	lastfm_username: Option<String>,
+	#[serde(rename = "listenBrainzUsername")]
+	listenbrainz_username: Option<String>,
 	#[serde(rename = "usePlaylists")]
 	use_playlists: bool,
 	#[serde(rename = "useFavorites")]
@@ -57,7 +57,7 @@ async fn get_users(req: HttpRequest, manager: web::Data<TidalClientManager>) -> 
 		.into_iter()
 		.map(|u| UserResponse {
 			username: u.username,
-			lastfm_username: u.lastfm_username,
+			listenbrainz_username: u.listenbrainz_username,
 			use_playlists: u.use_playlists,
 			use_favorites: u.use_favorites,
 			use_event_batch: u.use_event_batch,

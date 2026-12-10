@@ -10,6 +10,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::api::listenbrainz::{LISTENBRAINZ_CLIENT, ListenBrainzError};
 use crate::db::{BlockedEntity, BlockedEntityKind, DbManager};
 use crate::tidal::api::TidalApi;
 use crate::tidal::manager::TidalClientManager;
@@ -20,11 +21,16 @@ use crate::util::rate_limit::{RateLimiter, client_peer_key};
 const SESSION_COOKIE: &str = "tss_portal_session";
 static LOGIN_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(5, 5 * 60));
 static LOGIN_IP_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(20, 5 * 60));
+static LB_LINK_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(10, 60));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PortalNotice {
 	Blocked,
 	Unblocked,
+	ListenBrainzLinked,
+	ListenBrainzUnlinked,
+	ListenBrainzScrobblingEnabled,
+	ListenBrainzScrobblingDisabled,
 }
 
 impl PortalNotice {
@@ -32,6 +38,10 @@ impl PortalNotice {
 		match code {
 			"blocked" => Some(Self::Blocked),
 			"unblocked" => Some(Self::Unblocked),
+			"listenbrainz_linked" => Some(Self::ListenBrainzLinked),
+			"listenbrainz_unlinked" => Some(Self::ListenBrainzUnlinked),
+			"listenbrainz_scrobbling_enabled" => Some(Self::ListenBrainzScrobblingEnabled),
+			"listenbrainz_scrobbling_disabled" => Some(Self::ListenBrainzScrobblingDisabled),
 			_ => None,
 		}
 	}
@@ -40,6 +50,10 @@ impl PortalNotice {
 		match self {
 			Self::Blocked => "Content blocked",
 			Self::Unblocked => "Content unblocked",
+			Self::ListenBrainzLinked => "ListenBrainz account linked",
+			Self::ListenBrainzUnlinked => "ListenBrainz account unlinked",
+			Self::ListenBrainzScrobblingEnabled => "ListenBrainz scrobbling enabled",
+			Self::ListenBrainzScrobblingDisabled => "ListenBrainz scrobbling disabled",
 		}
 	}
 }
@@ -51,6 +65,12 @@ enum PortalError {
 	NotFound,
 	BlockFailed,
 	UnblockFailed,
+	InvalidListenBrainzToken,
+	ListenBrainzUnavailable,
+	ListenBrainzLinkFailed,
+	ListenBrainzUnlinkFailed,
+	ListenBrainzScrobbleToggleFailed,
+	RateLimited,
 }
 
 impl PortalError {
@@ -61,6 +81,12 @@ impl PortalError {
 			"not_found" => Some(Self::NotFound),
 			"block_failed" => Some(Self::BlockFailed),
 			"unblock_failed" => Some(Self::UnblockFailed),
+			"invalid_listenbrainz_token" => Some(Self::InvalidListenBrainzToken),
+			"listenbrainz_unavailable" => Some(Self::ListenBrainzUnavailable),
+			"listenbrainz_link_failed" => Some(Self::ListenBrainzLinkFailed),
+			"listenbrainz_unlink_failed" => Some(Self::ListenBrainzUnlinkFailed),
+			"listenbrainz_scrobble_toggle_failed" => Some(Self::ListenBrainzScrobbleToggleFailed),
+			"rate_limited" => Some(Self::RateLimited),
 			_ => None,
 		}
 	}
@@ -72,6 +98,14 @@ impl PortalError {
 			Self::NotFound => "Content was not found",
 			Self::BlockFailed => "Could not block content",
 			Self::UnblockFailed => "Could not unblock content",
+			Self::InvalidListenBrainzToken => "Invalid ListenBrainz user token",
+			Self::ListenBrainzUnavailable => "Could not verify token with ListenBrainz",
+			Self::ListenBrainzLinkFailed => "Could not save ListenBrainz link",
+			Self::ListenBrainzUnlinkFailed => "Could not unlink ListenBrainz account",
+			Self::ListenBrainzScrobbleToggleFailed => {
+				"Could not update ListenBrainz scrobbling setting"
+			}
+			Self::RateLimited => "Too many attempts, please try again shortly",
 		}
 	}
 }
@@ -212,6 +246,8 @@ impl RecentItem {
 #[template(path = "portal.html")]
 struct PortalTemplate {
 	username: String,
+	listenbrainz_username: Option<String>,
+	listenbrainz_scrobble_enabled: bool,
 	query: String,
 	notice: Option<&'static str>,
 	error: Option<&'static str>,
@@ -240,6 +276,17 @@ struct SearchQuery {
 struct BlockForm {
 	kind: String,
 	id: i64,
+}
+
+#[derive(Deserialize)]
+struct ListenBrainzLinkForm {
+	token: String,
+}
+
+#[derive(Deserialize)]
+struct ListenBrainzScrobbleForm {
+	#[serde(default)]
+	enabled: Option<String>,
 }
 
 fn render<T: Template>(template: &T) -> HttpResponse {
@@ -414,6 +461,7 @@ async fn dashboard(
 		Ok(username) => username,
 		Err(response) => return response,
 	};
+
 	let session = match manager.get_client_for_subsonic_user(&username).await {
 		Ok(session) => session,
 		Err(error) => {
@@ -450,15 +498,20 @@ async fn dashboard(
 		}
 	}
 
-	let (recent_rows, blocked) = match tokio::try_join!(
+	let (recent_rows, blocked, lb_details) = match tokio::try_join!(
 		db.list_recent_scrobbles(&username, 12),
 		db.list_blocked_entities(&username),
+		db.get_listenbrainz_details(&username),
 	) {
 		Ok(data) => data,
 		Err(error) => {
 			tracing::error!(%error, %username, "Failed to load portal data");
 			return HttpResponse::InternalServerError().finish();
 		}
+	};
+	let (listenbrainz_username, listenbrainz_scrobble_enabled) = match lb_details {
+		Some(link) => (Some(link.listenbrainz_username), link.scrobble_enabled),
+		None => (None, false),
 	};
 	let blocked_set: HashSet<(BlockedEntityKind, i64)> = blocked
 		.iter()
@@ -506,6 +559,8 @@ async fn dashboard(
 
 	render(&PortalTemplate {
 		username,
+		listenbrainz_username,
+		listenbrainz_scrobble_enabled,
 		query: search_query.to_string(),
 		notice,
 		error,
@@ -525,6 +580,7 @@ async fn block(
 		Ok(username) => username,
 		Err(response) => return response,
 	};
+
 	let Ok(kind) = form.kind.parse::<BlockedEntityKind>() else {
 		return redirect("/portal?error=invalid_kind");
 	};
@@ -580,6 +636,7 @@ async fn unblock(
 		Ok(username) => username,
 		Err(response) => return response,
 	};
+
 	let Ok(kind) = form.kind.parse::<BlockedEntityKind>() else {
 		return redirect("/portal?error=invalid_kind");
 	};
@@ -598,6 +655,98 @@ async fn unblock(
 	}
 }
 
+async fn link_listenbrainz(
+	req: HttpRequest,
+	form: web::Form<ListenBrainzLinkForm>,
+	db: web::Data<DbManager>,
+) -> impl Responder {
+	let username = match authenticated_portal_user(&req, &db).await {
+		Ok(username) => username,
+		Err(response) => return response,
+	};
+
+	if !LB_LINK_LIMITER.check_and_increment(&username) {
+		return redirect("/portal?error=rate_limited");
+	}
+
+	let token = form.token.trim();
+	let lb_username = match LISTENBRAINZ_CLIENT.validate_token(token).await {
+		Ok(lb_username) => lb_username,
+		Err(ListenBrainzError::InvalidToken) => {
+			return redirect("/portal?error=invalid_listenbrainz_token");
+		}
+		Err(error) => {
+			tracing::warn!(%error, %username, "Failed to verify ListenBrainz token");
+			return redirect("/portal?error=listenbrainz_unavailable");
+		}
+	};
+
+	let encrypted_token = match crypto::encrypt_string(token) {
+		Ok(enc) => enc,
+		Err(error) => {
+			tracing::error!(%error, %username, "Failed to encrypt ListenBrainz token");
+			return redirect("/portal?error=listenbrainz_link_failed");
+		}
+	};
+
+	match db
+		.link_listenbrainz_account(&username, &encrypted_token, &lb_username)
+		.await
+	{
+		Ok(()) => redirect("/portal?notice=listenbrainz_linked"),
+		Err(error) => {
+			tracing::error!(%error, %username, "Failed to save ListenBrainz link");
+			redirect("/portal?error=listenbrainz_link_failed")
+		}
+	}
+}
+
+async fn unlink_listenbrainz(req: HttpRequest, db: web::Data<DbManager>) -> impl Responder {
+	let username = match authenticated_portal_user(&req, &db).await {
+		Ok(username) => username,
+		Err(response) => return response,
+	};
+
+	match db.unlink_listenbrainz_account(&username).await {
+		Ok(()) => redirect("/portal?notice=listenbrainz_unlinked"),
+		Err(error) => {
+			tracing::error!(%error, %username, "Failed to unlink ListenBrainz account");
+			redirect("/portal?error=listenbrainz_unlink_failed")
+		}
+	}
+}
+
+async fn toggle_listenbrainz_scrobbling(
+	req: HttpRequest,
+	form: web::Form<ListenBrainzScrobbleForm>,
+	db: web::Data<DbManager>,
+) -> impl Responder {
+	let username = match authenticated_portal_user(&req, &db).await {
+		Ok(username) => username,
+		Err(response) => return response,
+	};
+
+	let enabled = matches!(form.enabled.as_deref(), Some("true" | "1" | "on"));
+	match db
+		.set_listenbrainz_scrobble_enabled(&username, enabled)
+		.await
+	{
+		Ok(true) => {
+			let notice = if enabled {
+				"listenbrainz_scrobbling_enabled"
+			} else {
+				"listenbrainz_scrobbling_disabled"
+			};
+			redirect(&format!("/portal?notice={notice}"))
+		}
+		Ok(false) => redirect("/portal?error=listenbrainz_scrobble_toggle_failed"),
+		Err(error) => {
+			tracing::error!(%error, %username, "Failed to update ListenBrainz scrobbling setting");
+			redirect("/portal?error=listenbrainz_scrobble_toggle_failed")
+		}
+	}
+}
+
 pub fn config(cfg: &mut web::ServiceConfig) {
 	cfg.service(
 		web::scope("/portal")
@@ -606,7 +755,13 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 			.route("/login", web::post().to(login))
 			.route("/logout", web::post().to(logout))
 			.route("/block", web::post().to(block))
-			.route("/unblock", web::post().to(unblock)),
+			.route("/unblock", web::post().to(unblock))
+			.route("/listenbrainz/link", web::post().to(link_listenbrainz))
+			.route("/listenbrainz/unlink", web::post().to(unlink_listenbrainz))
+			.route(
+				"/listenbrainz/scrobbling",
+				web::post().to(toggle_listenbrainz_scrobbling),
+			),
 	);
 }
 
@@ -652,11 +807,51 @@ mod tests {
 			PortalNotice::from_code("unblocked").map(PortalNotice::message),
 			Some("Content unblocked")
 		);
+		assert_eq!(
+			PortalNotice::from_code("listenbrainz_linked").map(PortalNotice::message),
+			Some("ListenBrainz account linked")
+		);
+		assert_eq!(
+			PortalNotice::from_code("listenbrainz_unlinked").map(PortalNotice::message),
+			Some("ListenBrainz account unlinked")
+		);
+		assert_eq!(
+			PortalNotice::from_code("listenbrainz_scrobbling_enabled").map(PortalNotice::message),
+			Some("ListenBrainz scrobbling enabled")
+		);
+		assert_eq!(
+			PortalNotice::from_code("listenbrainz_scrobbling_disabled").map(PortalNotice::message),
+			Some("ListenBrainz scrobbling disabled")
+		);
 		assert_eq!(PortalNotice::from_code("Fake phishing banner"), None);
 
 		assert_eq!(
 			PortalError::from_code("invalid_kind").map(PortalError::message),
 			Some("Invalid content type")
+		);
+		assert_eq!(
+			PortalError::from_code("invalid_listenbrainz_token").map(PortalError::message),
+			Some("Invalid ListenBrainz user token")
+		);
+		assert_eq!(
+			PortalError::from_code("listenbrainz_unavailable").map(PortalError::message),
+			Some("Could not verify token with ListenBrainz")
+		);
+		assert_eq!(
+			PortalError::from_code("listenbrainz_link_failed").map(PortalError::message),
+			Some("Could not save ListenBrainz link")
+		);
+		assert_eq!(
+			PortalError::from_code("listenbrainz_unlink_failed").map(PortalError::message),
+			Some("Could not unlink ListenBrainz account")
+		);
+		assert_eq!(
+			PortalError::from_code("listenbrainz_scrobble_toggle_failed").map(PortalError::message),
+			Some("Could not update ListenBrainz scrobbling setting")
+		);
+		assert_eq!(
+			PortalError::from_code("rate_limited").map(PortalError::message),
+			Some("Too many attempts, please try again shortly")
 		);
 		assert_eq!(PortalError::from_code("Injected error text"), None);
 	}

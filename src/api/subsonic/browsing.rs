@@ -1,4 +1,4 @@
-use crate::api::lastfm::LASTFM_CLIENT;
+use crate::api::listenbrainz::LISTENBRAINZ_CLIENT;
 use crate::api::subsonic::models::{
 	AlbumList, Artist, Child, Directory, Index, Indexes, InternetRadioStations, MusicFolder,
 	MusicFolders, SimilarSongs, SubsonicResponseWrapper, TopSongs,
@@ -8,6 +8,7 @@ use crate::api::subsonic::{mapping, middleware::SubsonicContext};
 use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE};
 use crate::tidal::manager::TidalClientManager;
 use actix_web::{Responder, web};
+use chrono::Datelike;
 use futures_util::{StreamExt, stream};
 use rand::seq::IteratorRandom;
 use regex::Regex;
@@ -196,11 +197,6 @@ pub async fn get_album_info(
 		};
 
 		if let Some(album) = album.filter(|album| subsonic_ctx.visibility.allows_album(album)) {
-			let primary_artist = album
-				.artists
-				.as_ref()
-				.and_then(|a| a.first())
-				.or(album.artist.as_ref());
 			let info = crate::api::subsonic::models::AlbumInfo {
 				notes: None,
 				music_brainz_id: None,
@@ -210,11 +206,7 @@ pub async fn get_album_info(
 					.cover
 					.as_ref()
 					.map(|c| api.get_image_url(c, 1280, 1280)),
-				last_fm_url: Some(format!(
-					"https://www.last.fm/music/{}/{}",
-					urlencoding::encode(primary_artist.map(|a| a.name.as_str()).unwrap_or("")),
-					urlencoding::encode(&album.title)
-				)),
+				last_fm_url: None,
 			};
 
 			if is_v2 {
@@ -297,10 +289,7 @@ pub async fn get_artist_info(
 				.picture
 				.as_ref()
 				.map(|p| api.get_image_url(p, 1500, 1500)),
-			last_fm_url: Some(format!(
-				"https://www.last.fm/music/{}",
-				urlencoding::encode(&artist.name)
-			)),
+			last_fm_url: None,
 		};
 
 		if is_v2 {
@@ -435,6 +424,38 @@ pub struct AlbumListQuery {
 	pub r#type: String,
 	pub size: Option<i32>,
 	pub offset: Option<i32>,
+	#[serde(rename = "fromYear")]
+	pub from_year: Option<i32>,
+	#[serde(rename = "toYear")]
+	pub to_year: Option<i32>,
+}
+
+fn by_year_routes_to_newest(
+	from_year: Option<i32>,
+	to_year: Option<i32>,
+	current_year: i32,
+) -> bool {
+	match (from_year, to_year) {
+		(None, None) => true,
+		(Some(from), None) => from >= current_year,
+		(None, Some(_)) => false,
+		(Some(from), Some(to)) => from >= current_year && (to >= current_year || to <= 1900),
+	}
+}
+
+fn album_matches_year_filter(
+	year: Option<i32>,
+	from_year: Option<i32>,
+	to_year: Option<i32>,
+) -> bool {
+	let (min_year, max_year) = match (from_year, to_year) {
+		(Some(from), Some(to)) => (Some(from.min(to)), Some(from.max(to))),
+		(Some(from), None) => (Some(from), None),
+		(None, Some(to)) => (None, Some(to)),
+		(None, None) => (None, None),
+	};
+
+	year.is_some_and(|y| min_year.is_none_or(|min| y >= min) && max_year.is_none_or(|max| y <= max))
 }
 
 pub async fn get_album_list(
@@ -446,77 +467,201 @@ pub async fn get_album_list(
 	let api = &subsonic_ctx.tidal_api;
 	let size = list_query.size.unwrap_or(10).clamp(1, 500) as usize;
 	let offset = list_query.offset.unwrap_or(0).max(0) as u32;
+	let current_year = chrono::Utc::now().year();
+	let effective_type = if list_query.r#type == "byYear"
+		&& by_year_routes_to_newest(list_query.from_year, list_query.to_year, current_year)
+	{
+		"newest"
+	} else {
+		list_query.r#type.as_str()
+	};
+
+	tracing::debug!(
+		user = %subsonic_ctx.user,
+		list_type = %list_query.r#type,
+		effective_type,
+		from_year = ?list_query.from_year,
+		to_year = ?list_query.to_year,
+		size,
+		offset,
+		"Handling getAlbumList"
+	);
 
 	let mut subsonic_albums = Vec::with_capacity(size);
 	let mut fetched_via_external = false;
 
-	if matches!(list_query.r#type.as_str(), "random" | "recent" | "frequent")
-		&& let Ok(Some((session_key, username))) =
-			manager.db.get_lastfm_details(&subsonic_ctx.user).await
+	if matches!(effective_type, "random" | "recent" | "frequent" | "newest")
+		&& let Ok(Some(link)) = manager
+			.db
+			.get_listenbrainz_details(&subsonic_ctx.user)
+			.await
 	{
-		let lfm_limit = (size + offset as usize).max(20) as u32;
-		let lfm_res = match list_query.r#type.as_str() {
+		let token = match crate::util::crypto::decrypt_string(&link.listenbrainz_token) {
+			Ok(token) => Some(token),
+			Err(error) => {
+				tracing::warn!(
+					user = %subsonic_ctx.user,
+					error = %error,
+					"Failed to decrypt ListenBrainz token"
+				);
+				None
+			}
+		};
+		let username = link.listenbrainz_username;
+		let lb_limit = (size + offset as usize).max(20) as u32;
+		let lb_res = match effective_type {
 			"random" => {
-				LASTFM_CLIENT
-					.random_albums(&username, &session_key, lfm_limit)
+				LISTENBRAINZ_CLIENT
+					.random_albums(&username, token.as_deref(), lb_limit)
 					.await
 			}
 			"recent" => {
-				LASTFM_CLIENT
-					.recent_tracks(&username, &session_key, lfm_limit)
+				LISTENBRAINZ_CLIENT
+					.recent_tracks(&username, token.as_deref(), lb_limit)
 					.await
 			}
 			"frequent" => {
-				LASTFM_CLIENT
-					.top_albums(&username, &session_key, lfm_limit, None)
+				LISTENBRAINZ_CLIENT
+					.top_albums(&username, token.as_deref(), lb_limit, None)
 					.await
 			}
-			_ => LASTFM_CLIENT.top_albums_by_tags(&username, lfm_limit).await,
+			"newest" => {
+				LISTENBRAINZ_CLIENT
+					.fresh_releases(&username, token.as_deref(), lb_limit)
+					.await
+			}
+			_ => unreachable!(),
 		};
 
-		if let Ok(lfm_albums) = lfm_res {
-			let mut search_stream = stream::iter(lfm_albums)
-				.map(|lfm| {
-					let query = format!("{} {}", lfm.album, lfm.artist);
-					async move { api.search(&query, 1, 0).await.ok() }
-				})
-				.buffered(50);
+		match lb_res {
+			Ok(lb_albums) if !lb_albums.is_empty() => {
+				tracing::debug!(
+					user = %subsonic_ctx.user,
+					listenbrainz_user = %username,
+					list_type = effective_type,
+					fetched = lb_albums.len(),
+					albums = ?lb_albums,
+					"ListenBrainz returned albums for getAlbumList"
+				);
+				let mut search_stream = stream::iter(lb_albums)
+					.map(|lb| {
+						let query = format!("{} {}", lb.album, lb.artist);
+						async move { api.search(&query, 1, 0).await.ok() }
+					})
+					.buffered(50);
 
-			let mut skipped = 0;
-			while let Some(Some(search_res)) = search_stream.next().await {
-				if let Some(item) = search_res.albums.and_then(|a| a.items.into_iter().next()) {
-					if !subsonic_ctx.visibility.allows_album(&item) {
-						continue;
-					}
-					if skipped < offset {
-						skipped += 1;
-						continue;
-					}
+				let mut skipped = 0;
+				while let Some(Some(search_res)) = search_stream.next().await {
+					if let Some(item) = search_res.albums.and_then(|a| a.items.into_iter().next()) {
+						if !subsonic_ctx.visibility.allows_album(&item) {
+							continue;
+						}
+						if skipped < offset {
+							skipped += 1;
+							continue;
+						}
 
-					subsonic_albums.push(
-						crate::api::subsonic::mapping::map_tidal_album_to_subsonic(
-							&item,
-							Some(&subsonic_ctx),
-							None,
-						),
-					);
+						subsonic_albums.push(
+							crate::api::subsonic::mapping::map_tidal_album_to_subsonic(
+								&item,
+								Some(&subsonic_ctx),
+								None,
+							),
+						);
+					}
+					if subsonic_albums.len() >= size {
+						break;
+					}
 				}
-				if subsonic_albums.len() >= size {
-					break;
-				}
+				fetched_via_external = !subsonic_albums.is_empty() || offset > 0;
 			}
-			fetched_via_external = true;
+			Ok(_) => {}
+			Err(error) => {
+				tracing::warn!(
+					user = %subsonic_ctx.user,
+					list_type = effective_type,
+					error = %error,
+					error_debug = ?error,
+					"ListenBrainz album list request failed, falling back to cache"
+				);
+			}
 		}
 	}
 
 	if !fetched_via_external {
-		if list_query.r#type == "random" {
+		if effective_type == "random" {
 			let mut rng = rand::rng();
 			subsonic_albums = ALBUM_CACHE
 				.iter()
 				.filter(|album| subsonic_ctx.visibility.allows_album(&album.1))
 				.sample(&mut rng, size)
 				.into_iter()
+				.map(|album| {
+					crate::api::subsonic::mapping::map_tidal_album_to_subsonic(
+						&album.1,
+						Some(&subsonic_ctx),
+						None,
+					)
+				})
+				.collect();
+		} else if effective_type == "byYear" {
+			let descending = matches!(
+				(list_query.from_year, list_query.to_year),
+				(Some(from), Some(to)) if from > to
+			);
+			let mut albums: Vec<_> = ALBUM_CACHE
+				.iter()
+				.filter_map(|album| {
+					if !subsonic_ctx.visibility.allows_album(&album.1) {
+						return None;
+					}
+					let year = mapping::extract_year(album.1.release_date.as_deref());
+					if album_matches_year_filter(year, list_query.from_year, list_query.to_year) {
+						Some((year.unwrap_or_default(), album))
+					} else {
+						None
+					}
+				})
+				.collect();
+
+			albums.sort_unstable_by(|(year_a, album_a), (year_b, album_b)| {
+				let ord = if descending {
+					year_b.cmp(year_a)
+				} else {
+					year_a.cmp(year_b)
+				};
+				ord.then_with(|| album_a.0.cmp(&album_b.0))
+			});
+
+			subsonic_albums = albums
+				.into_iter()
+				.skip(offset as usize)
+				.take(size)
+				.map(|(_, album)| {
+					crate::api::subsonic::mapping::map_tidal_album_to_subsonic(
+						&album.1,
+						Some(&subsonic_ctx),
+						None,
+					)
+				})
+				.collect();
+		} else if effective_type == "newest" {
+			let mut albums: Vec<_> = ALBUM_CACHE
+				.iter()
+				.filter(|album| subsonic_ctx.visibility.allows_album(&album.1))
+				.collect();
+			albums.sort_unstable_by(|a, b| {
+				b.1.release_date
+					.as_deref()
+					.unwrap_or("")
+					.cmp(a.1.release_date.as_deref().unwrap_or(""))
+					.then_with(|| a.0.cmp(&b.0))
+			});
+
+			subsonic_albums = albums
+				.into_iter()
+				.skip(offset as usize)
+				.take(size)
 				.map(|album| {
 					crate::api::subsonic::mapping::map_tidal_album_to_subsonic(
 						&album.1,
@@ -811,11 +956,11 @@ pub async fn get_internet_radio_stations() -> impl Responder {
 mod tests {
 	use super::*;
 	use actix_web::body::to_bytes;
-	use actix_web::test;
+	use actix_web::test::TestRequest;
 
 	#[actix_web::test]
 	async fn test_get_music_folders_response() {
-		let req = test::TestRequest::get()
+		let req = TestRequest::get()
 			.uri("/rest/getMusicFolders")
 			.to_http_request();
 		let resp = get_music_folders().await.respond_to(&req);
@@ -829,7 +974,7 @@ mod tests {
 
 	#[actix_web::test]
 	async fn test_get_internet_radio_stations_response() {
-		let req = test::TestRequest::get()
+		let req = TestRequest::get()
 			.uri("/rest/getInternetRadioStations")
 			.to_http_request();
 		let resp = get_internet_radio_stations().await.respond_to(&req);
@@ -838,5 +983,49 @@ mod tests {
 		let body_bytes = to_bytes(resp.into_body()).await.unwrap_or_default();
 		let body_str = String::from_utf8_lossy(&body_bytes);
 		assert!(body_str.contains("<internetRadioStations"));
+	}
+
+	#[test]
+	fn test_by_year_routes_to_newest() {
+		assert!(by_year_routes_to_newest(None, None, 2026));
+		assert!(by_year_routes_to_newest(Some(2026), None, 2026));
+		assert!(!by_year_routes_to_newest(None, Some(2026), 2026));
+		assert!(by_year_routes_to_newest(Some(2026), Some(2026), 2026));
+		assert!(by_year_routes_to_newest(Some(2026), Some(0), 2026));
+		assert!(by_year_routes_to_newest(Some(2027), Some(2027), 2026));
+
+		assert!(!by_year_routes_to_newest(Some(2025), None, 2026));
+		assert!(!by_year_routes_to_newest(None, Some(2025), 2026));
+		assert!(!by_year_routes_to_newest(Some(2020), Some(2025), 2026));
+		assert!(!by_year_routes_to_newest(Some(2026), Some(2020), 2026));
+	}
+
+	#[test]
+	fn test_album_matches_year_filter() {
+		assert!(album_matches_year_filter(
+			Some(2022),
+			Some(2020),
+			Some(2025)
+		));
+		assert!(album_matches_year_filter(
+			Some(2022),
+			Some(2025),
+			Some(2020)
+		));
+		assert!(!album_matches_year_filter(
+			Some(2019),
+			Some(2025),
+			Some(2020)
+		));
+		assert!(!album_matches_year_filter(
+			Some(2026),
+			Some(2025),
+			Some(2020)
+		));
+		assert!(album_matches_year_filter(Some(2023), Some(2020), None));
+		assert!(!album_matches_year_filter(Some(2019), Some(2020), None));
+		assert!(album_matches_year_filter(Some(2020), None, Some(2020)));
+		assert!(!album_matches_year_filter(Some(2021), None, Some(2020)));
+		assert!(!album_matches_year_filter(None, Some(2020), Some(2025)));
 	}
 }

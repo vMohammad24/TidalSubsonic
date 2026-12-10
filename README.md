@@ -17,7 +17,7 @@ This is an open-source verison of an old project of mine, based on the Subsonic 
 *   **Caching:** Built with `moka` to aggressively cache API responses, album metadata, and track information, drastically reducing Tidal API limits and ensuring BLAZINGLY-fast client load times.
 
 ### Integrations
-*   **Last.fm:** link your last.fm account via oauth to generate dynamic, personalized Subsonic feeds (Random, Recent, and Frequent albums) based on your scrobble history.
+*   **ListenBrainz:** link your ListenBrainz account via user token in the User Portal (`/portal`) to submit now-playing/listens and generate dynamic, personalized Subsonic feeds (Random, Recent, Frequent, and Newest albums) based on your listening history. Set `LISTENBRAINZ_API_URL` to use a custom or self-hosted ListenBrainz-compatible server.
 *   **Prometheus:** set `PROMETHEUS_ENABLED=true` to run a separate metrics server at `http://127.0.0.1:9090/metrics`. Set `PROMETHEUS_PORT` to change its port.
 
 Prometheus exports the following service-specific metric families:

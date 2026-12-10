@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT listenbrainz_token, listenbrainz_username, scrobble_enabled FROM user_listenbrainz_links WHERE subsonic_username = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "listenbrainz_token",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "user_listenbrainz_links",
+            "name": "listenbrainz_token"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "listenbrainz_username",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "user_listenbrainz_links",
+            "name": "listenbrainz_username"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "scrobble_enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "user_listenbrainz_links",
+            "name": "scrobble_enabled"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e42f85e01ba1831387cadb6a5906e1648d3612bb2cb5065d67a19ca12e75a8fc"
+}

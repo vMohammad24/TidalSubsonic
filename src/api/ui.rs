@@ -55,7 +55,16 @@ pub struct UsersListTemplate {
 	pub users: Vec<UserInfo>,
 }
 
-async fn render_user_update(
+fn escape_html(input: &str) -> String {
+	input
+		.replace('&', "&amp;")
+		.replace('<', "&lt;")
+		.replace('>', "&gt;")
+		.replace('"', "&quot;")
+		.replace('\'', "&#39;")
+}
+
+pub(crate) async fn render_user_update(
 	req: &HttpRequest,
 	session: &Session,
 	manager: &TidalClientManager,
@@ -77,11 +86,11 @@ async fn render_user_update(
 					let oob_notification = match s {
 						StatusMessage::Success(m) => format!(
 							r#"<div id="notification" hx-swap-oob="true" class="notification success">{}</div>"#,
-							m
+							escape_html(&m)
 						),
 						StatusMessage::Error(m) => format!(
 							r#"<div id="notification" hx-swap-oob="true" class="notification error">Error: {}</div>"#,
-							m
+							escape_html(&m)
 						),
 					};
 					response_body.push_str(&oob_notification);

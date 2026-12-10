@@ -75,6 +75,48 @@
     .search-group[open] summary { border-bottom: 1px solid var(--separator); }
     .search-group .item-list { padding: 0 1.5rem; }
 
+    .toggle-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 1rem;
+        margin-top: 1rem;
+        padding-top: 1rem;
+        border-top: 1px solid var(--separator);
+    }
+    .toggle-label { color: var(--text-color); font-size: 0.95rem; }
+    .switch {
+        position: relative;
+        display: inline-block;
+        width: 44px;
+        height: 24px;
+        flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+        position: absolute;
+        inset: 0;
+        cursor: pointer;
+        background: rgba(255, 255, 255, 0.15);
+        border: 1px solid var(--separator);
+        border-radius: 999px;
+        transition: background-color 0.2s;
+    }
+    .slider::before {
+        content: "";
+        position: absolute;
+        width: 18px;
+        height: 18px;
+        left: 2px;
+        top: 2px;
+        background: white;
+        border-radius: 50%;
+        transition: transform 0.2s;
+    }
+    .switch input:checked + .slider { background: var(--accent-color); border-color: var(--accent-color); }
+    .switch input:checked + .slider::before { transform: translateX(20px); }
+    .switch input:focus-visible + .slider { outline: 2px solid var(--accent-color); outline-offset: 2px; }
+
     @media (max-width: 768px) {
         .search-form { grid-template-columns: 1fr; }
         .search-form label { grid-column: auto; }
@@ -105,6 +147,39 @@
                 <button type="submit">Search</button>
             </form>
         </div>
+    </section>
+
+    <section>
+        <h2>ListenBrainz</h2>
+        {% if let Some(lb) = listenbrainz_username %}
+        <div class="card">
+            <div class="auth-header">
+                <div>Connected as <strong>{{ lb }}</strong></div>
+                <form method="post" action="/portal/listenbrainz/unlink">
+                    <button type="submit" class="secondary">Unlink</button>
+                </form>
+            </div>
+            <form class="toggle-row" method="post" action="/portal/listenbrainz/scrobbling">
+                <label class="toggle-label" for="lb-scrobble-toggle">Submit plays and now-playing to ListenBrainz</label>
+                <div class="buttons">
+                    <label class="switch">
+                        <input id="lb-scrobble-toggle" type="checkbox" name="enabled" value="true" {% if listenbrainz_scrobble_enabled %}checked{% endif %} onchange="this.form.submit()">
+                        <span class="slider"></span>
+                    </label>
+                    <noscript><button type="submit" class="small secondary">Save</button></noscript>
+                </div>
+            </form>
+        </div>
+        {% else %}
+        <div class="card">
+            <p>Link your ListenBrainz account to scrobble plays and personalize Subsonic album feeds.</p>
+            <form class="search-form" method="post" action="/portal/listenbrainz/link">
+                <label for="lb-token">ListenBrainz User Token</label>
+                <input id="lb-token" type="password" name="token" placeholder="Paste your ListenBrainz user token" autocomplete="off" required>
+                <button type="submit">Link</button>
+            </form>
+        </div>
+        {% endif %}
     </section>
 
     {% if !results.is_empty() %}

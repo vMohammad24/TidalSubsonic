@@ -4,10 +4,10 @@
         <div class="user-details">
             <div class="user-info">
                 <strong>{{ user.username }}</strong>
-                {% if let Some(lastfm) = user.lastfm_username %}
-                <span class="lastfm-username">(Last.fm: {{ lastfm }})</span>
+                {% if let Some(lb) = user.listenbrainz_username %}
+                <span class="listenbrainz-username">(ListenBrainz: {{ lb }})</span>
                 {% else %}
-                <span class="lastfm-username not-linked">(Not linked)</span>
+                <span class="listenbrainz-username not-linked">(Not linked)</span>
                 {% endif %}
                 <span class="scrobble-count">{{user.scrobbles}} Scrobbles</span>
             </div>
@@ -31,10 +31,12 @@
             </form>
         </div>
         <div class="user-actions">
-            <form hx-post="/lastfm/link" hx-swap="none">
+            {% if user.listenbrainz_username.is_some() %}
+            <form hx-post="/listenbrainz/unlink" hx-target="#users-list-container">
                 <input type="hidden" name="username" value="{{ user.username }}">
-                <button type="submit" class="button">Link Last.fm</button>
+                <button type="submit" class="button secondary">Unlink ListenBrainz</button>
             </form>
+            {% endif %}
             <form hx-post="/users/delete" hx-target="#users-list-container" hx-confirm="Are you sure you want to delete this user? This cannot be undone.">
                 <input type="hidden" name="username" value="{{ user.username }}">
                 <button type="submit" class="button danger">Delete</button>

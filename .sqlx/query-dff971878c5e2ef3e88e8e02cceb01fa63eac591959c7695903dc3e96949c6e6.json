@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO user_listenbrainz_links (subsonic_username, listenbrainz_token, listenbrainz_username) VALUES ($1, $2, $3) ON CONFLICT (subsonic_username) DO UPDATE SET listenbrainz_token = EXCLUDED.listenbrainz_token, listenbrainz_username = EXCLUDED.listenbrainz_username",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Text",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dff971878c5e2ef3e88e8e02cceb01fa63eac591959c7695903dc3e96949c6e6"
+}

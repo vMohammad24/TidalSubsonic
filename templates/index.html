@@ -8,12 +8,6 @@
                 setupNotificationTimeout();
             }
         });
-
-        document.addEventListener('copyToClipboard', function(evt) {
-            if (evt.detail.value) {
-                navigator.clipboard.writeText(evt.detail.value);
-            }
-        });
     </script>
 {% endblock %}
 
@@ -90,7 +84,7 @@
             gap: 0.5rem;
         }
 
-        .lastfm-username {
+        .listenbrainz-username {
             font-size: 0.9rem;
             color: var(--muted-color);
         }
@@ -98,7 +92,7 @@
             font-size: 0.9rem;
             color: var(--muted-color);
         }
-        .lastfm-username.not-linked {
+        .listenbrainz-username.not-linked {
             font-style: italic;
         }
 

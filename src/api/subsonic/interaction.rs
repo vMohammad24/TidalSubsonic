@@ -1,4 +1,4 @@
-use crate::api::lastfm::{LASTFM_CLIENT, ScrobbleTrack};
+use crate::api::listenbrainz::{LISTENBRAINZ_CLIENT, ScrobbleTrack};
 use crate::api::subsonic::models::{PlayQueue, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::{DbManager, PlayQueue as DbPlayQueue};
@@ -13,6 +13,72 @@ use tracing::Instrument;
 pub struct SetRatingQuery {
 	pub id: String,
 	pub rating: i32,
+}
+
+fn normalize_scrobble_timestamp(ts: i64) -> i64 {
+	if ts > 1_000_000_000_000 {
+		ts / 1000
+	} else {
+		ts
+	}
+}
+
+fn non_empty_trimmed(value: &str) -> Option<String> {
+	let trimmed = value.trim();
+	if trimmed.is_empty() {
+		None
+	} else {
+		Some(trimmed.to_string())
+	}
+}
+
+fn resolve_track_artist_name(track: &crate::tidal::models::entities::Track) -> Option<String> {
+	non_empty_trimmed(&track.artist.name)
+		.or_else(|| {
+			track
+				.artists
+				.iter()
+				.find_map(|artist| non_empty_trimmed(&artist.name))
+		})
+		.or_else(|| {
+			track
+				.album
+				.artist
+				.as_ref()
+				.and_then(|artist| non_empty_trimmed(&artist.name))
+		})
+		.or_else(|| {
+			track.album.artists.as_ref().and_then(|artists| {
+				artists
+					.iter()
+					.find_map(|artist| non_empty_trimmed(&artist.name))
+			})
+		})
+}
+
+async fn resolve_scrobble_artist(
+	api: &crate::tidal::api::TidalApi,
+	track: &crate::tidal::models::entities::Track,
+) -> Option<String> {
+	if let Some(artist) = resolve_track_artist_name(track) {
+		return Some(artist);
+	}
+	if track.album.id > 0
+		&& let Ok(album) = api.get_album(track.album.id).await
+	{
+		return album
+			.artist
+			.as_ref()
+			.and_then(|artist| non_empty_trimmed(&artist.name))
+			.or_else(|| {
+				album.artists.as_ref().and_then(|artists| {
+					artists
+						.iter()
+						.find_map(|artist| non_empty_trimmed(&artist.name))
+				})
+			});
+	}
+	None
 }
 
 pub async fn set_rating(query: web::Query<SetRatingQuery>) -> impl Responder {
@@ -40,7 +106,7 @@ pub async fn scrobble(
 			ids.push(v);
 		} else if k == "time" {
 			if let Ok(t) = v.parse::<i64>() {
-				times.push(t);
+				times.push(normalize_scrobble_timestamp(t));
 			}
 		} else if k == "submission" && v == "false" {
 			submission = false;
@@ -52,14 +118,30 @@ pub async fn scrobble(
 	}
 
 	let api = &subsonic_ctx.tidal_api;
-	let lastfm_session_key = if LASTFM_CLIENT.is_configured() {
-		db.get_lastfm_details(&subsonic_ctx.user)
-			.await
-			.ok()
-			.flatten()
-			.map(|details| details.0)
-	} else {
-		None
+	let listenbrainz_token = match db.get_listenbrainz_details(&subsonic_ctx.user).await {
+		Ok(Some(link)) if link.scrobble_enabled => {
+			match crate::util::crypto::decrypt_string(&link.listenbrainz_token) {
+				Ok(token) => Some(token),
+				Err(error) => {
+					tracing::warn!(
+						user = %subsonic_ctx.user,
+						error = %error,
+						"Failed to decrypt ListenBrainz token"
+					);
+					None
+				}
+			}
+		}
+		Ok(Some(_)) => None,
+		Ok(None) => None,
+		Err(error) => {
+			tracing::warn!(
+				user = %subsonic_ctx.user,
+				error = %error,
+				"Failed to load ListenBrainz link"
+			);
+			None
+		}
 	};
 
 	if !submission {
@@ -75,16 +157,42 @@ pub async fn scrobble(
 				.record_scrobble(&subsonic_ctx.user, &ids[0], played_at, false)
 				.await;
 
-			if let Some(session_key) = &lastfm_session_key {
-				let _ = LASTFM_CLIENT
-					.now_playing(
-						session_key,
-						&track.title,
-						&track.artist.name,
-						Some(&track.album.title),
-						Some(track.duration),
-					)
-					.await;
+			if let Some(token) = listenbrainz_token {
+				let title = track.title.trim().to_string();
+				if let Some(artist) = resolve_scrobble_artist(api, &track).await
+					&& !title.is_empty()
+				{
+					let album_title = non_empty_trimmed(&track.album.title);
+					let user = subsonic_ctx.user.clone();
+					let duration = track.duration;
+					let span = tracing::Span::current();
+					tokio::spawn(
+						async move {
+							if let Err(error) = LISTENBRAINZ_CLIENT
+								.now_playing(
+									&token,
+									&title,
+									&artist,
+									album_title.as_deref(),
+									Some(duration),
+								)
+								.await
+							{
+								tracing::warn!(
+									user = %user,
+									error = %error,
+									"Failed to submit now playing to ListenBrainz"
+								);
+							}
+						}
+						.instrument(span),
+					);
+				} else {
+					tracing::debug!(
+						track_id = track.id,
+						"Skipping ListenBrainz now_playing due to missing artist or title"
+					);
+				}
 			}
 		}
 	} else {
@@ -131,13 +239,22 @@ pub async fn scrobble(
 					});
 				}
 
-				scrobbles.push(ScrobbleTrack {
-					track: track.title,
-					artist: track.artist.name,
-					album: Some(track.album.title),
-					duration: Some(track.duration),
-					timestamp,
-				});
+				if let Some(artist) = resolve_scrobble_artist(api, &track).await
+					&& !track.title.trim().is_empty()
+				{
+					scrobbles.push(ScrobbleTrack {
+						track: track.title.trim().to_string(),
+						artist,
+						album: non_empty_trimmed(&track.album.title),
+						duration: Some(track.duration),
+						timestamp,
+					});
+				} else {
+					tracing::debug!(
+						track_id = track.id,
+						"Skipping ListenBrainz scrobble due to missing artist or title"
+					);
+				}
 			}
 		}
 
@@ -153,9 +270,22 @@ pub async fn scrobble(
 		}
 
 		if !scrobbles.is_empty()
-			&& let Some(session_key) = &lastfm_session_key
+			&& let Some(token) = listenbrainz_token
 		{
-			let _ = LASTFM_CLIENT.scrobble(session_key, &scrobbles).await;
+			let user = subsonic_ctx.user.clone();
+			let span = tracing::Span::current();
+			tokio::spawn(
+				async move {
+					if let Err(error) = LISTENBRAINZ_CLIENT.scrobble(&token, &scrobbles).await {
+						tracing::warn!(
+							user = %user,
+							error = %error,
+							"Failed to submit scrobbles to ListenBrainz"
+						);
+					}
+				}
+				.instrument(span),
+			);
 		}
 	}
 
@@ -291,5 +421,69 @@ async fn get_play_queue_impl(
 			0,
 			&format!("Failed to retrieve play queue: {}", e),
 		)),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::tidal::models::entities::{Album, Artist, Track};
+
+	#[test]
+	fn test_resolve_track_artist_name_fallbacks() {
+		let mut track = Track::default();
+		track.artist.name = "Primary Artist".to_string();
+		track.artists.push(Artist {
+			name: "Secondary Artist".to_string(),
+			..Default::default()
+		});
+		assert_eq!(
+			resolve_track_artist_name(&track).as_deref(),
+			Some("Primary Artist")
+		);
+
+		track.artist.name = "   ".to_string();
+		assert_eq!(
+			resolve_track_artist_name(&track).as_deref(),
+			Some("Secondary Artist")
+		);
+
+		track.artists.clear();
+		track.album = Album {
+			artist: Some(Artist {
+				name: "Album Artist".to_string(),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		assert_eq!(
+			resolve_track_artist_name(&track).as_deref(),
+			Some("Album Artist")
+		);
+
+		track.album.artist = Some(Artist {
+			name: "".to_string(),
+			..Default::default()
+		});
+		track.album.artists = Some(vec![Artist {
+			name: "Album Artists Entry".to_string(),
+			..Default::default()
+		}]);
+		assert_eq!(
+			resolve_track_artist_name(&track).as_deref(),
+			Some("Album Artists Entry")
+		);
+
+		track.album.artists = None;
+		assert_eq!(resolve_track_artist_name(&track), None);
+	}
+
+	#[test]
+	fn test_normalize_scrobble_timestamp_handles_ms_and_secs() {
+		assert_eq!(
+			normalize_scrobble_timestamp(1_765_387_200_000),
+			1_765_387_200
+		);
+		assert_eq!(normalize_scrobble_timestamp(1_765_387_200), 1_765_387_200);
 	}
 }

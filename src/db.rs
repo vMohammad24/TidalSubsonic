@@ -87,6 +87,13 @@ pub struct DbManager {
 	pub pool: Pool<Postgres>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ListenBrainzLink {
+	pub listenbrainz_token: String,
+	pub listenbrainz_username: String,
+	pub scrobble_enabled: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct UserExportData {
 	pub username: String,
@@ -94,7 +101,7 @@ pub struct UserExportData {
 	pub use_playlists: bool,
 	pub use_favorites: bool,
 	pub use_event_batch: bool,
-	pub lastfm_username: Option<String>,
+	pub listenbrainz_username: Option<String>,
 }
 
 impl DbManager {
@@ -267,41 +274,57 @@ impl DbManager {
 		Ok(details.is_some_and(|(owner_id, _, _, _, _)| owner_id == tidal_user_id))
 	}
 
-	pub async fn link_lastfm_account(
+	pub async fn link_listenbrainz_account(
 		&self,
 		subsonic_username: &str,
-		session_key: &str,
-		lastfm_username: &str,
+		token: &str,
+		listenbrainz_username: &str,
 	) -> Result<(), sqlx::Error> {
 		sqlx::query!(
-            "INSERT INTO user_lastfm_links (subsonic_username, lastfm_session_key, lastfm_username) VALUES ($1, $2, $3) ON CONFLICT (subsonic_username) DO UPDATE SET lastfm_session_key = EXCLUDED.lastfm_session_key, lastfm_username = EXCLUDED.lastfm_username",
+            "INSERT INTO user_listenbrainz_links (subsonic_username, listenbrainz_token, listenbrainz_username) VALUES ($1, $2, $3) ON CONFLICT (subsonic_username) DO UPDATE SET listenbrainz_token = EXCLUDED.listenbrainz_token, listenbrainz_username = EXCLUDED.listenbrainz_username",
             subsonic_username,
-            session_key,
-            lastfm_username
+            token,
+            listenbrainz_username
         )
         .execute(&self.pool)
         .await?;
 		Ok(())
 	}
 
-	pub async fn get_lastfm_details(
+	pub async fn get_listenbrainz_details(
 		&self,
 		subsonic_username: &str,
-	) -> Result<Option<(String, String)>, sqlx::Error> {
-		let row = sqlx::query!(
-			"SELECT lastfm_session_key, lastfm_username FROM user_lastfm_links WHERE subsonic_username = $1",
+	) -> Result<Option<ListenBrainzLink>, sqlx::Error> {
+		sqlx::query_as!(
+			ListenBrainzLink,
+			"SELECT listenbrainz_token, listenbrainz_username, scrobble_enabled FROM user_listenbrainz_links WHERE subsonic_username = $1",
 			subsonic_username
 		)
 		.fetch_optional(&self.pool)
-		.await?;
-
-		Ok(row.map(|r| (r.lastfm_session_key, r.lastfm_username)))
+		.await
 	}
 
-	#[allow(dead_code)]
-	pub async fn unlink_lastfm_account(&self, subsonic_username: &str) -> Result<(), sqlx::Error> {
+	pub async fn set_listenbrainz_scrobble_enabled(
+		&self,
+		subsonic_username: &str,
+		enabled: bool,
+	) -> Result<bool, sqlx::Error> {
+		let result = sqlx::query!(
+			"UPDATE user_listenbrainz_links SET scrobble_enabled = $1 WHERE subsonic_username = $2",
+			enabled,
+			subsonic_username
+		)
+		.execute(&self.pool)
+		.await?;
+		Ok(result.rows_affected() > 0)
+	}
+
+	pub async fn unlink_listenbrainz_account(
+		&self,
+		subsonic_username: &str,
+	) -> Result<(), sqlx::Error> {
 		sqlx::query!(
-			"DELETE FROM user_lastfm_links WHERE subsonic_username = $1",
+			"DELETE FROM user_listenbrainz_links WHERE subsonic_username = $1",
 			subsonic_username
 		)
 		.execute(&self.pool)
@@ -418,9 +441,9 @@ impl DbManager {
                 u.use_playlists as "use_playlists!",
                 u.use_favorites as "use_favorites!",
                 u.use_event_batch as "use_event_batch!",
-                l.lastfm_username
+                l.listenbrainz_username
              FROM subsonic_users u
-             LEFT JOIN user_lastfm_links l ON u.username = l.subsonic_username
+             LEFT JOIN user_listenbrainz_links l ON u.username = l.subsonic_username
              WHERE u.tidal_user_id = $1"#,
 			tidal_user_id
 		)
@@ -1123,28 +1146,69 @@ mod tests {
 	}
 
 	#[sqlx::test]
-	async fn test_db_lastfm_link_crud(pool: sqlx::PgPool) {
+	async fn test_db_listenbrainz_link_crud(pool: sqlx::PgPool) {
 		let db = DbManager { pool };
 
 		let (username, _) = setup_test_user(&db).await;
-		db.link_lastfm_account(&username, "session_key_abc", "lastfm_user_1")
+		db.link_listenbrainz_account(&username, "token_abc", "lb_user_1")
 			.await
-			.expect("Link lastfm");
+			.expect("Link listenbrainz");
 
 		let details = db
-			.get_lastfm_details(&username)
+			.get_listenbrainz_details(&username)
 			.await
-			.expect("Get lastfm details");
+			.expect("Get listenbrainz details");
 		assert!(details.is_some());
-		let (sk, lu) = details.unwrap();
-		assert_eq!(sk, "session_key_abc");
-		assert_eq!(lu, "lastfm_user_1");
+		let link = details.unwrap();
+		assert_eq!(link.listenbrainz_token, "token_abc");
+		assert_eq!(link.listenbrainz_username, "lb_user_1");
+		assert!(link.scrobble_enabled);
 
-		db.unlink_lastfm_account(&username)
+		assert!(
+			db.set_listenbrainz_scrobble_enabled(&username, false)
+				.await
+				.expect("Disable listenbrainz scrobbling")
+		);
+		let disabled = db
+			.get_listenbrainz_details(&username)
 			.await
-			.expect("Unlink lastfm");
+			.expect("Get disabled details")
+			.expect("Details exist");
+		assert!(!disabled.scrobble_enabled);
+
+		assert!(
+			db.set_listenbrainz_scrobble_enabled(&username, true)
+				.await
+				.expect("Re-enable listenbrainz scrobbling")
+		);
+		let reenabled = db
+			.get_listenbrainz_details(&username)
+			.await
+			.expect("Get reenabled details")
+			.expect("Details exist");
+		assert!(reenabled.scrobble_enabled);
+
+		db.link_listenbrainz_account(&username, "token_xyz", "lb_user_2")
+			.await
+			.expect("Update listenbrainz link");
+		let updated = db
+			.get_listenbrainz_details(&username)
+			.await
+			.expect("Get updated listenbrainz details")
+			.expect("Updated details exist");
+		assert_eq!(updated.listenbrainz_token, "token_xyz");
+		assert_eq!(updated.listenbrainz_username, "lb_user_2");
+
+		db.unlink_listenbrainz_account(&username)
+			.await
+			.expect("Unlink listenbrainz");
+		assert!(
+			!db.set_listenbrainz_scrobble_enabled(&username, false)
+				.await
+				.expect("Toggle after unlink")
+		);
 		let unlinked = db
-			.get_lastfm_details(&username)
+			.get_listenbrainz_details(&username)
 			.await
 			.expect("Get unlinked");
 		assert!(unlinked.is_none());

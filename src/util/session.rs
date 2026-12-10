@@ -11,7 +11,7 @@ pub enum StatusMessage {
 
 pub struct UserInfo {
 	pub username: String,
-	pub lastfm_username: Option<String>,
+	pub listenbrainz_username: Option<String>,
 	pub use_playlists: bool,
 	pub use_favorites: bool,
 	pub use_event_batch: bool,
@@ -58,10 +58,10 @@ pub async fn get_users_info(tidal_user_id: &str, db: &DbManager) -> Vec<UserInfo
 			u.use_playlists as "use_playlists!",
 			u.use_favorites as "use_favorites!",
 			u.use_event_batch as "use_event_batch!",
-			l.lastfm_username,
+			l.listenbrainz_username,
 			COALESCE(s.scrobble_count, 0) as "scrobbles!"
 		FROM subsonic_users u
-		LEFT JOIN user_lastfm_links l ON u.username = l.subsonic_username
+		LEFT JOIN user_listenbrainz_links l ON u.username = l.subsonic_username
 		LEFT JOIN (
 			SELECT username, COUNT(*) as scrobble_count
 			FROM scrobbles
@@ -79,7 +79,7 @@ pub async fn get_users_info(tidal_user_id: &str, db: &DbManager) -> Vec<UserInfo
 	rows.into_iter()
 		.map(|r| UserInfo {
 			username: r.username,
-			lastfm_username: r.lastfm_username,
+			listenbrainz_username: r.listenbrainz_username,
 			use_playlists: r.use_playlists,
 			use_favorites: r.use_favorites,
 			use_event_batch: r.use_event_batch,
