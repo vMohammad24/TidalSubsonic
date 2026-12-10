@@ -41,9 +41,9 @@ impl AppConfig {
 				.unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/tss".into()),
 			host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into()),
 			port: std::env::var("PORT")
-				.unwrap_or_else(|_| "8080".into())
+				.unwrap_or_else(|_| "3000".into())
 				.parse()
-				.unwrap_or(8080),
+				.unwrap_or(3000),
 			default_country_code: std::env::var("DEFAULT_COUNTRY_CODE")
 				.unwrap_or_else(|_| "US".into()),
 			request_timeout_secs: std::env::var("REQUEST_TIMEOUT_SECS")
