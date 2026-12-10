@@ -9,7 +9,6 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use std::collections::HashMap;
 
 fn format_date(date_str: Option<&str>) -> String {
-	tracing::debug!("Formatting date: {:?}", date_str);
 	let date_str = match date_str {
 		Some(d) if !d.trim().is_empty() => d.trim(),
 		_ => return String::new(),
