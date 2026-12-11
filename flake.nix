@@ -50,7 +50,7 @@
           SQLX_OFFLINE = "true";
 
           nativeBuildInputs = [pkgs.pkg-config];
-          buildInputs = pkgs.lib.optionals pkgs.stdenv.isDarwin [
+          buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
             pkgs.darwin.apple_sdk.frameworks.Security
           ];
         };
