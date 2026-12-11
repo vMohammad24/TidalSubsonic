@@ -61,6 +61,7 @@
           // {
             inherit cargoArtifacts;
             pname = "tss";
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             cargoTestExtraArgs = "-- --skip db::tests --skip util::crypto";
           });
       in {
