@@ -408,7 +408,14 @@ enum ParsedManifest {
 	Dash {
 		urls: Vec<String>,
 		mime_type: String,
+		remux_flac: Option<FlacRemux>,
 	},
+}
+
+#[derive(Clone, Copy)]
+struct FlacRemux {
+	ticks: u64,
+	timescale: u64,
 }
 
 enum ManifestError {
@@ -502,7 +509,13 @@ fn parse_playback_manifest(info: &PlaybackInfo) -> Result<ParsedManifest, Manife
 	} else if mime_type == "application/dash+xml" {
 		let manifest =
 			DashManifestParser::parse(&decoded_str).map_err(|_| ManifestError::Unsupported)?;
-		let content_type = if manifest.mime_type.is_empty() {
+		let remux_flac = (manifest.mime_type.contains("mp4")
+			&& manifest.codecs.eq_ignore_ascii_case("flac"))
+		.then_some(FlacRemux {
+			ticks: manifest.total_ticks,
+			timescale: manifest.timescale,
+		});
+		let content_type = if remux_flac.is_some() || manifest.mime_type.is_empty() {
 			"audio/flac".to_string()
 		} else {
 			manifest.mime_type
@@ -510,6 +523,7 @@ fn parse_playback_manifest(info: &PlaybackInfo) -> Result<ParsedManifest, Manife
 		Ok(ParsedManifest::Dash {
 			urls: manifest.urls,
 			mime_type: content_type,
+			remux_flac,
 		})
 	} else {
 		Err(ManifestError::Unsupported)
@@ -710,6 +724,7 @@ async fn fetch_upstream_hedged(
 	Err(last_err.unwrap_or(ChunkError::Timeout))
 }
 
+#[derive(Clone)]
 struct FlacMetadata {
 	tags: Vec<(&'static str, String)>,
 	cover_art: Option<actix_web::web::Bytes>,
@@ -1277,13 +1292,24 @@ async fn build_media_response(
 				.append_header(("Content-Length", resolved.content_length.to_string()))
 				.streaming(body_stream)
 		}
-		ParsedManifest::Dash { urls, mime_type } => {
-			let dash_stream: MediaByteStream = Box::pin(build_dash_chunk_stream(
-				urls,
-				client,
-				STREAM_CONCURRENCY,
-				config,
-			));
+		ParsedManifest::Dash {
+			urls,
+			mime_type,
+			remux_flac,
+		} => {
+			let dash_stream =
+				match open_dash_stream(urls, client, config, remux_flac, options.flac_metadata)
+					.await
+				{
+					Ok(stream) => stream,
+					Err(err) => {
+						tracing::error!(error = %err, "Failed to open DASH stream");
+						if let Some((metrics, _)) = options.metrics {
+							metrics.record_playback_outcome("upstream_error");
+						}
+						return HttpResponse::BadGateway().finish();
+					}
+				};
 			let body_stream = if let Some((metrics, started_at)) = options.metrics {
 				metrics.record_playback_started("proxied", started_at);
 				into_http_body_stream(dash_stream, Some((metrics, "dash")))
@@ -1303,6 +1329,9 @@ async fn build_media_response(
 
 pub(crate) struct DashManifest {
 	pub(crate) mime_type: String,
+	pub(crate) codecs: String,
+	pub(crate) total_ticks: u64,
+	pub(crate) timescale: u64,
 	pub(crate) urls: Vec<String>,
 }
 
@@ -1312,6 +1341,177 @@ impl DashManifestParser {
 	pub fn parse(xml: &str) -> Result<DashManifest, String> {
 		parse_dash_manifest(xml)
 	}
+}
+
+async fn open_dash_stream(
+	urls: Vec<String>,
+	client: reqwest::Client,
+	config: ChunkFetchConfig,
+	remux_flac: Option<FlacRemux>,
+	flac_metadata: Option<&FlacMetadata>,
+) -> Result<MediaByteStream, ChunkError> {
+	let stream: MediaByteStream = Box::pin(build_dash_chunk_stream(
+		urls,
+		client,
+		STREAM_CONCURRENCY,
+		config,
+	));
+	match remux_flac {
+		Some(remux) => remux_mp4_to_flac(stream, remux, flac_metadata).await,
+		None => prime_stream(stream).await,
+	}
+}
+
+async fn remux_mp4_to_flac(
+	source: MediaByteStream,
+	remux: FlacRemux,
+	flac_metadata: Option<&FlacMetadata>,
+) -> Result<MediaByteStream, ChunkError> {
+	let mut remuxer = Fmp4ToFlacRemuxer {
+		duration: Some(remux),
+		..Default::default()
+	};
+	let metadata = flac_metadata.cloned();
+	let mut tagged = false;
+	let remuxed: MediaByteStream = Box::pin(
+		source
+			.map(move |chunk| {
+				let out = remuxer
+					.push(&chunk?)
+					.map_err(|()| ChunkError::Network("invalid FLAC-in-MP4 segment".to_string()))?;
+				let bytes = actix_web::web::Bytes::from(out);
+				match (&metadata, tagged || bytes.is_empty()) {
+					(Some(meta), false) => {
+						tagged = true;
+						Ok(embed_flac_metadata(bytes, meta).0)
+					}
+					_ => Ok(bytes),
+				}
+			})
+			.try_filter(|bytes| std::future::ready(!bytes.is_empty())),
+	);
+	prime_stream(remuxed).await
+}
+
+async fn prime_stream(mut stream: MediaByteStream) -> Result<MediaByteStream, ChunkError> {
+	let first = stream
+		.next()
+		.await
+		.unwrap_or_else(|| Err(ChunkError::Network("empty DASH stream".to_string())))?;
+	Ok(Box::pin(
+		stream::once(std::future::ready(Ok(first))).chain(stream),
+	))
+}
+
+#[derive(Default)]
+struct Fmp4ToFlacRemuxer {
+	buf: Vec<u8>,
+	wrote_header: bool,
+	duration: Option<FlacRemux>,
+}
+
+impl Fmp4ToFlacRemuxer {
+	fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>, ()> {
+		self.buf.extend_from_slice(chunk);
+		let mut out = Vec::new();
+		let mut pos = 0usize;
+
+		while pos + 8 <= self.buf.len() {
+			let size32 = u32::from_be_bytes(self.buf[pos..pos + 4].try_into().map_err(|_| ())?);
+			let fourcc: [u8; 4] = self.buf[pos + 4..pos + 8].try_into().map_err(|_| ())?;
+			let (box_len, hdr_len) = match size32 {
+				1 => {
+					if pos + 16 > self.buf.len() {
+						break;
+					}
+					let ext =
+						u64::from_be_bytes(self.buf[pos + 8..pos + 16].try_into().map_err(|_| ())?);
+					(usize::try_from(ext).map_err(|_| ())?, 16usize)
+				}
+				0 => return Err(()),
+				n => (n as usize, 8usize),
+			};
+			if box_len < hdr_len {
+				return Err(());
+			}
+			if box_len > self.buf.len() - pos {
+				break;
+			}
+
+			let payload = &self.buf[pos + hdr_len..pos + box_len];
+			match &fourcc {
+				b"moov" if !self.wrote_header => {
+					let mut blocks = find_dfla(payload).ok_or(())?.to_vec();
+					if let Some(remux) = self.duration {
+						patch_total_samples(&mut blocks, remux);
+					}
+					out.extend_from_slice(b"fLaC");
+					out.extend_from_slice(&blocks);
+					self.wrote_header = true;
+				}
+				b"mdat" => {
+					if !self.wrote_header {
+						return Err(());
+					}
+					out.extend_from_slice(payload);
+				}
+				_ => {}
+			}
+			pos += box_len;
+		}
+
+		self.buf.drain(..pos);
+		Ok(out)
+	}
+}
+
+fn patch_total_samples(blocks: &mut [u8], remux: FlacRemux) {
+	const TOTAL_MASK: u64 = 0xf_ffff_ffff;
+	if blocks.first().is_none_or(|header| header & 0x7f != 0) {
+		return;
+	}
+	let Some(info) = blocks.get_mut(4..38) else {
+		return;
+	};
+	let Ok(packed) = <[u8; 8]>::try_from(&info[10..18]) else {
+		return;
+	};
+	let packed = u64::from_be_bytes(packed);
+	let rate = u128::from(packed >> 44);
+	if remux.timescale == 0 || packed & TOTAL_MASK != 0 {
+		return;
+	}
+	let total = u128::from(remux.ticks) * rate / u128::from(remux.timescale);
+	let Ok(total) = u64::try_from(total) else {
+		return;
+	};
+	if total > TOTAL_MASK {
+		return;
+	}
+	info[10..18].copy_from_slice(&(packed | total).to_be_bytes());
+}
+
+fn iter_boxes(mut data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+	std::iter::from_fn(move || {
+		let size = u32::from_be_bytes(data.get(0..4)?.try_into().ok()?) as usize;
+		let fourcc: [u8; 4] = data.get(4..8)?.try_into().ok()?;
+		if size < 8 || size > data.len() {
+			return None;
+		}
+		let payload = &data[8..size];
+		data = &data[size..];
+		Some((fourcc, payload))
+	})
+}
+
+fn find_dfla(data: &[u8]) -> Option<&[u8]> {
+	iter_boxes(data).find_map(|(fourcc, payload)| match &fourcc {
+		b"trak" | b"mdia" | b"minf" | b"stbl" => find_dfla(payload),
+		b"stsd" => find_dfla(payload.get(8..)?),
+		b"fLaC" => find_dfla(payload.get(28..)?),
+		b"dfLa" => payload.get(4..).filter(|blocks| blocks.len() >= 4 + 34),
+		_ => None,
+	})
 }
 
 fn build_dash_chunk_stream(
@@ -1346,22 +1546,28 @@ fn parse_dash_manifest(xml: &str) -> Result<DashManifest, String> {
 
 	let mut urls = Vec::new();
 	let mut mime_type = String::new();
+	let mut codecs = String::new();
 	let mut init_url = None;
 	let mut media_url = None;
 	let mut start_number = 1;
-	let mut total_segments = 0;
+	let mut total_segments = 0u64;
+	let mut total_ticks = 0u64;
+	let mut timescale = 0u64;
 
 	let mut buf = Vec::new();
 	loop {
 		match reader.read_event_into(&mut buf) {
 			Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) => match e.name().as_ref() {
-				b"AdaptationSet" => {
+				b"AdaptationSet" | b"Representation" => {
 					for attr in e.attributes().flatten() {
-						if attr.key.as_ref() == b"mimeType" {
-							mime_type = attr
-								.normalized_value(quick_xml::XmlVersion::Explicit1_1)
-								.unwrap_or_default()
-								.to_string();
+						let value = attr
+							.normalized_value(quick_xml::XmlVersion::Explicit1_1)
+							.unwrap_or_default()
+							.to_string();
+						match attr.key.as_ref() {
+							b"mimeType" => mime_type = value,
+							b"codecs" => codecs = value,
+							_ => {}
 						}
 					}
 				}
@@ -1382,6 +1588,13 @@ fn parse_dash_manifest(xml: &str) -> Result<DashManifest, String> {
 										.to_string(),
 								);
 							}
+							b"timescale" => {
+								timescale = attr
+									.normalized_value(quick_xml::XmlVersion::Explicit1_1)
+									.unwrap_or_default()
+									.parse()
+									.unwrap_or(0);
+							}
 							b"startNumber" => {
 								start_number = attr
 									.normalized_value(quick_xml::XmlVersion::Explicit1_1)
@@ -1395,16 +1608,19 @@ fn parse_dash_manifest(xml: &str) -> Result<DashManifest, String> {
 				}
 				b"S" => {
 					let mut r = 0;
+					let mut d = 0u64;
 					for attr in e.attributes().flatten() {
-						if attr.key.as_ref() == b"r" {
-							r = attr
-								.normalized_value(quick_xml::XmlVersion::Explicit1_1)
-								.unwrap_or_default()
-								.parse()
-								.unwrap_or(0);
+						let value = attr
+							.normalized_value(quick_xml::XmlVersion::Explicit1_1)
+							.unwrap_or_default();
+						match attr.key.as_ref() {
+							b"r" => r = value.parse::<u64>().unwrap_or(0),
+							b"d" => d = value.parse().unwrap_or(0),
+							_ => {}
 						}
 					}
-					total_segments += 1 + r;
+					total_segments = total_segments.saturating_add(r.saturating_add(1));
+					total_ticks = total_ticks.saturating_add(d.saturating_mul(r.saturating_add(1)));
 				}
 				b"BaseURL" => {
 					if let Ok(Event::Text(e)) = reader.read_event_into(&mut buf) {
@@ -1445,7 +1661,13 @@ fn parse_dash_manifest(xml: &str) -> Result<DashManifest, String> {
 		return Err("No URLs found in DASH manifest".to_string());
 	}
 
-	Ok(DashManifest { mime_type, urls })
+	Ok(DashManifest {
+		mime_type,
+		codecs,
+		total_ticks,
+		timescale,
+		urls,
+	})
 }
 
 pub async fn download(
@@ -1586,8 +1808,12 @@ pub async fn download(
 				.headers()
 				.get(actix_web::http::header::RANGE)
 				.and_then(|v| v.to_str().ok());
-			let flac_metadata = match (&manifest, &item.track) {
-				(ParsedManifest::Bts { .. }, Some(track)) if range_header.is_none() => {
+			let tag_download = match &manifest {
+				ParsedManifest::Bts { .. } => range_header.is_none(),
+				ParsedManifest::Dash { remux_flac, .. } => remux_flac.is_some(),
+			};
+			let flac_metadata = match &item.track {
+				Some(track) if tag_download => {
 					let cover_art = match track.album.cover.as_deref() {
 						Some(cover_ref) => fetch_cover_art(&client, cover_ref).await,
 						None => None,
@@ -1682,15 +1908,36 @@ pub async fn download(
 					};
 					(resolved.content_type, resolved.stream)
 				}
-				ParsedManifest::Dash { urls, mime_type } => (
+				ParsedManifest::Dash {
+					urls,
 					mime_type,
-					Box::pin(build_dash_chunk_stream(
+					remux_flac,
+				} => {
+					let flac_metadata =
+						item.track
+							.as_ref()
+							.filter(|_| remux_flac.is_some())
+							.map(|track| {
+								let cover_art = track
+									.album
+									.cover
+									.as_deref()
+									.and_then(|cover_ref| covers.get(cover_ref).cloned());
+								FlacMetadata::from_track(track, cover_art)
+							});
+					let Ok(stream) = open_dash_stream(
 						urls,
 						client.clone(),
-						STREAM_CONCURRENCY,
 						ChunkFetchConfig::DEFAULT,
-					)),
-				),
+						remux_flac,
+						flac_metadata.as_ref(),
+					)
+					.await
+					else {
+						continue;
+					};
+					(mime_type, stream)
+				}
 			};
 
 			let filename = format!(
@@ -1876,6 +2123,150 @@ pub async fn get_lyrics(
 mod tests {
 	use super::*;
 	use actix_web::test;
+	fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+		let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+		out.extend_from_slice(fourcc);
+		out.extend_from_slice(payload);
+		out
+	}
+
+	fn streaminfo_blocks(total_samples: u64) -> Vec<u8> {
+		let packed = (96_000u64 << 44) | (1 << 41) | (23 << 36) | total_samples;
+		let mut body = [0u8; 34];
+		body[10..18].copy_from_slice(&packed.to_be_bytes());
+		[&[0x80u8, 0, 0, 34][..], &body[..]].concat()
+	}
+
+	fn fmp4_init(blocks: &[u8]) -> Vec<u8> {
+		let dfla = mp4_box(b"dfLa", &[&[0u8; 4][..], blocks].concat());
+		let flac_entry = mp4_box(b"fLaC", &[&[0u8; 28][..], &dfla[..]].concat());
+		let stsd = mp4_box(b"stsd", &[&[0u8; 8][..], &flac_entry[..]].concat());
+		let moov = ["stbl", "minf", "mdia", "trak", "moov"]
+			.iter()
+			.fold(stsd, |inner, name| {
+				mp4_box(name.as_bytes().try_into().unwrap(), &inner)
+			});
+		[mp4_box(b"ftyp", b"iso5\0\0\0\0"), moov].concat()
+	}
+
+	fn fmp4_segment() -> Vec<u8> {
+		[mp4_box(b"moof", b"xxxx"), mp4_box(b"mdat", b"FRAMES")].concat()
+	}
+
+	#[::core::prelude::v1::test]
+	fn test_fmp4_flac_remux_across_chunk_boundaries() {
+		let blocks = streaminfo_blocks(0);
+		let init = fmp4_init(&blocks);
+		let segment = fmp4_segment();
+
+		let mut remuxer = Fmp4ToFlacRemuxer::default();
+		let mut out = Vec::new();
+		for chunk in [&init[..], &segment[..]] {
+			for piece in chunk.chunks(5) {
+				out.extend(remuxer.push(piece).unwrap());
+			}
+		}
+		assert_eq!(out, [&b"fLaC"[..], &blocks[..], b"FRAMES"].concat());
+		assert!(
+			Fmp4ToFlacRemuxer::default()
+				.push(&mp4_box(b"mdat", b"x"))
+				.is_err()
+		);
+	}
+
+	#[::core::prelude::v1::test]
+	fn test_fmp4_flac_remux_rejects_malformed_boxes() {
+		assert!(
+			Fmp4ToFlacRemuxer::default()
+				.push(&[0, 0, 0, 0, b'm', b'd', b'a', b't'])
+				.is_err()
+		);
+		let huge = [&[0, 0, 0, 1][..], b"mdat", &[0xff; 8][..]].concat();
+		assert!(Fmp4ToFlacRemuxer::default().push(&huge).unwrap().is_empty());
+		let short_dfla = fmp4_init(&[0x80, 0, 0, 34]);
+		assert!(Fmp4ToFlacRemuxer::default().push(&short_dfla).is_err());
+	}
+
+	#[actix_web::test]
+	async fn test_remux_mp4_to_flac_tags_and_patches_total_samples() {
+		let init = fmp4_init(&streaminfo_blocks(0));
+		let source: MediaByteStream = Box::pin(stream::iter(
+			[init, fmp4_segment()]
+				.into_iter()
+				.map(|bytes| Ok(actix_web::web::Bytes::from(bytes))),
+		));
+		let metadata = FlacMetadata {
+			tags: vec![("TITLE", "Song".to_string())],
+			cover_art: None,
+		};
+		let remux = FlacRemux {
+			ticks: 192_000,
+			timescale: 96_000,
+		};
+		let out: Vec<u8> = remux_mp4_to_flac(source, remux, Some(&metadata))
+			.await
+			.unwrap()
+			.try_collect::<Vec<_>>()
+			.await
+			.unwrap()
+			.concat();
+		assert!(out.starts_with(b"fLaC"));
+		assert!(out.ends_with(b"FRAMES"));
+		assert!(out.windows(10).any(|w| w == b"TITLE=Song"));
+		let packed = u64::from_be_bytes(out[18..26].try_into().unwrap());
+		assert_eq!(packed & 0xf_ffff_ffff, 192_000);
+		assert_eq!(packed >> 44, 96_000);
+	}
+
+	#[actix_web::test]
+	async fn test_remux_mp4_to_flac_fails_before_streaming_on_bad_init() {
+		let source: MediaByteStream = Box::pin(stream::iter([Ok(actix_web::web::Bytes::from(
+			mp4_box(b"moov", b""),
+		))]));
+		let remux = FlacRemux {
+			ticks: 0,
+			timescale: 0,
+		};
+		assert!(remux_mp4_to_flac(source, remux, None).await.is_err());
+	}
+
+	fn dash_playback_info(codecs: &str) -> PlaybackInfo {
+		let xml = format!(
+			r#"<MPD><Period><AdaptationSet mimeType="audio/mp4" codecs="{codecs}"><Representation><SegmentTemplate timescale="96000" initialization="init.mp4" media="s$Number$.m4s" startNumber="1"><SegmentTimeline><S d="192000" r="1"/><S d="96000"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#
+		);
+		PlaybackInfo {
+			manifest: Some(general_purpose::STANDARD.encode(xml)),
+			manifest_mime_type: Some("application/dash+xml".to_string()),
+			..Default::default()
+		}
+	}
+
+	#[::core::prelude::v1::test]
+	fn test_parse_playback_manifest_remuxes_only_flac_dash() {
+		let Ok(ParsedManifest::Dash {
+			mime_type,
+			remux_flac,
+			..
+		}) = parse_playback_manifest(&dash_playback_info("flac"))
+		else {
+			panic!("expected dash manifest");
+		};
+		assert_eq!(mime_type, "audio/flac");
+		let remux = remux_flac.expect("flac dash should be remuxed");
+		assert_eq!(remux.ticks, 480_000);
+		assert_eq!(remux.timescale, 96_000);
+
+		let Ok(ParsedManifest::Dash {
+			mime_type,
+			remux_flac,
+			..
+		}) = parse_playback_manifest(&dash_playback_info("mp4a.40.2"))
+		else {
+			panic!("expected dash manifest");
+		};
+		assert_eq!(mime_type, "audio/mp4");
+		assert!(remux_flac.is_none());
+	}
 
 	#[actix_web::test]
 	async fn test_parse_dash_manifest_template_urls() {
@@ -2275,6 +2666,7 @@ mod tests {
 			ParsedManifest::Dash {
 				urls: vec![url],
 				mime_type: "audio/mp4".to_string(),
+				remux_flac: None,
 			},
 			MediaResponseOptions {
 				range_header: None,
