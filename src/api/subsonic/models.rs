@@ -129,6 +129,8 @@ pub struct SongNode {
 	pub created: Option<String>,
 	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
 	pub explicit_status: Option<String>,
+	#[serde(rename = "replayGain", skip_serializing_if = "Option::is_none")]
+	pub replay_gain: Option<ReplayGain>,
 }
 
 impl Child {
@@ -174,6 +176,7 @@ impl Child {
 			disc_number: song.disc_number,
 			created: song.created,
 			explicit_status: song.explicit_status,
+			replay_gain: song.replay_gain,
 		}))
 	}
 
@@ -431,6 +434,16 @@ pub struct Album {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ReplayGain {
+	#[serde(rename = "@trackGain", skip_serializing_if = "Option::is_none")]
+	pub track_gain: Option<f64>,
+	#[serde(rename = "@trackPeak", skip_serializing_if = "Option::is_none")]
+	pub track_peak: Option<f64>,
+	#[serde(rename = "@albumGain", skip_serializing_if = "Option::is_none")]
+	pub album_gain: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Song {
 	#[serde(rename = "@id")]
@@ -483,6 +496,8 @@ pub struct Song {
 	pub created: Option<String>,
 	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
 	pub explicit_status: Option<String>,
+	#[serde(rename = "replayGain", skip_serializing_if = "Option::is_none")]
+	pub replay_gain: Option<ReplayGain>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

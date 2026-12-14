@@ -76,6 +76,9 @@ pub struct Track {
 	pub disc_number: Option<i32>,
 	#[serde(rename = "mediaMetadata")]
 	pub media_metadata: Option<MediaMetadata>,
+	#[serde(rename = "replayGain")]
+	pub replay_gain: Option<f64>,
+	pub peak: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -298,6 +301,14 @@ pub struct PlaybackInfo {
 	#[serde(rename = "manifestMimeType")]
 	pub manifest_mime_type: Option<String>,
 	pub manifest: Option<String>,
+	#[serde(rename = "trackReplayGain")]
+	pub track_replay_gain: Option<f64>,
+	#[serde(rename = "trackPeakAmplitude")]
+	pub track_peak_amplitude: Option<f64>,
+	#[serde(rename = "albumReplayGain")]
+	pub album_replay_gain: Option<f64>,
+	#[serde(rename = "albumPeakAmplitude")]
+	pub album_peak_amplitude: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

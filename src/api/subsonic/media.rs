@@ -731,7 +731,11 @@ struct FlacMetadata {
 }
 
 impl FlacMetadata {
-	fn from_track(track: &Track, cover_art: Option<actix_web::web::Bytes>) -> Self {
+	fn from_track(
+		track: &Track,
+		info: &PlaybackInfo,
+		cover_art: Option<actix_web::web::Bytes>,
+	) -> Self {
 		let mut tags = Vec::new();
 		if !track.title.is_empty() {
 			tags.push(("TITLE", track.title.clone()));
@@ -792,6 +796,33 @@ impl FlacMetadata {
 		if let Some(date) = date {
 			let formatted = date.get(..10).unwrap_or(date);
 			tags.push(("DATE", formatted.to_string()));
+		}
+
+		let gains = [
+			("REPLAYGAIN_TRACK_GAIN", info.track_replay_gain, true),
+			(
+				"REPLAYGAIN_TRACK_PEAK",
+				info.track_peak_amplitude.or(track.peak),
+				false,
+			),
+			(
+				"REPLAYGAIN_ALBUM_GAIN",
+				info.album_replay_gain.or(track.replay_gain),
+				true,
+			),
+			("REPLAYGAIN_ALBUM_PEAK", info.album_peak_amplitude, false),
+		];
+		for (key, value, is_gain) in gains {
+			if let Some(value) = value {
+				tags.push((
+					key,
+					if is_gain {
+						format!("{value:.2} dB")
+					} else {
+						format!("{value:.6}")
+					},
+				));
+			}
 		}
 
 		Self { tags, cover_art }
@@ -1818,7 +1849,11 @@ pub async fn download(
 						Some(cover_ref) => fetch_cover_art(&client, cover_ref).await,
 						None => None,
 					};
-					Some(FlacMetadata::from_track(track, cover_art))
+					Some(FlacMetadata::from_track(
+						track,
+						&item.playback_info,
+						cover_art,
+					))
 				}
 				_ => None,
 			};
@@ -1892,7 +1927,7 @@ pub async fn download(
 							.cover
 							.as_deref()
 							.and_then(|cover_ref| covers.get(cover_ref).cloned());
-						FlacMetadata::from_track(track, cover_art)
+						FlacMetadata::from_track(track, &item.playback_info, cover_art)
 					});
 					let Ok(resolved) = resolve_bts_stream(
 						client.clone(),
@@ -1923,7 +1958,7 @@ pub async fn download(
 									.cover
 									.as_deref()
 									.and_then(|cover_ref| covers.get(cover_ref).cloned());
-								FlacMetadata::from_track(track, cover_art)
+								FlacMetadata::from_track(track, &item.playback_info, cover_art)
 							});
 					let Ok(stream) = open_dash_stream(
 						urls,
@@ -2719,14 +2754,30 @@ mod tests {
 			},
 			..Default::default()
 		};
+		let info = PlaybackInfo {
+			track_replay_gain: Some(-8.6),
+			track_peak_amplitude: Some(0.98),
+			album_replay_gain: Some(-7.25),
+			album_peak_amplitude: Some(1.0),
+			..Default::default()
+		};
 		let meta = FlacMetadata::from_track(
 			&track,
+			&info,
 			Some(actix_web::web::Bytes::from_static(b"\xff\xd8\xff\xe0jpeg")),
 		);
 
 		let (tagged, delta) = embed_flac_metadata(actix_web::web::Bytes::from(raw.clone()), &meta);
 		assert_eq!(tagged.len() as i64 - raw.len() as i64, delta);
 		assert!(tagged.starts_with(b"fLaC"));
+		for needle in [
+			&b"REPLAYGAIN_TRACK_GAIN=-8.60 dB"[..],
+			b"REPLAYGAIN_TRACK_PEAK=0.980000",
+			b"REPLAYGAIN_ALBUM_GAIN=-7.25 dB",
+			b"REPLAYGAIN_ALBUM_PEAK=1.000000",
+		] {
+			assert!(tagged.windows(needle.len()).any(|w| w == needle));
+		}
 		assert!(tagged.ends_with(audio_frames));
 
 		let mut pos = 4usize;

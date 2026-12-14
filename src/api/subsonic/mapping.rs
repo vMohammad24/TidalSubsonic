@@ -1,5 +1,5 @@
 use crate::api::subsonic::middleware::SubsonicContext;
-use crate::api::subsonic::models::{Album, Artist, Playlist, Song};
+use crate::api::subsonic::models::{Album, Artist, Playlist, ReplayGain, Song};
 use crate::db::LocalPlaylistWithCount;
 use crate::tidal::api::ARTIST_ALBUM_COUNT_CACHE;
 use crate::tidal::models::entities::{
@@ -257,6 +257,11 @@ pub fn map_tidal_track_to_subsonic(
 			"clean".to_string()
 		}),
 		is_video: false,
+		replay_gain: (track.replay_gain.is_some() || track.peak.is_some()).then_some(ReplayGain {
+			track_gain: None,
+			track_peak: track.peak,
+			album_gain: track.replay_gain,
+		}),
 	}
 }
 
@@ -431,6 +436,32 @@ mod tests {
 		assert_eq!(mapped.song_count, 12);
 		assert_eq!(mapped.year, Some(2022));
 		assert_eq!(mapped.explicit_status, Some("explicit".to_string()));
+	}
+
+	#[tokio::test]
+	async fn test_map_tidal_track_replay_gain() {
+		let track = TidalTrack {
+			id: 401,
+			replay_gain: Some(-8.6),
+			peak: Some(0.98),
+			..Default::default()
+		};
+		let gain = map_tidal_track_to_subsonic(&track, None, None, None)
+			.replay_gain
+			.expect("replay gain mapped");
+		assert_eq!(gain.track_gain, None);
+		assert_eq!(gain.album_gain, Some(-8.6));
+		assert_eq!(gain.track_peak, Some(0.98));
+
+		let none = TidalTrack {
+			id: 402,
+			..Default::default()
+		};
+		assert!(
+			map_tidal_track_to_subsonic(&none, None, None, None)
+				.replay_gain
+				.is_none()
+		);
 	}
 
 	#[tokio::test]
