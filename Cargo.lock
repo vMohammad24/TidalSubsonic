@@ -3318,9 +3318,12 @@ version = "0.1.0"
 dependencies = [
  "actix-web",
  "base64 0.23.1",
+ "bytes",
  "chrono",
  "dotenvy",
+ "futures-util",
  "moka",
+ "quick-xml",
  "reqwest",
  "serde",
  "serde_json",

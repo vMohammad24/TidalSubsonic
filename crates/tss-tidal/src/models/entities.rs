@@ -24,6 +24,8 @@ pub struct Album {
 	pub audio_modes: Option<Vec<String>>,
 	#[serde(rename = "mediaMetadata")]
 	pub media_metadata: Option<MediaMetadata>,
+	pub copyright: Option<String>,
+	pub upc: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -79,6 +81,9 @@ pub struct Track {
 	#[serde(rename = "replayGain")]
 	pub replay_gain: Option<f64>,
 	pub peak: Option<f64>,
+	pub isrc: Option<String>,
+	pub copyright: Option<String>,
+	pub bpm: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -420,6 +425,8 @@ mod tests {
 			"explicit": false,
 			"cover": "cover-uuid",
 			"audioQuality": "HI_RES_LOSSLESS",
+			"copyright": "(C) 2013 Columbia Records",
+			"upc": "886443927087",
 			"mediaMetadata": {
 				"tags": ["DOLBY_ATMOS"]
 			}
@@ -430,6 +437,11 @@ mod tests {
 		assert_eq!(album.title, "Random Access Memories");
 		assert_eq!(album.number_of_tracks, Some(13));
 		assert_eq!(album.audio_quality.as_deref(), Some("HI_RES_LOSSLESS"));
+		assert_eq!(
+			album.copyright.as_deref(),
+			Some("(C) 2013 Columbia Records")
+		);
+		assert_eq!(album.upc.as_deref(), Some("886443927087"));
 		assert_eq!(
 			album
 				.media_metadata
@@ -450,6 +462,9 @@ mod tests {
 			"volumeNumber": 1,
 			"explicit": false,
 			"audioQuality": "LOSSLESS",
+			"isrc": "USQX91300108",
+			"copyright": "(P) 2013 Daft Life",
+			"bpm": 116,
 			"artist": {
 				"id": 12345,
 				"name": "Daft Punk"
@@ -471,5 +486,22 @@ mod tests {
 		assert_eq!(track.track_number, 8);
 		assert_eq!(track.artist.name, "Daft Punk");
 		assert_eq!(track.album.title, "Random Access Memories");
+		assert_eq!(track.isrc.as_deref(), Some("USQX91300108"));
+		assert_eq!(track.copyright.as_deref(), Some("(P) 2013 Daft Life"));
+		assert_eq!(track.bpm, Some(116.0));
+	}
+
+	#[test]
+	fn test_track_and_album_optional_metadata_defaults() {
+		let track: Track = serde_json::from_value(serde_json::json!({
+			"id": 1,
+			"title": "Minimal"
+		}))
+		.expect("Failed to deserialize minimal Track");
+		assert_eq!(track.isrc, None);
+		assert_eq!(track.copyright, None);
+		assert_eq!(track.bpm, None);
+		assert_eq!(track.album.copyright, None);
+		assert_eq!(track.album.upc, None);
 	}
 }

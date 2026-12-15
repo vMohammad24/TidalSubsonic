@@ -8,7 +8,7 @@ members = ["crates/tss-tidal"]
 resolver = "3"
 
 [dependencies]
-tss-tidal = { path = "crates/tss-tidal", features = ["actix-web"] }
+tss-tidal = { path = "crates/tss-tidal", features = ["actix-web", "media"] }
 
 tokio = { version = "1", features = ["macros"] }
 

@@ -6,12 +6,16 @@ edition = "2024"
 [features]
 default = []
 actix-web = ["dep:actix-web"]
+media = ["dep:bytes", "dep:futures-util", "dep:quick-xml", "tokio/net", "tokio/time"]
 
 [dependencies]
 actix-web = { version = "4.13", optional = true }
 base64 = "0.23"
+bytes = { version = "1", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
+futures-util = { version = "0.3.32", optional = true }
 moka = { version = "0.12", features = ["future", "sync"] }
+quick-xml = { version = "0.41", optional = true }
 reqwest = { version = "0.13.2", features = ["form", "json", "query", "rustls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -22,3 +26,4 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 dotenvy = "0.15"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
