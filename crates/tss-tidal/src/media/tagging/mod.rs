@@ -6,7 +6,7 @@ use std::path::Path;
 
 use bytes::Bytes;
 
-use crate::models::{Album, Lyrics, PlaybackInfo, Track};
+use crate::models::{Album, Lyrics, PlaybackInfo, Track, TrackContributor};
 
 pub use flac::{embed_flac_metadata, split_flac_metadata};
 pub use mp4::build_mp4_userdata;
@@ -96,6 +96,14 @@ pub struct TrackMetadata {
 	pub bpm: Option<f64>,
 	pub explicit: bool,
 	pub replay_gain: ReplayGain,
+	pub composers: Vec<String>,
+	pub lyricists: Vec<String>,
+	pub producers: Vec<String>,
+	pub mixers: Vec<String>,
+	pub engineers: Vec<String>,
+	pub conductors: Vec<String>,
+	pub performers: Vec<String>,
+	pub label: Option<String>,
 	pub lyrics: Option<String>,
 	pub unsynced_lyrics: Option<String>,
 	pub cover_art: Option<Bytes>,
@@ -123,6 +131,14 @@ impl Default for TrackMetadata {
 			bpm: None,
 			explicit: false,
 			replay_gain: ReplayGain::default(),
+			composers: Vec::new(),
+			lyricists: Vec::new(),
+			producers: Vec::new(),
+			mixers: Vec::new(),
+			engineers: Vec::new(),
+			conductors: Vec::new(),
+			performers: Vec::new(),
+			label: None,
 			lyrics: None,
 			unsynced_lyrics: None,
 			cover_art: None,
@@ -242,6 +258,14 @@ impl TrackMetadata {
 			bpm,
 			explicit: track.explicit,
 			replay_gain,
+			composers: Vec::new(),
+			lyricists: Vec::new(),
+			producers: Vec::new(),
+			mixers: Vec::new(),
+			engineers: Vec::new(),
+			conductors: Vec::new(),
+			performers: Vec::new(),
+			label: None,
 			lyrics: None,
 			unsynced_lyrics: None,
 			cover_art,
@@ -279,6 +303,54 @@ impl TrackMetadata {
 		self
 	}
 
+	pub fn with_contributors(mut self, contributors: &[TrackContributor]) -> Self {
+		for contributor in contributors {
+			let name = contributor.name.trim();
+			let role = contributor.role.trim();
+			if name.is_empty() || role.is_empty() {
+				continue;
+			}
+			let lower = role.to_ascii_lowercase();
+			let mut matched = false;
+			if lower.contains("composer")
+				|| matches!(lower.as_str(), "music" | "songwriter" | "writer")
+			{
+				push_unique(&mut self.composers, name);
+				matched = true;
+			}
+			if lower.contains("lyricist") || matches!(lower.as_str(), "lyrics" | "author") {
+				push_unique(&mut self.lyricists, name);
+				matched = true;
+			}
+			if lower.contains("producer") {
+				push_unique(&mut self.producers, name);
+				matched = true;
+			}
+			if lower.contains("mix") {
+				push_unique(&mut self.mixers, name);
+				matched = true;
+			}
+			if lower.contains("engineer") && !lower.contains("mix") {
+				push_unique(&mut self.engineers, name);
+				matched = true;
+			}
+			if lower.contains("conductor") {
+				push_unique(&mut self.conductors, name);
+				matched = true;
+			}
+			if matches!(lower.as_str(), "record label" | "label") {
+				if self.label.is_none() {
+					self.label = Some(name.to_string());
+				}
+				matched = true;
+			}
+			if !matched {
+				push_unique(&mut self.performers, &format!("{name} ({role})"));
+			}
+		}
+		self
+	}
+
 	pub fn is_empty(&self) -> bool {
 		self.title.is_none()
 			&& self.artists.is_empty()
@@ -297,6 +369,14 @@ impl TrackMetadata {
 			&& self.bpm.is_none()
 			&& !self.explicit
 			&& self.replay_gain.is_empty()
+			&& self.composers.is_empty()
+			&& self.lyricists.is_empty()
+			&& self.producers.is_empty()
+			&& self.mixers.is_empty()
+			&& self.engineers.is_empty()
+			&& self.conductors.is_empty()
+			&& self.performers.is_empty()
+			&& self.label.is_none()
 			&& self.lyrics.is_none()
 			&& self.unsynced_lyrics.is_none()
 			&& self.cover_art.is_none()
@@ -337,4 +417,10 @@ fn non_empty(value: &str) -> Option<&str> {
 
 fn non_empty_opt(value: Option<&str>) -> Option<&str> {
 	value.filter(|v| !v.is_empty())
+}
+
+fn push_unique(list: &mut Vec<String>, value: &str) {
+	if !list.iter().any(|existing| existing == value) {
+		list.push(value.to_string());
+	}
 }

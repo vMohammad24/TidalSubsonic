@@ -1,13 +1,14 @@
 use crate::api::subsonic::models::SubsonicResponseWrapper;
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::metrics::Metrics;
+use crate::tidal::api::TidalApi;
 use crate::tidal::media::{
 	ByteRangeRequest, Bytes, ChunkError, ChunkFetchConfig, CoverArtSize, ManifestError,
 	MediaByteStream, ParsedManifest, TrackMetadata, content_type_extension, default_media_client,
 	fetch_cover_art, open_dash_stream, open_manifest_stream, parse_playback_manifest,
 	resolve_bts_stream, resolve_tidal_cover_art_url, sanitize_filename, sanitize_filename_or,
 };
-use crate::tidal::models::{PlaybackInfo, Track};
+use crate::tidal::models::{Album, PlaybackInfo, Track};
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder, web};
 use async_zip::tokio::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
@@ -293,6 +294,51 @@ async fn build_media_response(
 	}
 }
 
+async fn build_download_metadata(
+	api: &TidalApi,
+	client: &reqwest::Client,
+	track: &Track,
+	playback_info: &PlaybackInfo,
+	prefetched_album: Option<&Album>,
+	prefetched_cover: Option<Bytes>,
+) -> TrackMetadata {
+	let album_fut = async {
+		match prefetched_album {
+			Some(album) => Some(album.clone()),
+			None if track.album.id > 0 => api.get_album(track.album.id).await.ok(),
+			None => None,
+		}
+	};
+	let cover_fut = async {
+		if prefetched_cover.is_some() {
+			return prefetched_cover;
+		}
+		match track.album.cover.as_deref() {
+			Some(cover_ref) => fetch_cover_art(client, cover_ref, CoverArtSize::Large).await,
+			None => None,
+		}
+	};
+
+	let (fetched_album, cover_art, lyrics, contributors) = tokio::join!(
+		album_fut,
+		cover_fut,
+		api.get_lyrics(track.id),
+		api.get_track_contributors(track.id),
+	);
+
+	let resolved_album = fetched_album.as_ref().unwrap_or(&track.album);
+	let mut metadata =
+		TrackMetadata::from_track_and_album(track, resolved_album, playback_info, cover_art)
+			.with_vendor("tss");
+	if let Ok(lyrics) = lyrics {
+		metadata = metadata.with_lyrics(&lyrics);
+	}
+	if let Ok(contributors) = contributors {
+		metadata = metadata.with_contributors(&contributors);
+	}
+	metadata
+}
+
 pub async fn download(
 	req: HttpRequest,
 	query: web::Query<DownloadQuery>,
@@ -433,26 +479,22 @@ pub async fn download(
 				.and_then(|v| v.to_str().ok());
 			let tag_download = range_header.is_none();
 			let metadata = match &item.track {
-				Some(track) if tag_download => {
-					let cover_art = match track.album.cover.as_deref() {
-						Some(cover_ref) => {
-							fetch_cover_art(&client, cover_ref, CoverArtSize::Medium).await
-						}
-						None => None,
-					};
-					Some(
-						TrackMetadata::from_track(track, &item.playback_info, cover_art)
-							.with_vendor("tss"),
-					)
-				}
+				Some(track) if tag_download => Some(
+					build_download_metadata(api, &client, track, &item.playback_info, None, None)
+						.await,
+				),
 				_ => None,
 			};
+			let download_title = metadata
+				.as_ref()
+				.and_then(|m| m.title.as_deref())
+				.unwrap_or(item.title.as_str());
 			return build_media_response(
 				client,
 				manifest,
 				MediaResponseOptions {
 					range_header,
-					download_title: Some(item.title.as_str()),
+					download_title: Some(download_title),
 					metadata: metadata.as_ref(),
 					metrics: None,
 				},
@@ -477,9 +519,28 @@ pub async fn download(
 
 	let (zip_writer, zip_reader) = tokio::io::duplex(4 * 1024 * 1024);
 	let http_stream = ReaderStream::new(zip_reader);
+	let api = api.clone();
 
 	tokio::spawn(async move {
 		let mut zip = ZipFileWriter::with_tokio(zip_writer);
+
+		let unique_album_ids: Vec<i64> = playback_infos
+			.iter()
+			.filter_map(|item| item.track.as_ref().map(|t| t.album.id))
+			.filter(|album_id| *album_id > 0)
+			.collect::<std::collections::HashSet<_>>()
+			.into_iter()
+			.collect();
+
+		let albums: std::collections::HashMap<i64, Album> = stream::iter(unique_album_ids)
+			.map(|album_id| {
+				let api = api.clone();
+				async move { api.get_album(album_id).await.ok().map(|a| (album_id, a)) }
+			})
+			.buffered(4)
+			.filter_map(std::future::ready)
+			.collect()
+			.await;
 
 		let unique_covers: Vec<String> = playback_infos
 			.iter()
@@ -492,7 +553,7 @@ pub async fn download(
 			.map(|cover_ref| {
 				let client = client.clone();
 				async move {
-					fetch_cover_art(&client, &cover_ref, CoverArtSize::Medium)
+					fetch_cover_art(&client, &cover_ref, CoverArtSize::Large)
 						.await
 						.map(|bytes| (cover_ref, bytes))
 				}
@@ -507,15 +568,34 @@ pub async fn download(
 				continue;
 			};
 
-			let safe_title = sanitize_filename_or(&item.title, "track");
-			let metadata = item.track.as_ref().map(|track| {
-				let cover_art = track
-					.album
-					.cover
-					.as_deref()
-					.and_then(|cover_ref| covers.get(cover_ref).cloned());
-				TrackMetadata::from_track(track, &item.playback_info, cover_art).with_vendor("tss")
-			});
+			let metadata = match &item.track {
+				Some(track) => {
+					let cover_art = track
+						.album
+						.cover
+						.as_deref()
+						.and_then(|cover_ref| covers.get(cover_ref).cloned());
+					Some(
+						build_download_metadata(
+							&api,
+							&client,
+							track,
+							&item.playback_info,
+							albums.get(&track.album.id),
+							cover_art,
+						)
+						.await,
+					)
+				}
+				None => None,
+			};
+			let safe_title = sanitize_filename_or(
+				metadata
+					.as_ref()
+					.and_then(|m| m.title.as_deref())
+					.unwrap_or(&item.title),
+				"track",
+			);
 			let Ok(opened) = open_manifest_stream(
 				client.clone(),
 				manifest,

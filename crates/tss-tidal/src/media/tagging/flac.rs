@@ -58,6 +58,11 @@ fn collect_vorbis_tags(metadata: &TrackMetadata) -> Vec<(Cow<'static, str>, Stri
 	}
 	if let Some(date) = metadata.date.as_deref().filter(|v| !v.is_empty()) {
 		tags.push((Cow::Borrowed("DATE"), date.to_string()));
+		if let Some(year) = date.get(..4)
+			&& year.bytes().all(|b| b.is_ascii_digit())
+		{
+			tags.push((Cow::Borrowed("YEAR"), year.to_string()));
+		}
 	}
 	if let Some(isrc) = metadata.isrc.as_deref().filter(|v| !v.is_empty()) {
 		tags.push((Cow::Borrowed("ISRC"), isrc.to_string()));
@@ -79,6 +84,26 @@ fn collect_vorbis_tags(metadata: &TrackMetadata) -> Vec<(Cow<'static, str>, Stri
 	}
 	if metadata.explicit {
 		tags.push((Cow::Borrowed("EXPLICIT"), "1".to_string()));
+		tags.push((Cow::Borrowed("ITUNESADVISORY"), "1".to_string()));
+	}
+	for (key, values) in [
+		("COMPOSER", &metadata.composers),
+		("LYRICIST", &metadata.lyricists),
+		("PRODUCER", &metadata.producers),
+		("MIXER", &metadata.mixers),
+		("ENGINEER", &metadata.engineers),
+		("CONDUCTOR", &metadata.conductors),
+		("PERFORMER", &metadata.performers),
+	] {
+		for value in values {
+			if !value.is_empty() {
+				tags.push((Cow::Borrowed(key), value.clone()));
+			}
+		}
+	}
+	if let Some(label) = metadata.label.as_deref().filter(|v| !v.is_empty()) {
+		tags.push((Cow::Borrowed("LABEL"), label.to_string()));
+		tags.push((Cow::Borrowed("ORGANIZATION"), label.to_string()));
 	}
 
 	let gains = [
@@ -156,11 +181,82 @@ fn build_vorbis_comment_payload(
 	(payload.len() <= 0x00ff_ffff).then_some(payload)
 }
 
+fn parse_png_dimensions(image: &[u8]) -> Option<(u32, u32, u32)> {
+	if image.len() < 26 || image.get(12..16) != Some(b"IHDR") {
+		return None;
+	}
+	let width = u32::from_be_bytes(image[16..20].try_into().ok()?);
+	let height = u32::from_be_bytes(image[20..24].try_into().ok()?);
+	let bit_depth = u32::from(image[24]);
+	let color_type = image[25];
+	let channels = match color_type {
+		0 | 3 => 1,
+		2 => 3,
+		4 => 2,
+		6 => 4,
+		_ => 0,
+	};
+	let depth = if color_type == 3 {
+		bit_depth
+	} else {
+		bit_depth.saturating_mul(channels)
+	};
+	Some((width, height, depth))
+}
+
+fn parse_jpeg_dimensions(image: &[u8]) -> Option<(u32, u32, u32)> {
+	if !image.starts_with(b"\xff\xd8") {
+		return None;
+	}
+	let mut pos = 2usize;
+	while pos + 1 < image.len() {
+		while pos < image.len() && image[pos] != 0xff {
+			pos += 1;
+		}
+		while pos < image.len() && image[pos] == 0xff {
+			pos += 1;
+		}
+		let marker = *image.get(pos)?;
+		pos += 1;
+		if matches!(marker, 0x00 | 0x01 | 0xd0..=0xd8) {
+			continue;
+		}
+		if matches!(marker, 0xd9 | 0xda) {
+			break;
+		}
+		let seg_len = usize::from(u16::from_be_bytes([*image.get(pos)?, *image.get(pos + 1)?]));
+		if seg_len < 2 || pos + seg_len > image.len() {
+			break;
+		}
+		if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+			let bits_per_sample = u32::from(*image.get(pos + 2)?);
+			let height = u32::from(u16::from_be_bytes([
+				*image.get(pos + 3)?,
+				*image.get(pos + 4)?,
+			]));
+			let width = u32::from(u16::from_be_bytes([
+				*image.get(pos + 5)?,
+				*image.get(pos + 6)?,
+			]));
+			let components = u32::from(*image.get(pos + 7)?);
+			return Some((width, height, bits_per_sample.saturating_mul(components)));
+		}
+		pos += seg_len;
+	}
+	None
+}
+
 fn build_picture_payload(image: &[u8]) -> Option<Vec<u8>> {
-	let mime: &[u8] = if image.starts_with(b"\x89PNG\r\n\x1a\n") {
-		b"image/png"
+	let (mime, dims): (&[u8], (u32, u32, u32)) = if image.starts_with(b"\x89PNG\r\n\x1a\n") {
+		(
+			b"image/png",
+			parse_png_dimensions(image).unwrap_or((0, 0, 0)),
+		)
 	} else if image.starts_with(b"\xff\xd8\xff") {
-		b"image/jpeg"
+		(
+			b"image/jpeg",
+			parse_jpeg_dimensions(image).unwrap_or((0, 0, 0)),
+		)
 	} else {
 		return None;
 	};
@@ -170,14 +266,15 @@ fn build_picture_payload(image: &[u8]) -> Option<Vec<u8>> {
 		return None;
 	}
 
+	let (width, height, depth) = dims;
 	let mut payload = Vec::with_capacity(total_len);
 	payload.extend_from_slice(&3u32.to_be_bytes());
 	payload.extend_from_slice(&(mime.len() as u32).to_be_bytes());
 	payload.extend_from_slice(mime);
 	payload.extend_from_slice(&0u32.to_be_bytes());
-	payload.extend_from_slice(&0u32.to_be_bytes());
-	payload.extend_from_slice(&0u32.to_be_bytes());
-	payload.extend_from_slice(&0u32.to_be_bytes());
+	payload.extend_from_slice(&width.to_be_bytes());
+	payload.extend_from_slice(&height.to_be_bytes());
+	payload.extend_from_slice(&depth.to_be_bytes());
 	payload.extend_from_slice(&0u32.to_be_bytes());
 	payload.extend_from_slice(&(image.len() as u32).to_be_bytes());
 	payload.extend_from_slice(image);
@@ -299,7 +396,7 @@ pub fn embed_flac_metadata(first_chunk: Bytes, metadata: &TrackMetadata) -> (Byt
 mod tests {
 	use super::super::DEFAULT_TAG_VENDOR;
 	use super::*;
-	use crate::models::{Album, Artist, Lyrics, PlaybackInfo, Track};
+	use crate::models::{Album, Artist, Lyrics, PlaybackInfo, Track, TrackContributor};
 
 	fn sample_flac_bytes() -> Vec<u8> {
 		let mut raw = Vec::new();
@@ -421,6 +518,7 @@ mod tests {
 			title: "Downloader Album".to_string(),
 			number_of_tracks: Some(10),
 			number_of_volumes: Some(2),
+			release_date: Some("2024-05-01".to_string()),
 			copyright: Some("(C) Album Copyright".to_string()),
 			upc: Some("0123456789012".to_string()),
 			album_type: Some("ALBUM".to_string()),
@@ -437,13 +535,48 @@ mod tests {
 			subtitles: "[00:01.00] Synced line".to_string(),
 			..Default::default()
 		};
+		let contributors = vec![
+			TrackContributor {
+				name: "Alice".to_string(),
+				role: "Composer".to_string(),
+			},
+			TrackContributor {
+				name: "Bob".to_string(),
+				role: "Lyricist".to_string(),
+			},
+			TrackContributor {
+				name: "Carol".to_string(),
+				role: "Producer".to_string(),
+			},
+			TrackContributor {
+				name: "Dave".to_string(),
+				role: "Mixing Engineer".to_string(),
+			},
+			TrackContributor {
+				name: "Eve".to_string(),
+				role: "Mastering Engineer".to_string(),
+			},
+			TrackContributor {
+				name: "Frank".to_string(),
+				role: "Conductor".to_string(),
+			},
+			TrackContributor {
+				name: "Grace".to_string(),
+				role: "Vocals".to_string(),
+			},
+			TrackContributor {
+				name: "Acme Records".to_string(),
+				role: "Record Label".to_string(),
+			},
+		];
 
 		let meta =
 			TrackMetadata::from_track_and_album(&track, &album, &PlaybackInfo::default(), None)
 				.with_vendor("custom-dl")
 				.with_tag("CUSTOM_TAG".to_string(), "value")
 				.with_tag("EMPTY_TAG", "")
-				.with_lyrics(&synced_lyrics);
+				.with_lyrics(&synced_lyrics)
+				.with_contributors(&contributors);
 
 		let tags = collect_vorbis_tags(&meta);
 		assert_eq!(meta.vendor, "custom-dl");
@@ -456,6 +589,8 @@ mod tests {
 		assert!(tags.contains(&(Cow::Borrowed("ALBUMARTIST"), "Album Artist".to_string())));
 		assert!(tags.contains(&(Cow::Borrowed("TRACKTOTAL"), "10".to_string())));
 		assert!(tags.contains(&(Cow::Borrowed("DISCTOTAL"), "2".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("DATE"), "2024-05-01".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("YEAR"), "2024".to_string())));
 		assert!(tags.contains(&(Cow::Borrowed("ISRC"), "USRC12345678".to_string())));
 		assert!(tags.contains(&(
 			Cow::Borrowed("COPYRIGHT"),
@@ -469,6 +604,16 @@ mod tests {
 		)));
 		assert!(tags.contains(&(Cow::Borrowed("BPM"), "128".to_string())));
 		assert!(tags.contains(&(Cow::Borrowed("EXPLICIT"), "1".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("ITUNESADVISORY"), "1".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("COMPOSER"), "Alice".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("LYRICIST"), "Bob".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("PRODUCER"), "Carol".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("MIXER"), "Dave".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("ENGINEER"), "Eve".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("CONDUCTOR"), "Frank".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("PERFORMER"), "Grace (Vocals)".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("LABEL"), "Acme Records".to_string())));
+		assert!(tags.contains(&(Cow::Borrowed("ORGANIZATION"), "Acme Records".to_string())));
 		assert!(tags.contains(&(Cow::Borrowed("CUSTOM_TAG"), "value".to_string())));
 		assert!(!tags.iter().any(|(k, _)| k == "EMPTY_TAG"));
 		assert!(tags.contains(&(
@@ -540,7 +685,51 @@ mod tests {
 	}
 
 	#[test]
-	fn test_build_picture_payload_rejects_non_image() {
+	fn test_build_picture_payload_parses_dimensions_and_rejects_non_image() {
 		assert!(build_picture_payload(b"<html>not an image</html>").is_none());
+
+		let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+		png.extend_from_slice(&13u32.to_be_bytes());
+		png.extend_from_slice(b"IHDR");
+		png.extend_from_slice(&1280u32.to_be_bytes());
+		png.extend_from_slice(&720u32.to_be_bytes());
+		png.push(8);
+		png.push(2);
+		let png_block = build_picture_payload(&png).unwrap();
+		let off = 4 + 4 + b"image/png".len() + 4;
+		assert_eq!(
+			u32::from_be_bytes(png_block[off..off + 4].try_into().unwrap()),
+			1280
+		);
+		assert_eq!(
+			u32::from_be_bytes(png_block[off + 4..off + 8].try_into().unwrap()),
+			720
+		);
+		assert_eq!(
+			u32::from_be_bytes(png_block[off + 8..off + 12].try_into().unwrap()),
+			24
+		);
+
+		let mut jpg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0];
+		jpg.extend_from_slice(&17u16.to_be_bytes());
+		jpg.push(8);
+		jpg.extend_from_slice(&750u16.to_be_bytes());
+		jpg.extend_from_slice(&750u16.to_be_bytes());
+		jpg.push(3);
+		jpg.extend_from_slice(&[0u8; 9]);
+		let jpg_block = build_picture_payload(&jpg).unwrap();
+		let off = 4 + 4 + b"image/jpeg".len() + 4;
+		assert_eq!(
+			u32::from_be_bytes(jpg_block[off..off + 4].try_into().unwrap()),
+			750
+		);
+		assert_eq!(
+			u32::from_be_bytes(jpg_block[off + 4..off + 8].try_into().unwrap()),
+			750
+		);
+		assert_eq!(
+			u32::from_be_bytes(jpg_block[off + 8..off + 12].try_into().unwrap()),
+			24
+		);
 	}
 }

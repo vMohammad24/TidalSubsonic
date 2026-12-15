@@ -334,6 +334,13 @@ pub struct Lyrics {
 	pub subtitles: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TrackContributor {
+	pub name: String,
+	pub role: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RecommendationItem {
@@ -512,5 +519,30 @@ mod tests {
 		assert_eq!(track.album.copyright, None);
 		assert_eq!(track.album.upc, None);
 		assert_eq!(track.album.album_type, None);
+	}
+
+	#[test]
+	fn test_track_contributors_deserialization() {
+		let json_data = serde_json::json!({
+			"items": [
+				{ "name": "Thomas Bangalter", "role": "Composer" },
+				{ "name": "Daft Life", "role": "Producer" }
+			]
+		});
+		let res: SearchResultItems<TrackContributor> =
+			serde_json::from_value(json_data).expect("Failed to deserialize TrackContributor");
+		assert_eq!(
+			res.items,
+			vec![
+				TrackContributor {
+					name: "Thomas Bangalter".to_string(),
+					role: "Composer".to_string(),
+				},
+				TrackContributor {
+					name: "Daft Life".to_string(),
+					role: "Producer".to_string(),
+				},
+			]
+		);
 	}
 }

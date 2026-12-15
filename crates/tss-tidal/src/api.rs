@@ -363,6 +363,23 @@ impl TidalApi {
 			.await
 	}
 
+	pub async fn get_track_contributors(
+		&self,
+		track_id: i64,
+	) -> Result<Vec<crate::tidal::models::TrackContributor>, TidalError> {
+		let res = self
+			.session
+			.request::<crate::tidal::models::SearchResultItems<crate::tidal::models::TrackContributor>>(
+				Method::GET,
+				&format!("/tracks/{}/contributors", track_id),
+				None,
+				None,
+				ApiVersion::V1,
+			)
+			.await?;
+		Ok(res.items)
+	}
+
 	pub async fn get_playlist(&self, playlist_id: &str) -> Result<Playlist, TidalError> {
 		self.session
 			.request::<Playlist>(

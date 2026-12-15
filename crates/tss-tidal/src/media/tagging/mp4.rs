@@ -123,6 +123,32 @@ pub fn build_mp4_userdata(metadata: &TrackMetadata) -> Userdata {
 		}
 	}
 
+	if !metadata.composers.is_empty() {
+		userdata.set_composers(metadata.composers.iter().filter(|c| !c.is_empty()).cloned());
+	}
+	if !metadata.lyricists.is_empty() {
+		userdata.set_lyricists(metadata.lyricists.iter().filter(|l| !l.is_empty()).cloned());
+	}
+	if let Some(label) = metadata.label.as_deref().filter(|v| !v.is_empty()) {
+		userdata.set_label(label);
+	}
+	for (key, values) in [
+		("PRODUCER", &metadata.producers),
+		("MIXER", &metadata.mixers),
+		("ENGINEER", &metadata.engineers),
+		("CONDUCTOR", &metadata.conductors),
+		("PERFORMER", &metadata.performers),
+	] {
+		for value in values {
+			if !value.is_empty() {
+				userdata.add_data(
+					DataIdent::freeform("com.apple.iTunes", key),
+					Data::Utf8(value.clone()),
+				);
+			}
+		}
+	}
+
 	if let Some(barcode) = metadata.barcode.as_deref().filter(|v| !v.is_empty()) {
 		userdata.set_data(
 			DataIdent::freeform("com.apple.iTunes", "BARCODE"),
@@ -194,7 +220,7 @@ pub fn build_mp4_userdata(metadata: &TrackMetadata) -> Userdata {
 mod tests {
 	use super::super::tag_bytes_auto;
 	use super::*;
-	use crate::models::{Album, Artist, Lyrics, PlaybackInfo, Track};
+	use crate::models::{Album, Artist, Lyrics, PlaybackInfo, Track, TrackContributor};
 
 	fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 		let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
@@ -323,6 +349,40 @@ mod tests {
 			subtitles: "[00:00.50] Waiting".to_string(),
 			..Default::default()
 		};
+		let contributors = vec![
+			TrackContributor {
+				name: "Anthony Gonzalez".to_string(),
+				role: "Composer".to_string(),
+			},
+			TrackContributor {
+				name: "Yann Gonzalez".to_string(),
+				role: "Lyricist".to_string(),
+			},
+			TrackContributor {
+				name: "Justin Meldal-Johnsen".to_string(),
+				role: "Producer".to_string(),
+			},
+			TrackContributor {
+				name: "Tony Hoffer".to_string(),
+				role: "Mixing Engineer".to_string(),
+			},
+			TrackContributor {
+				name: "Mike Marsh".to_string(),
+				role: "Mastering Engineer".to_string(),
+			},
+			TrackContributor {
+				name: "Joseph Trapanese".to_string(),
+				role: "Conductor".to_string(),
+			},
+			TrackContributor {
+				name: "Morgan Kibby".to_string(),
+				role: "Vocals".to_string(),
+			},
+			TrackContributor {
+				name: "Naïve".to_string(),
+				role: "Record Label".to_string(),
+			},
+		];
 
 		TrackMetadata::from_track_and_album(
 			&track,
@@ -333,6 +393,7 @@ mod tests {
 		.with_vendor("custom-mp4")
 		.with_tag("CUSTOM_KEY", "custom_val")
 		.with_lyrics(&lyrics)
+		.with_contributors(&contributors)
 	}
 
 	fn assert_mp4_tags_match(tagged: &[u8]) {
@@ -341,6 +402,12 @@ mod tests {
 		assert_eq!(tag.artists().collect::<Vec<_>>(), vec!["M83", "Guest"]);
 		assert_eq!(tag.album(), Some("Hurry Up"));
 		assert_eq!(tag.album_artists().collect::<Vec<_>>(), vec!["M83"]);
+		assert_eq!(
+			tag.composers().collect::<Vec<_>>(),
+			vec!["Anthony Gonzalez"]
+		);
+		assert_eq!(tag.lyricists().collect::<Vec<_>>(), vec!["Yann Gonzalez"]);
+		assert_eq!(tag.label(), Some("Naïve"));
 		assert_eq!(tag.track(), (Some(2), Some(15)));
 		assert_eq!(tag.disc(), (Some(1), Some(2)));
 		assert_eq!(tag.year(), Some("2011-10-18"));
@@ -355,6 +422,11 @@ mod tests {
 		assert_eq!(artwork.data, b"\xff\xd8\xff\xe0cover");
 
 		for (name, expected) in [
+			("PRODUCER", "Justin Meldal-Johnsen"),
+			("MIXER", "Tony Hoffer"),
+			("ENGINEER", "Mike Marsh"),
+			("CONDUCTOR", "Joseph Trapanese"),
+			("PERFORMER", "Morgan Kibby (Vocals)"),
 			("BARCODE", "886443000000"),
 			("RELEASETYPE", "ALBUM"),
 			("URL", "https://tidal.com/track/42"),
