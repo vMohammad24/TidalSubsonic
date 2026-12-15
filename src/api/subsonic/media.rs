@@ -2,8 +2,8 @@ use crate::api::subsonic::models::SubsonicResponseWrapper;
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::metrics::Metrics;
 use crate::tidal::media::{
-	ByteRangeRequest, Bytes, ChunkError, ChunkFetchConfig, CoverArtSize, FlacMetadata,
-	ManifestError, MediaByteStream, ParsedManifest, content_type_extension, default_media_client,
+	ByteRangeRequest, Bytes, ChunkError, ChunkFetchConfig, CoverArtSize, ManifestError,
+	MediaByteStream, ParsedManifest, TrackMetadata, content_type_extension, default_media_client,
 	fetch_cover_art, open_dash_stream, open_manifest_stream, parse_playback_manifest,
 	resolve_bts_stream, resolve_tidal_cover_art_url, sanitize_filename, sanitize_filename_or,
 };
@@ -188,7 +188,7 @@ fn into_http_body_stream(
 struct MediaResponseOptions<'a> {
 	range_header: Option<&'a str>,
 	download_title: Option<&'a str>,
-	flac_metadata: Option<&'a FlacMetadata>,
+	metadata: Option<&'a TrackMetadata>,
 	metrics: Option<(&'a Metrics, std::time::Instant)>,
 }
 
@@ -206,7 +206,7 @@ async fn build_media_response(
 				urls,
 				mime_type,
 				parsed_range,
-				options.flac_metadata,
+				options.metadata,
 				config,
 			)
 			.await
@@ -266,9 +266,7 @@ async fn build_media_response(
 			remux_flac,
 		} => {
 			let dash_stream =
-				match open_dash_stream(urls, client, config, remux_flac, options.flac_metadata)
-					.await
-				{
+				match open_dash_stream(urls, client, config, remux_flac, options.metadata).await {
 					Ok(stream) => stream,
 					Err(err) => {
 						tracing::error!(error = %err, "Failed to open DASH stream");
@@ -433,11 +431,8 @@ pub async fn download(
 				.headers()
 				.get(actix_web::http::header::RANGE)
 				.and_then(|v| v.to_str().ok());
-			let tag_download = match &manifest {
-				ParsedManifest::Bts { .. } => range_header.is_none(),
-				ParsedManifest::Dash { remux_flac, .. } => remux_flac.is_some(),
-			};
-			let flac_metadata = match &item.track {
+			let tag_download = range_header.is_none();
+			let metadata = match &item.track {
 				Some(track) if tag_download => {
 					let cover_art = match track.album.cover.as_deref() {
 						Some(cover_ref) => {
@@ -446,7 +441,7 @@ pub async fn download(
 						None => None,
 					};
 					Some(
-						FlacMetadata::from_track(track, &item.playback_info, cover_art)
+						TrackMetadata::from_track(track, &item.playback_info, cover_art)
 							.with_vendor("tss"),
 					)
 				}
@@ -458,7 +453,7 @@ pub async fn download(
 				MediaResponseOptions {
 					range_header,
 					download_title: Some(item.title.as_str()),
-					flac_metadata: flac_metadata.as_ref(),
+					metadata: metadata.as_ref(),
 					metrics: None,
 				},
 				ChunkFetchConfig::DEFAULT,
@@ -513,26 +508,18 @@ pub async fn download(
 			};
 
 			let safe_title = sanitize_filename_or(&item.title, "track");
-			let tag_entry = matches!(
-				manifest,
-				ParsedManifest::Bts { .. }
-					| ParsedManifest::Dash {
-						remux_flac: Some(_),
-						..
-					}
-			);
-			let flac_metadata = item.track.as_ref().filter(|_| tag_entry).map(|track| {
+			let metadata = item.track.as_ref().map(|track| {
 				let cover_art = track
 					.album
 					.cover
 					.as_deref()
 					.and_then(|cover_ref| covers.get(cover_ref).cloned());
-				FlacMetadata::from_track(track, &item.playback_info, cover_art).with_vendor("tss")
+				TrackMetadata::from_track(track, &item.playback_info, cover_art).with_vendor("tss")
 			});
 			let Ok(opened) = open_manifest_stream(
 				client.clone(),
 				manifest,
-				flac_metadata.as_ref(),
+				metadata.as_ref(),
 				ChunkFetchConfig::DEFAULT,
 			)
 			.await
@@ -651,7 +638,7 @@ pub async fn stream(
 		MediaResponseOptions {
 			range_header,
 			download_title: None,
-			flac_metadata: None,
+			metadata: None,
 			metrics: Some((metrics.get_ref(), startup_started_at)),
 		},
 		ChunkFetchConfig::DEFAULT,
@@ -929,7 +916,7 @@ mod tests {
 			MediaResponseOptions {
 				range_header: None,
 				download_title: None,
-				flac_metadata: None,
+				metadata: None,
 				metrics: Some((&metrics, std::time::Instant::now())),
 			},
 			config,
@@ -953,7 +940,7 @@ mod tests {
 			MediaResponseOptions {
 				range_header: Some("bytes=100-599"),
 				download_title: Some("my:track"),
-				flac_metadata: None,
+				metadata: None,
 				metrics: None,
 			},
 			config,
@@ -980,7 +967,7 @@ mod tests {
 			MediaResponseOptions {
 				range_header: Some("bytes=-256"),
 				download_title: None,
-				flac_metadata: None,
+				metadata: None,
 				metrics: Some((&metrics, std::time::Instant::now())),
 			},
 			config,
@@ -999,7 +986,7 @@ mod tests {
 			MediaResponseOptions {
 				range_header: Some(&format!("bytes={total_len}-")),
 				download_title: None,
-				flac_metadata: None,
+				metadata: None,
 				metrics: Some((&metrics, std::time::Instant::now())),
 			},
 			config,
@@ -1019,7 +1006,7 @@ mod tests {
 			MediaResponseOptions {
 				range_header: Some("bytes=0-10, 20-30"),
 				download_title: None,
-				flac_metadata: None,
+				metadata: None,
 				metrics: None,
 			},
 			config,
@@ -1039,7 +1026,7 @@ mod tests {
 			MediaResponseOptions {
 				range_header: None,
 				download_title: Some("dash/track"),
-				flac_metadata: None,
+				metadata: None,
 				metrics: Some((&metrics, std::time::Instant::now())),
 			},
 			config,

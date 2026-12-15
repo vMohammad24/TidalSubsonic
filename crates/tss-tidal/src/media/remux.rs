@@ -1,14 +1,40 @@
 use bytes::Bytes;
-use futures_util::stream::{StreamExt, TryStreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 
 use super::dash::prime_stream;
-use super::flac::{FlacMetadata, embed_flac_metadata};
 use super::manifest::FlacRemux;
+use super::tagging::{TrackMetadata, split_flac_metadata};
 use super::upstream::{ChunkError, MediaByteStream};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("invalid FLAC-in-MP4 segment")]
 pub struct RemuxError;
+
+fn parse_box_header(data: &[u8]) -> Result<Option<([u8; 4], usize, usize)>, RemuxError> {
+	if data.len() < 8 {
+		return Ok(None);
+	}
+	let size32 = u32::from_be_bytes(data[0..4].try_into().map_err(|_| RemuxError)?);
+	let fourcc: [u8; 4] = data[4..8].try_into().map_err(|_| RemuxError)?;
+	let (box_len, hdr_len) = match size32 {
+		1 => {
+			if data.len() < 16 {
+				return Ok(None);
+			}
+			let ext = u64::from_be_bytes(data[8..16].try_into().map_err(|_| RemuxError)?);
+			(usize::try_from(ext).map_err(|_| RemuxError)?, 16usize)
+		}
+		0 => return Err(RemuxError),
+		n => (n as usize, 8usize),
+	};
+	if box_len < hdr_len {
+		return Err(RemuxError);
+	}
+	if box_len > data.len() {
+		return Ok(None);
+	}
+	Ok(Some((fourcc, hdr_len, box_len)))
+}
 
 #[derive(Default)]
 pub struct Fmp4ToFlacRemuxer {
@@ -25,48 +51,30 @@ impl Fmp4ToFlacRemuxer {
 		}
 	}
 
+	fn build_flac_header(
+		moov_payload: &[u8],
+		duration: Option<FlacRemux>,
+	) -> Result<Vec<u8>, RemuxError> {
+		let dfla = find_dfla(moov_payload).ok_or(RemuxError)?;
+		let mut out = Vec::with_capacity(4 + dfla.len());
+		out.extend_from_slice(b"fLaC");
+		out.extend_from_slice(dfla);
+		if let Some(remux) = duration {
+			patch_total_samples(&mut out[4..], remux);
+		}
+		Ok(out)
+	}
+
 	pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>, RemuxError> {
 		self.buf.extend_from_slice(chunk);
 		let mut out = Vec::new();
 		let mut pos = 0usize;
 
-		while pos + 8 <= self.buf.len() {
-			let size32 =
-				u32::from_be_bytes(self.buf[pos..pos + 4].try_into().map_err(|_| RemuxError)?);
-			let fourcc: [u8; 4] = self.buf[pos + 4..pos + 8]
-				.try_into()
-				.map_err(|_| RemuxError)?;
-			let (box_len, hdr_len) = match size32 {
-				1 => {
-					if pos + 16 > self.buf.len() {
-						break;
-					}
-					let ext = u64::from_be_bytes(
-						self.buf[pos + 8..pos + 16]
-							.try_into()
-							.map_err(|_| RemuxError)?,
-					);
-					(usize::try_from(ext).map_err(|_| RemuxError)?, 16usize)
-				}
-				0 => return Err(RemuxError),
-				n => (n as usize, 8usize),
-			};
-			if box_len < hdr_len {
-				return Err(RemuxError);
-			}
-			if box_len > self.buf.len() - pos {
-				break;
-			}
-
+		while let Some((fourcc, hdr_len, box_len)) = parse_box_header(&self.buf[pos..])? {
 			let payload = &self.buf[pos + hdr_len..pos + box_len];
 			match &fourcc {
 				b"moov" if !self.wrote_header => {
-					let mut blocks = find_dfla(payload).ok_or(RemuxError)?.to_vec();
-					if let Some(remux) = self.duration {
-						patch_total_samples(&mut blocks, remux);
-					}
-					out.extend_from_slice(b"fLaC");
-					out.extend_from_slice(&blocks);
+					out.extend_from_slice(&Self::build_flac_header(payload, self.duration)?);
 					self.wrote_header = true;
 				}
 				b"mdat" => {
@@ -83,31 +91,79 @@ impl Fmp4ToFlacRemuxer {
 		self.buf.drain(..pos);
 		Ok(out)
 	}
+
+	pub fn push_bytes(&mut self, chunk: Bytes) -> Result<Vec<Bytes>, RemuxError> {
+		if !self.buf.is_empty() {
+			let out = self.push(&chunk)?;
+			return Ok(if out.is_empty() {
+				Vec::new()
+			} else {
+				vec![Bytes::from(out)]
+			});
+		}
+
+		let mut out = Vec::new();
+		let mut pos = 0usize;
+
+		while let Some((fourcc, hdr_len, box_len)) = parse_box_header(&chunk[pos..])? {
+			match &fourcc {
+				b"moov" if !self.wrote_header => {
+					let header = Self::build_flac_header(
+						&chunk[pos + hdr_len..pos + box_len],
+						self.duration,
+					)?;
+					self.wrote_header = true;
+					out.push(Bytes::from(header));
+				}
+				b"mdat" => {
+					if !self.wrote_header {
+						return Err(RemuxError);
+					}
+					out.push(chunk.slice(pos + hdr_len..pos + box_len));
+				}
+				_ => {}
+			}
+			pos += box_len;
+		}
+
+		if pos < chunk.len() {
+			self.buf.extend_from_slice(&chunk[pos..]);
+		}
+		Ok(out)
+	}
 }
 
 pub async fn remux_mp4_to_flac(
 	source: MediaByteStream,
 	remux: FlacRemux,
-	flac_metadata: Option<&FlacMetadata>,
+	metadata: Option<&TrackMetadata>,
 ) -> Result<MediaByteStream, ChunkError> {
 	let mut remuxer = Fmp4ToFlacRemuxer::new(Some(remux));
-	let metadata = flac_metadata.cloned();
+	let metadata = metadata.cloned();
 	let mut tagged = false;
 	let remuxed: MediaByteStream = Box::pin(
 		source
 			.map(move |chunk| {
-				let out = remuxer
-					.push(&chunk?)
+				let mut pieces = remuxer
+					.push_bytes(chunk?)
 					.map_err(|err| ChunkError::Network(err.to_string()))?;
-				let bytes = Bytes::from(out);
-				match (&metadata, tagged || bytes.is_empty()) {
-					(Some(meta), false) => {
-						tagged = true;
-						Ok(embed_flac_metadata(bytes, meta).0)
+				if let Some(meta) = &metadata
+					&& !tagged && !pieces.is_empty()
+				{
+					tagged = true;
+					let first = pieces.remove(0);
+					let (head, tail, _) = split_flac_metadata(first, meta);
+					let mut updated = Vec::with_capacity(pieces.len() + 2);
+					updated.push(head);
+					if let Some(tail) = tail {
+						updated.push(tail);
 					}
-					_ => Ok(bytes),
+					updated.extend(pieces);
+					pieces = updated;
 				}
+				Ok(stream::iter(pieces.into_iter().map(Ok)))
 			})
+			.try_flatten()
 			.try_filter(|bytes| std::future::ready(!bytes.is_empty())),
 	);
 	prime_stream(remuxed).await
@@ -165,7 +221,6 @@ fn find_dfla(data: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use futures_util::stream;
 
 	fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 		let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
@@ -239,7 +294,7 @@ mod tests {
 				.into_iter()
 				.map(|bytes| Ok(Bytes::from(bytes))),
 		));
-		let metadata = FlacMetadata::default().with_tag("TITLE", "Song");
+		let metadata = TrackMetadata::default().with_tag("TITLE", "Song");
 		let remux = FlacRemux {
 			ticks: 192_000,
 			timescale: 96_000,
@@ -257,6 +312,26 @@ mod tests {
 		let packed = u64::from_be_bytes(out[18..26].try_into().unwrap());
 		assert_eq!(packed & 0xf_ffff_ffff, 192_000);
 		assert_eq!(packed >> 44, 96_000);
+	}
+
+	#[test]
+	fn test_push_bytes_zero_copy_mdat() {
+		let blocks = streaminfo_blocks(0);
+		let init = Bytes::from(fmp4_init(&blocks));
+		let segment = Bytes::from(fmp4_segment());
+		let seg_start = segment.as_ptr() as usize;
+		let seg_end = seg_start + segment.len();
+
+		let mut remuxer = Fmp4ToFlacRemuxer::default();
+		let init_out = remuxer.push_bytes(init).unwrap();
+		assert_eq!(init_out.len(), 1);
+		assert_eq!(init_out[0].as_ref(), [&b"fLaC"[..], &blocks[..]].concat());
+
+		let seg_out = remuxer.push_bytes(segment).unwrap();
+		assert_eq!(seg_out.len(), 1);
+		let mdat_ptr = seg_out[0].as_ptr() as usize;
+		assert!(mdat_ptr >= seg_start && mdat_ptr < seg_end);
+		assert_eq!(seg_out[0].as_ref(), b"FRAMES");
 	}
 
 	#[tokio::test]

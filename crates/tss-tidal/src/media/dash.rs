@@ -3,11 +3,12 @@ use futures_util::stream::{self, Stream, StreamExt};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use super::flac::FlacMetadata;
 use super::manifest::FlacRemux;
 use super::remux::remux_mp4_to_flac;
+use super::tagging::{AudioFormat, TrackMetadata, mp4};
 use super::upstream::{
-	ChunkError, ChunkFetchConfig, MediaByteStream, STREAM_CONCURRENCY, fetch_upstream_hedged,
+	ChunkError, ChunkFetchConfig, MAX_IN_MEMORY_MP4_TAG_BYTES, MediaByteStream, STREAM_CONCURRENCY,
+	fetch_upstream_hedged,
 };
 
 pub struct DashManifest {
@@ -31,7 +32,7 @@ pub async fn open_dash_stream(
 	client: reqwest::Client,
 	config: ChunkFetchConfig,
 	remux_flac: Option<FlacRemux>,
-	flac_metadata: Option<&FlacMetadata>,
+	metadata: Option<&TrackMetadata>,
 ) -> Result<MediaByteStream, ChunkError> {
 	let stream: MediaByteStream = Box::pin(build_dash_chunk_stream(
 		urls,
@@ -40,8 +41,43 @@ pub async fn open_dash_stream(
 		config,
 	));
 	match remux_flac {
-		Some(remux) => remux_mp4_to_flac(stream, remux, flac_metadata).await,
-		None => prime_stream(stream).await,
+		Some(remux) => remux_mp4_to_flac(stream, remux, metadata).await,
+		None => {
+			let mut primed = prime_stream(stream).await?;
+			let Some(meta) = metadata.filter(|m| !m.is_empty()) else {
+				return Ok(primed);
+			};
+			let Some(first) = primed.next().await else {
+				return Err(ChunkError::Network("empty DASH stream".to_string()));
+			};
+			let first = first?;
+			if AudioFormat::from_bytes(&first) != Some(AudioFormat::Mp4) {
+				return Ok(Box::pin(
+					stream::once(std::future::ready(Ok(first))).chain(primed),
+				));
+			}
+
+			let mut buf = Vec::from(first);
+			while let Some(chunk) = primed.next().await {
+				let chunk = chunk?;
+				if buf.len().saturating_add(chunk.len()) as u64 > MAX_IN_MEMORY_MP4_TAG_BYTES {
+					buf.extend_from_slice(&chunk);
+					return Ok(Box::pin(
+						stream::once(std::future::ready(Ok(Bytes::from(buf)))).chain(primed),
+					));
+				}
+				buf.extend_from_slice(&chunk);
+			}
+
+			let tagged = match mp4::tag_vec(buf, meta) {
+				Ok(tagged) => Bytes::from(tagged),
+				Err((raw, err)) => {
+					tracing::warn!(error = %err, "Failed to tag DASH M4A download; serving untagged");
+					Bytes::from(raw)
+				}
+			};
+			Ok(Box::pin(stream::once(std::future::ready(Ok(tagged)))))
+		}
 	}
 }
 

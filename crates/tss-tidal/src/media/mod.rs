@@ -1,21 +1,25 @@
 pub mod cover;
 pub mod dash;
-pub mod flac;
 pub mod manifest;
 pub mod remux;
+pub mod tagging;
 pub mod upstream;
 
 pub use bytes::Bytes;
 pub use cover::{CoverArtSize, fetch_cover_art, resolve_tidal_cover_art_url};
 pub use dash::{DashManifest, DashManifestParser, open_dash_stream};
-pub use flac::{DEFAULT_VORBIS_VENDOR, FlacMetadata, embed_flac_metadata};
 pub use manifest::{FlacRemux, ManifestError, ParsedManifest, parse_playback_manifest};
 pub use remux::{Fmp4ToFlacRemuxer, RemuxError, remux_mp4_to_flac};
+pub use tagging::{
+	AudioFormat, DEFAULT_TAG_VENDOR, ReplayGain, TagError, TrackMetadata, build_mp4_userdata,
+	embed_flac_metadata, split_flac_metadata, tag_bytes, tag_bytes_auto, tag_file,
+};
 pub use upstream::{
 	ByteRangeRequest, ChunkError, ChunkFetchConfig, ContentRange, INITIAL_CHUNK_SIZE,
-	MediaByteStream, ResolvedBtsStream, RttRankedResolver, STREAM_CHUNK_SIZE, STREAM_CONCURRENCY,
-	build_media_client, default_media_client, fetch_upstream_hedged, fetch_upstream_once,
-	parse_content_range, resolve_bts_stream, resolve_byte_range,
+	MAX_IN_MEMORY_MP4_TAG_BYTES, MediaByteStream, ResolvedBtsStream, RttRankedResolver,
+	STREAM_CHUNK_SIZE, STREAM_CONCURRENCY, build_media_client, default_media_client,
+	fetch_upstream_hedged, fetch_upstream_once, parse_content_range, resolve_bts_stream,
+	resolve_byte_range,
 };
 
 pub fn content_type_extension(content_type: &str) -> &'static str {
@@ -58,13 +62,13 @@ pub struct OpenedStream {
 pub async fn open_manifest_stream(
 	client: reqwest::Client,
 	manifest: ParsedManifest,
-	flac_metadata: Option<&FlacMetadata>,
+	metadata: Option<&TrackMetadata>,
 	config: ChunkFetchConfig,
 ) -> Result<OpenedStream, ChunkError> {
 	match manifest {
 		ParsedManifest::Bts { urls, mime_type } => {
 			let resolved =
-				resolve_bts_stream(client, urls, mime_type, None, flac_metadata, config).await?;
+				resolve_bts_stream(client, urls, mime_type, None, metadata, config).await?;
 			Ok(OpenedStream {
 				content_type: resolved.content_type,
 				content_length: Some(resolved.content_length),
@@ -76,7 +80,7 @@ pub async fn open_manifest_stream(
 			mime_type,
 			remux_flac,
 		} => {
-			let stream = open_dash_stream(urls, client, config, remux_flac, flac_metadata).await?;
+			let stream = open_dash_stream(urls, client, config, remux_flac, metadata).await?;
 			Ok(OpenedStream {
 				content_type: mime_type,
 				content_length: None,

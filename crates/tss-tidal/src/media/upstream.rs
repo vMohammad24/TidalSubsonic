@@ -5,11 +5,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 
-use super::flac::{FlacMetadata, embed_flac_metadata};
+use super::tagging::{AudioFormat, TrackMetadata, mp4, split_flac_metadata};
 
 pub const INITIAL_CHUNK_SIZE: u64 = 512 * 1024;
 pub const STREAM_CHUNK_SIZE: u64 = 1024 * 1024;
 pub const STREAM_CONCURRENCY: usize = 4;
+pub const MAX_IN_MEMORY_MP4_TAG_BYTES: u64 = 64 * 1024 * 1024;
 const INITIAL_HEDGE_DELAY: Duration = Duration::from_millis(800);
 const CHUNK_HEDGE_DELAY: Duration = Duration::from_millis(1500);
 const CHUNK_RETRY_BASE_DELAY: Duration = Duration::from_millis(150);
@@ -456,7 +457,7 @@ pub async fn resolve_bts_stream(
 	urls: Vec<String>,
 	fallback_mime: Option<String>,
 	range: Option<ByteRangeRequest>,
-	flac_metadata: Option<&FlacMetadata>,
+	metadata: Option<&TrackMetadata>,
 	config: ChunkFetchConfig,
 ) -> Result<ResolvedBtsStream, ChunkError> {
 	let initial_config = config.for_initial();
@@ -526,8 +527,8 @@ pub async fn resolve_bts_stream(
 		.or(fallback_mime)
 		.unwrap_or_else(|| "audio/flac".to_string());
 
-	let apply_flac_metadata =
-		flac_metadata.filter(|_| requested_range.is_none() && content_type.contains("flac"));
+	let active_metadata = metadata.filter(|m| requested_range.is_none() && !m.is_empty());
+	let tag_format = active_metadata.and_then(|_| AudioFormat::from_content_type(&content_type));
 
 	if !first_chunk.partial {
 		let total_len = first_chunk.bytes.len() as u64;
@@ -548,13 +549,35 @@ pub async fn resolve_bts_stream(
 				stream: Box::pin(stream::once(std::future::ready(Ok(slice)))),
 			});
 		}
-		let (bytes, accept_ranges) = if let Some(meta) = apply_flac_metadata {
-			let (tagged, _) = embed_flac_metadata(first_chunk.bytes, meta);
-			(tagged, false)
-		} else {
-			(first_chunk.bytes, true)
+		let (pieces, content_length, accept_ranges) = match (active_metadata, tag_format) {
+			(Some(meta), Some(AudioFormat::Flac)) => {
+				let (head, tail, _) = split_flac_metadata(first_chunk.bytes, meta);
+				let len = head.len() as u64 + tail.as_ref().map_or(0, |t| t.len() as u64);
+				let pieces = match tail {
+					Some(tail) => vec![head, tail],
+					None => vec![head],
+				};
+				(pieces, len, false)
+			}
+			(Some(meta), Some(AudioFormat::Mp4))
+				if (first_chunk.bytes.len() as u64) <= MAX_IN_MEMORY_MP4_TAG_BYTES =>
+			{
+				let (bytes, accept_ranges) = match mp4::tag_vec(Vec::from(first_chunk.bytes), meta)
+				{
+					Ok(tagged) => (Bytes::from(tagged), false),
+					Err((raw, err)) => {
+						tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
+						(Bytes::from(raw), true)
+					}
+				};
+				let len = bytes.len() as u64;
+				(vec![bytes], len, accept_ranges)
+			}
+			_ => {
+				let len = first_chunk.bytes.len() as u64;
+				(vec![first_chunk.bytes], len, true)
+			}
 		};
-		let content_length = bytes.len() as u64;
 		return Ok(ResolvedBtsStream {
 			content_type,
 			total_size: content_length,
@@ -563,7 +586,7 @@ pub async fn resolve_bts_stream(
 			content_length,
 			is_partial: false,
 			accept_ranges,
-			stream: Box::pin(stream::once(std::future::ready(Ok(bytes)))),
+			stream: Box::pin(stream::iter(pieces.into_iter().map(Ok))),
 		});
 	}
 
@@ -613,13 +636,6 @@ pub async fn resolve_bts_stream(
 		first_chunk.bytes
 	};
 
-	let (first_bytes, metadata_delta, accept_ranges) = if let Some(meta) = apply_flac_metadata {
-		let (tagged, delta) = embed_flac_metadata(raw_first_bytes, meta);
-		(tagged, delta, false)
-	} else {
-		(raw_first_bytes, 0, true)
-	};
-
 	let remaining_ranges = if first_end < range_end {
 		build_chunk_ranges(first_end + 1, range_end, STREAM_CHUNK_SIZE)
 	} else {
@@ -627,7 +643,7 @@ pub async fn resolve_bts_stream(
 	};
 
 	let urls = Arc::new(urls);
-	let remaining_stream = stream::iter(remaining_ranges)
+	let mut remaining_stream = stream::iter(remaining_ranges)
 		.map(move |(start, end)| {
 			let client = client.clone();
 			let urls = Arc::clone(&urls);
@@ -642,7 +658,48 @@ pub async fn resolve_bts_stream(
 		})
 		.buffered(STREAM_CONCURRENCY);
 
-	let combined_stream = stream::once(std::future::ready(Ok(first_bytes))).chain(remaining_stream);
+	if let Some(meta) = active_metadata
+		&& tag_format == Some(AudioFormat::Mp4)
+		&& total_size <= MAX_IN_MEMORY_MP4_TAG_BYTES
+	{
+		let mut buf = Vec::with_capacity(total_size as usize);
+		buf.extend_from_slice(&raw_first_bytes);
+		while let Some(chunk) = remaining_stream.next().await {
+			buf.extend_from_slice(&chunk?);
+		}
+		let (bytes, accept_ranges) = match mp4::tag_vec(buf, meta) {
+			Ok(tagged) => (Bytes::from(tagged), false),
+			Err((raw, err)) => {
+				tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
+				(Bytes::from(raw), true)
+			}
+		};
+		let content_length = bytes.len() as u64;
+		return Ok(ResolvedBtsStream {
+			content_type,
+			total_size,
+			range_start,
+			range_end,
+			content_length,
+			is_partial,
+			accept_ranges,
+			stream: Box::pin(stream::once(std::future::ready(Ok(bytes)))),
+		});
+	}
+
+	let (first_pieces, metadata_delta, accept_ranges) = match (active_metadata, tag_format) {
+		(Some(meta), Some(AudioFormat::Flac)) => {
+			let (head, tail, delta) = split_flac_metadata(raw_first_bytes, meta);
+			let pieces = match tail {
+				Some(tail) => vec![head, tail],
+				None => vec![head],
+			};
+			(pieces, delta, false)
+		}
+		_ => (vec![raw_first_bytes], 0, true),
+	};
+
+	let combined_stream = stream::iter(first_pieces.into_iter().map(Ok)).chain(remaining_stream);
 	let base_length = range_end.saturating_sub(range_start).saturating_add(1);
 	let content_length = base_length.saturating_add_signed(metadata_delta);
 

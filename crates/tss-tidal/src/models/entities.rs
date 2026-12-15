@@ -26,6 +26,8 @@ pub struct Album {
 	pub media_metadata: Option<MediaMetadata>,
 	pub copyright: Option<String>,
 	pub upc: Option<String>,
+	#[serde(rename = "type")]
+	pub album_type: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -84,6 +86,7 @@ pub struct Track {
 	pub isrc: Option<String>,
 	pub copyright: Option<String>,
 	pub bpm: Option<f64>,
+	pub version: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -427,6 +430,7 @@ mod tests {
 			"audioQuality": "HI_RES_LOSSLESS",
 			"copyright": "(C) 2013 Columbia Records",
 			"upc": "886443927087",
+			"type": "ALBUM",
 			"mediaMetadata": {
 				"tags": ["DOLBY_ATMOS"]
 			}
@@ -442,6 +446,7 @@ mod tests {
 			Some("(C) 2013 Columbia Records")
 		);
 		assert_eq!(album.upc.as_deref(), Some("886443927087"));
+		assert_eq!(album.album_type.as_deref(), Some("ALBUM"));
 		assert_eq!(
 			album
 				.media_metadata
@@ -465,6 +470,7 @@ mod tests {
 			"isrc": "USQX91300108",
 			"copyright": "(P) 2013 Daft Life",
 			"bpm": 116,
+			"version": "Radio Edit",
 			"artist": {
 				"id": 12345,
 				"name": "Daft Punk"
@@ -489,6 +495,7 @@ mod tests {
 		assert_eq!(track.isrc.as_deref(), Some("USQX91300108"));
 		assert_eq!(track.copyright.as_deref(), Some("(P) 2013 Daft Life"));
 		assert_eq!(track.bpm, Some(116.0));
+		assert_eq!(track.version.as_deref(), Some("Radio Edit"));
 	}
 
 	#[test]
@@ -501,7 +508,9 @@ mod tests {
 		assert_eq!(track.isrc, None);
 		assert_eq!(track.copyright, None);
 		assert_eq!(track.bpm, None);
+		assert_eq!(track.version, None);
 		assert_eq!(track.album.copyright, None);
 		assert_eq!(track.album.upc, None);
+		assert_eq!(track.album.album_type, None);
 	}
 }
