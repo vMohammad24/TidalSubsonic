@@ -79,10 +79,11 @@ pub struct TidalApi {
 }
 
 impl TidalApi {
-	pub fn new(session: Arc<Session>) -> Self {
+	pub fn new(session: Arc<Session>, preload: bool) -> Self {
 		let api = Self { session };
 
-		if let Some(user_id) = api.user_id()
+		if preload
+			&& let Some(user_id) = api.user_id()
 			&& get_favorites_count(user_id) == 0
 		{
 			api.preload();
@@ -743,13 +744,14 @@ impl TidalApi {
 	pub async fn get_stream_url(
 		&self,
 		track_id: i64,
+		quality: crate::tidal::models::Quality,
 	) -> Result<crate::tidal::models::PlaybackInfo, TidalError> {
 		self.session
 			.request::<crate::tidal::models::PlaybackInfo>(
 				reqwest::Method::GET,
 				&format!("/tracks/{}/playbackinfopostpaywall", track_id),
 				Some(&[
-					("audioquality", "HI_RES_LOSSLESS"),
+					("audioquality", quality.as_api_str()),
 					("playbackmode", "STREAM"),
 					("assetpresentation", "FULL"),
 				]),

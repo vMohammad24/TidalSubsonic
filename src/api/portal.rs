@@ -469,7 +469,7 @@ async fn dashboard(
 			return HttpResponse::ServiceUnavailable().body("Tidal is temporarily unavailable");
 		}
 	};
-	let api = TidalApi::new(session);
+	let api = TidalApi::new(session, true);
 	let mut results = SearchResults::default();
 	let search_query = query.q.trim();
 	if !search_query.is_empty() {
@@ -587,7 +587,7 @@ async fn block(
 	let Ok(session) = manager.get_client_for_subsonic_user(&username).await else {
 		return redirect("/portal?error=tidal_unavailable");
 	};
-	let api = TidalApi::new(session);
+	let api = TidalApi::new(session, true);
 	let canonical = match kind {
 		BlockedEntityKind::Artist => api
 			.get_artist(form.id)

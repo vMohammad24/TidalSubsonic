@@ -241,7 +241,7 @@ where
 
 						let tidal_api = if let Some(manager) = manager {
 							match manager.get_client_for_subsonic_user(&username).await {
-								Ok(session) => TidalApi::new(session),
+								Ok(session) => TidalApi::new(session, true),
 								Err(e) => {
 									record_auth_attempt(metrics.as_ref(), "tidal_unavailable");
 									let err = ErrorUnauthorized(e.to_string());

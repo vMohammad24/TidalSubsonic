@@ -8,7 +8,7 @@ use crate::tidal::media::{
 	fetch_cover_art, open_dash_stream, open_manifest_stream, parse_playback_manifest,
 	resolve_bts_stream, resolve_tidal_cover_art_url, sanitize_filename, sanitize_filename_or,
 };
-use crate::tidal::models::{Album, PlaybackInfo, Track};
+use crate::tidal::models::{Album, PlaybackInfo, Quality, Track};
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder, web};
 use async_zip::tokio::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
@@ -359,7 +359,7 @@ pub async fn download(
 	}
 
 	let playback_infos: Vec<DownloadItem> = if subsonic_ctx.visibility.is_empty() {
-		match api.get_stream_url(id).await {
+		match api.get_stream_url(id, Quality::HiRes).await {
 			Ok(info) => {
 				let track = api.get_track(id).await.ok();
 				let title = track
@@ -384,7 +384,7 @@ pub async fn download(
 
 				stream::iter(album.items)
 					.map(|track| async move {
-						match api.get_stream_url(track.id).await {
+						match api.get_stream_url(track.id, Quality::HiRes).await {
 							Ok(info) => Some(DownloadItem {
 								playback_info: info,
 								title: track.title.clone(),
@@ -409,7 +409,7 @@ pub async fn download(
 		}
 
 		match track {
-			Some(track) => match api.get_stream_url(id).await {
+			Some(track) => match api.get_stream_url(id, Quality::HiRes).await {
 				Ok(info) => {
 					let title = if track.title.is_empty() {
 						format!("track_{id}")
@@ -447,7 +447,7 @@ pub async fn download(
 						.filter(|track| subsonic_ctx.visibility.allows_track(track)),
 				)
 				.map(|track| async move {
-					match api.get_stream_url(track.id).await {
+					match api.get_stream_url(track.id, Quality::HiRes).await {
 						Ok(info) => Some(DownloadItem {
 							playback_info: info,
 							title: track.title.clone(),
@@ -679,7 +679,7 @@ pub async fn stream(
 		drop(track);
 	}
 
-	let playback_info = match api.get_stream_url(id).await {
+	let playback_info = match api.get_stream_url(id, Quality::HiRes).await {
 		Ok(info) => info,
 		Err(e) => {
 			metrics.record_playback_outcome("tidal_error");

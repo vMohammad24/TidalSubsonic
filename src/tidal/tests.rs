@@ -18,7 +18,7 @@ fn setup_test_api() -> Option<TidalApi> {
 		},
 		None,
 	));
-	Some(TidalApi::new(session))
+	Some(TidalApi::new(session, false))
 }
 
 #[tokio::test]
