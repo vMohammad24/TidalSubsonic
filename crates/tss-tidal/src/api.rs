@@ -1,23 +1,42 @@
+use crate::stack_buf::{IntBuf, StackStr};
 use crate::tidal::{
 	error::TidalError,
-	favorites::{add_favorite, get_favorites_count, remove_favorite, set_favorites_map},
+	favorites::{
+		CompactDate, add_favorite_str, get_favorites_count, remove_favorite,
+		set_favorites_compact_map,
+	},
 	models::{
-		Album, Artist, JsonApiDocument, MixEndpointResponse, MixIncluded, MixPlaylistResource,
-		Playlist, PlaylistDetailIncluded, SearchResult, Track,
+		Album, Artist, ArtistBio, Category, JsonApiDocument, Lyrics, MixEndpointResponse,
+		MixIncluded, MixPlaylistInfo, MixPlaylistResource, Playlist, PlaylistDetailIncluded,
+		SearchResult, Track, TrackContributor, entities::ArtworkAttrs,
 	},
 	session::{ApiVersion, Session},
 };
-use chrono::Utc;
-use moka::Expiry;
+use chrono::{SecondsFormat, Utc};
 use moka::future::Cache;
 use moka::sync::Cache as SyncCache;
+use moka::{Equivalent, Expiry};
 use reqwest::Method;
-use std::sync::LazyLock;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use std::{collections::HashMap, sync::Arc};
 
 pub const DEFAULT_CACHE_TTL_SECS: u64 = 3600;
+
+const ALBUM_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const TRACK_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const ARTIST_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const SEARCH_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const ARTIST_BIO_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const USER_MIXES_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const LYRICS_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const TRACK_CONTRIBUTORS_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const CATEGORIES_CACHE_MAX_ENTRIES: u64 = 256;
+const ARTIST_ALBUM_COUNT_CACHE_MAX_ENTRIES: u64 = 25_000;
+const PRELOAD_CACHE_MAX_ENTRIES: u64 = 1_000;
+const MISC_CACHE_MAX_ENTRIES: u64 = 256;
 
 static CONFIGURED_CACHE_TTL_SECS: AtomicU64 = AtomicU64::new(DEFAULT_CACHE_TTL_SECS);
 
@@ -27,6 +46,11 @@ pub fn set_cache_ttl(ttl: Duration) {
 
 pub fn cache_ttl() -> Duration {
 	Duration::from_secs(CONFIGURED_CACHE_TTL_SECS.load(Ordering::Relaxed))
+}
+
+#[inline]
+fn clamp_weight(bytes: usize) -> u32 {
+	bytes.clamp(1, u32::MAX as usize) as u32
 }
 
 struct ConfigurableTtlExpiry {
@@ -49,94 +73,203 @@ impl<K, V> Expiry<K, V> for ConfigurableTtlExpiry {
 	}
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SearchCacheKey {
+	country_code: Box<str>,
+	query: Box<str>,
+	limit: u32,
+	offset: u32,
+}
+
+impl SearchCacheKey {
+	fn new(country_code: &str, query: &str, limit: u32, offset: u32) -> Self {
+		Self {
+			country_code: country_code.into(),
+			query: query.into(),
+			limit,
+			offset,
+		}
+	}
+
+	fn estimated_bytes(&self) -> usize {
+		std::mem::size_of::<Self>() + self.country_code.len() + self.query.len()
+	}
+}
+
+#[derive(Hash)]
+struct SearchCacheKeyRef<'a> {
+	country_code: &'a str,
+	query: &'a str,
+	limit: u32,
+	offset: u32,
+}
+
+impl Equivalent<SearchCacheKey> for SearchCacheKeyRef<'_> {
+	fn equivalent(&self, key: &SearchCacheKey) -> bool {
+		self.limit == key.limit
+			&& self.offset == key.offset
+			&& self.country_code == key.country_code.as_ref()
+			&& self.query == key.query.as_ref()
+	}
+}
+
 pub static ALBUM_CACHE: LazyLock<Cache<i64, Album>> = LazyLock::new(|| {
 	Cache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.max_capacity(100000)
+		.weigher(|_k, v: &Album| clamp_weight(v.estimated_bytes()))
+		.max_capacity(ALBUM_CACHE_MAX_BYTES)
 		.build()
 });
 pub static TRACK_CACHE: LazyLock<Cache<i64, Track>> = LazyLock::new(|| {
 	Cache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.max_capacity(100000)
+		.weigher(|_k, v: &Track| clamp_weight(v.estimated_bytes()))
+		.max_capacity(TRACK_CACHE_MAX_BYTES)
 		.build()
 });
 pub static ARTIST_CACHE: LazyLock<Cache<i64, Artist>> = LazyLock::new(|| {
 	Cache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.max_capacity(100000)
+		.weigher(|_k, v: &Artist| clamp_weight(v.estimated_bytes()))
+		.max_capacity(ARTIST_CACHE_MAX_BYTES)
 		.build()
 });
-pub static SEARCH_CACHE: LazyLock<Cache<String, SearchResult>> = LazyLock::new(|| {
+pub static SEARCH_CACHE: LazyLock<Cache<SearchCacheKey, Arc<SearchResult>>> = LazyLock::new(|| {
 	Cache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.max_capacity(1000)
+		.weigher(|k: &SearchCacheKey, v: &Arc<SearchResult>| {
+			clamp_weight(k.estimated_bytes() + v.estimated_bytes())
+		})
+		.max_capacity(SEARCH_CACHE_MAX_BYTES)
 		.build()
 });
 
 pub static MISC_CACHE: LazyLock<Cache<String, serde_json::Value>> = LazyLock::new(|| {
 	Cache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.max_capacity(1000)
+		.max_capacity(MISC_CACHE_MAX_ENTRIES)
 		.build()
 });
 
 pub static ARTIST_ALBUM_COUNT_CACHE: LazyLock<SyncCache<i64, i32>> = LazyLock::new(|| {
 	SyncCache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 2 })
-		.max_capacity(100000)
+		.max_capacity(ARTIST_ALBUM_COUNT_CACHE_MAX_ENTRIES)
 		.build()
 });
 
-fn search_cache_key(country_code: &str, query: &str, limit: u32, offset: u32) -> String {
-	format!("{country_code}:{limit}:{offset}:{query}")
+static PRELOAD_CACHE: LazyLock<SyncCache<i64, ()>> = LazyLock::new(|| {
+	SyncCache::builder()
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+		.max_capacity(PRELOAD_CACHE_MAX_ENTRIES)
+		.build()
+});
+
+static ARTIST_BIO_CACHE: LazyLock<Cache<i64, Arc<ArtistBio>>> = LazyLock::new(|| {
+	Cache::builder()
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+		.weigher(|_k, v: &Arc<ArtistBio>| clamp_weight(v.estimated_bytes()))
+		.max_capacity(ARTIST_BIO_CACHE_MAX_BYTES)
+		.build()
+});
+
+static USER_MIXES_CACHE: LazyLock<Cache<i64, Arc<[MixPlaylistInfo]>>> = LazyLock::new(|| {
+	Cache::builder()
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+		.weigher(|_k, v: &Arc<[MixPlaylistInfo]>| {
+			let bytes = v
+				.iter()
+				.map(MixPlaylistInfo::estimated_bytes)
+				.sum::<usize>();
+			clamp_weight(bytes)
+		})
+		.max_capacity(USER_MIXES_CACHE_MAX_BYTES)
+		.build()
+});
+
+static CATEGORIES_CACHE: LazyLock<Cache<Arc<str>, Arc<[Category]>>> = LazyLock::new(|| {
+	Cache::builder()
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+		.max_capacity(CATEGORIES_CACHE_MAX_ENTRIES)
+		.build()
+});
+
+static LYRICS_CACHE: LazyLock<Cache<i64, Arc<Lyrics>>> = LazyLock::new(|| {
+	Cache::builder()
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+		.weigher(|_k, v: &Arc<Lyrics>| clamp_weight(v.estimated_bytes()))
+		.max_capacity(LYRICS_CACHE_MAX_BYTES)
+		.build()
+});
+
+static TRACK_CONTRIBUTORS_CACHE: LazyLock<Cache<i64, Arc<[TrackContributor]>>> =
+	LazyLock::new(|| {
+		Cache::builder()
+			.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+			.weigher(|_k, v: &Arc<[TrackContributor]>| {
+				let bytes = v
+					.iter()
+					.map(TrackContributor::estimated_bytes)
+					.sum::<usize>();
+				clamp_weight(bytes)
+			})
+			.max_capacity(TRACK_CONTRIBUTORS_CACHE_MAX_BYTES)
+			.build()
+	});
+
+#[inline]
+const fn is_unreserved_uri_byte(byte: u8) -> bool {
+	byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
 }
 
-fn encode_path_segment(segment: &str) -> Result<String, TidalError> {
+fn encode_path_segment(segment: &str) -> Result<Cow<'_, str>, TidalError> {
 	if segment.bytes().any(|b| matches!(b, 0x00..=0x1F | 0x7F)) {
 		return Err(TidalError::Unexpected("Invalid API path segment".into()));
 	}
 
 	let trimmed = segment.trim_matches(' ');
-	if trimmed.is_empty()
-		|| trimmed == "."
-		|| trimmed == ".."
-		|| trimmed
-			.bytes()
-			.any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#'))
-	{
+	if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
 		return Err(TidalError::Unexpected("Invalid API path segment".into()));
 	}
 
-	let mut encoded = String::with_capacity(trimmed.len());
+	let mut needs_encoding = false;
 	for byte in trimmed.bytes() {
-		if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-			encoded.push(byte as char);
-		} else {
-			use std::fmt::Write as _;
-			let _ = write!(encoded, "%{byte:02X}");
+		if matches!(byte, b'/' | b'\\' | b'?' | b'#') {
+			return Err(TidalError::Unexpected("Invalid API path segment".into()));
+		}
+		if !is_unreserved_uri_byte(byte) {
+			needs_encoding = true;
 		}
 	}
-	Ok(encoded)
+
+	if !needs_encoding {
+		return Ok(Cow::Borrowed(trimmed));
+	}
+
+	const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+	let mut encoded = String::with_capacity(trimmed.len() + 6);
+	for byte in trimmed.bytes() {
+		if is_unreserved_uri_byte(byte) {
+			encoded.push(byte as char);
+		} else {
+			encoded.push('%');
+			encoded.push(HEX_UPPER[(byte >> 4) as usize] as char);
+			encoded.push(HEX_UPPER[(byte & 0x0F) as usize] as char);
+		}
+	}
+	Ok(Cow::Owned(encoded))
 }
 
-// id : etag
-// pub static PLAYLIST_CACHE: LazyLock<Cache<String, String>> = LazyLock::new(|| {
-// 	Cache::builder()
-// 		.time_to_live(Duration::from_secs(3600))
-// 		.max_capacity(1000)
-// 		.build()
-// });
-
-use crate::tidal::models::entities::ArtworkAttrs;
-
-fn best_artwork_url(attrs: &ArtworkAttrs) -> Option<String> {
-	let files = attrs.files.as_ref()?;
-	files
+fn best_artwork_url_owned(attrs: ArtworkAttrs) -> Option<String> {
+	let mut files = attrs.files?;
+	if files.is_empty() {
+		return None;
+	}
+	let idx = files
 		.iter()
-		.find(|f| f.meta.width == 320 && f.meta.height == 320)
-		.or_else(|| files.first())
-		.map(|f| f.href.clone())
+		.position(|f| f.meta.width == 320 && f.meta.height == 320)
+		.unwrap_or(0);
+	Some(files.swap_remove(idx).href)
 }
 
 #[derive(Clone)]
@@ -167,45 +300,65 @@ impl TidalApi {
 
 	pub fn preload(&self) {
 		if let Some(user_id) = self.user_id() {
-			let cache_key = format!("preload_{}", user_id);
-			if MISC_CACHE.contains_key(&cache_key) {
+			let Ok(handle) = tokio::runtime::Handle::try_current() else {
+				tracing::debug!(user = %user_id, "Skipping preload without active Tokio runtime");
+				return;
+			};
+			let mut should_start = false;
+			PRELOAD_CACHE.get_with(user_id, || {
+				should_start = true;
+			});
+			if !should_start {
 				return;
 			}
 			tracing::info!(user = %user_id, "Preloading user");
 			let api = self.clone();
 
-			tokio::spawn(async move {
-				let mut favorites: HashMap<i64, String> = HashMap::new();
-				MISC_CACHE
-					.insert(cache_key, serde_json::Value::Bool(true))
-					.await;
+			handle.spawn(async move {
+				let (albums_res, tracks_res, artists_res) = tokio::join!(
+					api.get_favorite_albums(user_id, 5000, 0),
+					api.get_favorite_tracks(user_id, 5000, 0),
+					api.get_favorite_artists(user_id, 5000, 0),
+				);
 
-				let mut favorite_track_ids: Vec<i64> = Vec::new();
-				let mut favorite_artist_ids: Vec<i64> = Vec::new();
+				let cap = albums_res.as_ref().map_or(0, |r| r.items.len())
+					+ tracks_res.as_ref().map_or(0, |r| r.items.len())
+					+ artists_res.as_ref().map_or(0, |r| r.items.len());
+				let mut favorites: HashMap<i64, CompactDate> = HashMap::with_capacity(cap);
+				let mut favorite_track_ids: Vec<i64> = Vec::with_capacity(5);
+				let mut favorite_artist_ids: Vec<i64> = Vec::with_capacity(20);
 
-				if let Ok(albums) = api.get_favorite_albums(user_id, 5000, 0).await {
+				if let Ok(albums) = albums_res {
 					for album in albums.items {
-						album.item.cache();
-						favorites.insert(album.item.id, album.created);
+						let id = album.item.id;
+						album.item.cache_owned().await;
+						favorites.insert(id, CompactDate::from_string(album.created));
 					}
 				}
 
-				if let Ok(tracks) = api.get_favorite_tracks(user_id, 5000, 0).await {
+				if let Ok(tracks) = tracks_res {
 					for track in tracks.items {
-						track.item.cache();
-						favorites.insert(track.item.id, track.created);
-						favorite_track_ids.push(track.item.id);
-					}
-				}
-				if let Ok(artists) = api.get_favorite_artists(user_id, 5000, 0).await {
-					for artist in artists.items {
-						artist.item.cache();
-						favorites.insert(artist.item.id, artist.created);
-						favorite_artist_ids.push(artist.item.id);
+						let id = track.item.id;
+						track.item.cache_owned().await;
+						favorites.insert(id, CompactDate::from_string(track.created));
+						if favorite_track_ids.len() < 5 {
+							favorite_track_ids.push(id);
+						}
 					}
 				}
 
-				set_favorites_map(user_id, favorites);
+				if let Ok(artists) = artists_res {
+					for artist in artists.items {
+						let id = artist.item.id;
+						artist.item.cache_owned().await;
+						favorites.insert(id, CompactDate::from_string(artist.created));
+						if favorite_artist_ids.len() < 20 {
+							favorite_artist_ids.push(id);
+						}
+					}
+				}
+
+				set_favorites_compact_map(user_id, favorites);
 
 				match api.get_user_playlists(user_id).await {
 					Ok(list) => {
@@ -217,11 +370,12 @@ impl TidalApi {
 							loop {
 								match api.get_playlist_tracks(&playlist_id, limit, offset).await {
 									Ok(page) => {
-										for track in &page.items {
-											track.cache();
+										let count = page.items.len();
+										for track in page.items {
+											track.cache_owned().await;
 										}
 
-										if page.items.len() < limit as usize {
+										if count < limit as usize {
 											break;
 										}
 										offset += limit;
@@ -243,7 +397,7 @@ impl TidalApi {
 
 				tokio::join!(
 					async {
-						match api.get_user_mixes().await {
+						match api.get_user_mixes_arc().await {
 							Ok(mixes) => {
 								tracing::debug!(count = %mixes.len(), "Preloaded user mixes");
 							}
@@ -251,23 +405,23 @@ impl TidalApi {
 						}
 					},
 					async {
-						for fav_track_id in favorite_track_ids.iter().take(5) {
+						for fav_track_id in &favorite_track_ids {
 							if let Ok(recs) =
 								api.get_track_recommendations(*fav_track_id, 20, 0).await
 							{
-								for rec in &recs.items {
-									rec.track.cache();
+								for rec in recs.items {
+									rec.track.cache_owned().await;
 								}
 							}
 						}
 					},
 					async {
-						for fav_artist_id in favorite_artist_ids.iter().take(20) {
+						for fav_artist_id in &favorite_artist_ids {
 							if let Ok(tracks) =
 								api.get_artist_top_tracks(*fav_artist_id, 20, 0).await
 							{
-								for track in &tracks.items {
-									track.cache();
+								for track in tracks.items {
+									track.cache_owned().await;
 								}
 							}
 						}
@@ -284,6 +438,7 @@ impl TidalApi {
 		cache_name: &'static str,
 		cache: &moka::future::Cache<i64, T>,
 		id: i64,
+		shrink: fn(&mut T),
 		fetch: F,
 	) -> Result<T, TidalError>
 	where
@@ -298,7 +453,8 @@ impl TidalApi {
 		}
 		self.session
 			.observe_cache_access(cache_name, "miss", cache.entry_count());
-		let entity = fetch().await?;
+		let mut entity = fetch().await?;
+		shrink(&mut entity);
 		cache.insert(id, entity.clone()).await;
 		self.session
 			.observe_cache_access(cache_name, "insert", cache.entry_count());
@@ -306,32 +462,38 @@ impl TidalApi {
 	}
 
 	pub async fn get_album(&self, album_id: i64) -> Result<Album, TidalError> {
-		self.get_cached_entity("album", &ALBUM_CACHE, album_id, || async {
-			self.session
-				.request::<Album>(
-					Method::GET,
-					&format!("/albums/{}", album_id),
-					None,
-					None,
-					crate::tidal::session::ApiVersion::V1,
-				)
-				.await
-		})
+		self.get_cached_entity(
+			"album",
+			&ALBUM_CACHE,
+			album_id,
+			Album::shrink_for_cache,
+			|| async {
+				let mut path = StackStr::<64>::new();
+				path.push_str("/albums/");
+				path.push_i64(album_id);
+				self.session
+					.request::<Album>(Method::GET, path.as_str(), None, None, ApiVersion::V1)
+					.await
+			},
+		)
 		.await
 	}
 
 	pub async fn get_track(&self, track_id: i64) -> Result<Track, TidalError> {
-		self.get_cached_entity("track", &TRACK_CACHE, track_id, || async {
-			self.session
-				.request::<Track>(
-					Method::GET,
-					&format!("/tracks/{}", track_id),
-					None,
-					None,
-					crate::tidal::session::ApiVersion::V1,
-				)
-				.await
-		})
+		self.get_cached_entity(
+			"track",
+			&TRACK_CACHE,
+			track_id,
+			Track::shrink_for_cache,
+			|| async {
+				let mut path = StackStr::<64>::new();
+				path.push_str("/tracks/");
+				path.push_i64(track_id);
+				self.session
+					.request::<Track>(Method::GET, path.as_str(), None, None, ApiVersion::V1)
+					.await
+			},
+		)
 		.await
 	}
 
@@ -344,18 +506,22 @@ impl TidalApi {
 		crate::tidal::models::SearchResultItems<crate::tidal::models::entities::RecommendationItem>,
 		TidalError,
 	> {
-		let limit_str = limit.to_string();
-		let offset_str = offset.to_string();
+		let mut path = StackStr::<64>::new();
+		path.push_str("/tracks/");
+		path.push_i64(track_id);
+		path.push_str("/recommendations");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		let query = [
-			("limit", limit_str.as_str()),
-			("offset", offset_str.as_str()),
+			("limit", limit_buf.format_u32(limit)),
+			("offset", offset_buf.format_u32(offset)),
 		];
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<
 				crate::tidal::models::entities::RecommendationItem,
 			>>(
 				Method::GET,
-				&format!("/tracks/{}/recommendations", track_id),
+				path.as_str(),
 				Some(&query),
 				None,
 				ApiVersion::V1,
@@ -364,176 +530,240 @@ impl TidalApi {
 	}
 
 	pub async fn get_artist(&self, artist_id: i64) -> Result<Artist, TidalError> {
-		self.get_cached_entity("artist", &ARTIST_CACHE, artist_id, || async {
-			self.session
-				.request::<Artist>(
-					Method::GET,
-					&format!("/artists/{}", artist_id),
-					None,
-					None,
-					ApiVersion::V1,
-				)
-				.await
-		})
+		self.get_cached_entity(
+			"artist",
+			&ARTIST_CACHE,
+			artist_id,
+			Artist::shrink_for_cache,
+			|| async {
+				let mut path = StackStr::<64>::new();
+				path.push_str("/artists/");
+				path.push_i64(artist_id);
+				self.session
+					.request::<Artist>(Method::GET, path.as_str(), None, None, ApiVersion::V1)
+					.await
+			},
+		)
 		.await
 	}
 
-	pub async fn get_artist_bio(
-		&self,
-		artist_id: i64,
-	) -> Result<crate::tidal::models::ArtistBio, TidalError> {
-		let cache_key = format!("artist_bio_{}", artist_id);
-
-		if let Some(bio) = MISC_CACHE.get(&cache_key).await {
-			if let Ok(bio) = serde_json::from_value::<crate::tidal::models::ArtistBio>(bio) {
-				return Ok(bio);
-			}
-			MISC_CACHE.invalidate(&cache_key).await;
-			tracing::warn!(
-				artist_id = %artist_id,
-				"Corrupted cache entry for artist bio. Cache entry has been invalidated."
-			);
+	pub async fn get_artist_bio_arc(&self, artist_id: i64) -> Result<Arc<ArtistBio>, TidalError> {
+		if let Some(bio) = ARTIST_BIO_CACHE.get(&artist_id).await {
+			self.session
+				.observe_cache_access("artist_bio", "hit", ARTIST_BIO_CACHE.entry_count());
+			return Ok(bio);
 		}
-
-		let res = self
-			.session
-			.request::<crate::tidal::models::ArtistBio>(
-				Method::GET,
-				&format!("/artists/{}/bio", artist_id),
-				None,
-				None,
-				crate::tidal::session::ApiVersion::V1,
-			)
-			.await;
-
-		if let Ok(ref bio_res) = res
-			&& let Ok(bio_value) = serde_json::to_value(bio_res)
-		{
-			let key = cache_key;
-
-			tokio::spawn(async move {
-				MISC_CACHE.insert(key, bio_value).await;
-			});
-		}
-
-		res
-	}
-
-	pub async fn get_lyrics(
-		&self,
-		track_id: i64,
-	) -> Result<crate::tidal::models::entities::Lyrics, TidalError> {
 		self.session
-			.request::<crate::tidal::models::entities::Lyrics>(
-				Method::GET,
-				&format!("/tracks/{}/lyrics", track_id),
-				None,
-				None,
-				ApiVersion::V1,
-			)
-			.await
+			.observe_cache_access("artist_bio", "miss", ARTIST_BIO_CACHE.entry_count());
+
+		let mut path = StackStr::<64>::new();
+		path.push_str("/artists/");
+		path.push_i64(artist_id);
+		path.push_str("/bio");
+
+		let bio = Arc::new(
+			self.session
+				.request::<ArtistBio>(Method::GET, path.as_str(), None, None, ApiVersion::V1)
+				.await?,
+		);
+		ARTIST_BIO_CACHE.insert(artist_id, Arc::clone(&bio)).await;
+		self.session
+			.observe_cache_access("artist_bio", "insert", ARTIST_BIO_CACHE.entry_count());
+		Ok(bio)
 	}
 
-	pub async fn get_track_contributors(
+	pub async fn get_artist_bio(&self, artist_id: i64) -> Result<ArtistBio, TidalError> {
+		self.get_artist_bio_arc(artist_id)
+			.await
+			.map(|bio| (*bio).clone())
+	}
+
+	pub async fn get_lyrics_arc(&self, track_id: i64) -> Result<Arc<Lyrics>, TidalError> {
+		if let Some(lyrics) = LYRICS_CACHE.get(&track_id).await {
+			self.session
+				.observe_cache_access("lyrics", "hit", LYRICS_CACHE.entry_count());
+			return Ok(lyrics);
+		}
+		self.session
+			.observe_cache_access("lyrics", "miss", LYRICS_CACHE.entry_count());
+
+		let mut path = StackStr::<64>::new();
+		path.push_str("/tracks/");
+		path.push_i64(track_id);
+		path.push_str("/lyrics");
+
+		let lyrics = Arc::new(
+			self.session
+				.request::<Lyrics>(Method::GET, path.as_str(), None, None, ApiVersion::V1)
+				.await?,
+		);
+		LYRICS_CACHE.insert(track_id, Arc::clone(&lyrics)).await;
+		self.session
+			.observe_cache_access("lyrics", "insert", LYRICS_CACHE.entry_count());
+		Ok(lyrics)
+	}
+
+	pub async fn get_lyrics(&self, track_id: i64) -> Result<Lyrics, TidalError> {
+		self.get_lyrics_arc(track_id)
+			.await
+			.map(|lyrics| (*lyrics).clone())
+	}
+
+	pub async fn get_track_contributors_arc(
 		&self,
 		track_id: i64,
-	) -> Result<Vec<crate::tidal::models::TrackContributor>, TidalError> {
+	) -> Result<Arc<[TrackContributor]>, TidalError> {
+		if let Some(contributors) = TRACK_CONTRIBUTORS_CACHE.get(&track_id).await {
+			self.session.observe_cache_access(
+				"track_contributors",
+				"hit",
+				TRACK_CONTRIBUTORS_CACHE.entry_count(),
+			);
+			return Ok(contributors);
+		}
+		self.session.observe_cache_access(
+			"track_contributors",
+			"miss",
+			TRACK_CONTRIBUTORS_CACHE.entry_count(),
+		);
+
+		let mut path = StackStr::<64>::new();
+		path.push_str("/tracks/");
+		path.push_i64(track_id);
+		path.push_str("/contributors");
+
 		let res = self
 			.session
-			.request::<crate::tidal::models::SearchResultItems<crate::tidal::models::TrackContributor>>(
+			.request::<crate::tidal::models::SearchResultItems<TrackContributor>>(
 				Method::GET,
-				&format!("/tracks/{}/contributors", track_id),
+				path.as_str(),
 				None,
 				None,
 				ApiVersion::V1,
 			)
 			.await?;
-		Ok(res.items)
+		let contributors: Arc<[TrackContributor]> = Arc::from(res.items);
+		TRACK_CONTRIBUTORS_CACHE
+			.insert(track_id, Arc::clone(&contributors))
+			.await;
+		self.session.observe_cache_access(
+			"track_contributors",
+			"insert",
+			TRACK_CONTRIBUTORS_CACHE.entry_count(),
+		);
+		Ok(contributors)
+	}
+
+	pub async fn get_track_contributors(
+		&self,
+		track_id: i64,
+	) -> Result<Vec<TrackContributor>, TidalError> {
+		self.get_track_contributors_arc(track_id)
+			.await
+			.map(|items| items.to_vec())
 	}
 
 	pub async fn get_playlist(&self, playlist_id: &str) -> Result<Playlist, TidalError> {
 		let playlist_id = encode_path_segment(playlist_id)?;
+		let mut path = StackStr::<96>::new();
+		path.push_str("/playlists/");
+		path.push_str(&playlist_id);
 		self.session
-			.request::<Playlist>(
-				Method::GET,
-				&format!("/playlists/{}", playlist_id),
-				None,
-				None,
-				ApiVersion::V1,
-			)
+			.request::<Playlist>(Method::GET, path.as_str(), None, None, ApiVersion::V1)
 			.await
 	}
 
-	pub async fn get_user_mixes(
+	async fn fetch_mix_endpoint(
 		&self,
-	) -> Result<Vec<crate::tidal::models::entities::MixPlaylistInfo>, TidalError> {
+		endpoint: &'static str,
+	) -> Result<Vec<MixPlaylistInfo>, TidalError> {
+		let resp = self
+			.session
+			.request::<MixEndpointResponse>(
+				Method::GET,
+				endpoint,
+				Some(&[("include", "items,items.coverArt")]),
+				None,
+				ApiVersion::OpenApi,
+			)
+			.await?;
+
+		let mut mixes = Vec::new();
+		if let Some(included) = resp.included {
+			let mut art_to_url: HashMap<String, String> = HashMap::new();
+			let mut playlist_items: Vec<MixPlaylistResource> = Vec::new();
+
+			for item in included {
+				match item {
+					MixIncluded::Playlist(pl) => playlist_items.push(pl),
+					MixIncluded::Artwork { id, attributes } => {
+						if let Some(url) = best_artwork_url_owned(attributes) {
+							art_to_url.insert(id, url);
+						}
+					}
+					MixIncluded::Unknown => {}
+				}
+			}
+
+			mixes.reserve(playlist_items.len());
+			for pl in playlist_items {
+				let cover_art = pl
+					.relationships
+					.and_then(|r| r.cover_art)
+					.and_then(|ca| ca.data)
+					.and_then(|d| d.into_iter().next())
+					.and_then(|d| art_to_url.get(&d.id).cloned());
+
+				mixes.push(MixPlaylistInfo {
+					id: pl.id,
+					name: pl.attributes.name.unwrap_or_else(|| "Mix".to_string()),
+					description: pl.attributes.description,
+					cover_art,
+				});
+			}
+		}
+		Ok(mixes)
+	}
+
+	pub async fn get_user_mixes_arc(&self) -> Result<Arc<[MixPlaylistInfo]>, TidalError> {
 		let user_id = self.user_id().ok_or(TidalError::Authentication(
 			"No authenticated user for mix fetch".to_string(),
 		))?;
-		let cache_key = format!("mixes_{}", user_id);
 
-		if let Some(cached) = MISC_CACHE.get(&cache_key).await
-			&& let Ok(mixes) = serde_json::from_value::<
-				Vec<crate::tidal::models::entities::MixPlaylistInfo>,
-			>(cached)
-		{
-			return Ok(mixes);
+		if let Some(cached) = USER_MIXES_CACHE.get(&user_id).await {
+			self.session
+				.observe_cache_access("user_mixes", "hit", USER_MIXES_CACHE.entry_count());
+			return Ok(cached);
 		}
+		self.session
+			.observe_cache_access("user_mixes", "miss", USER_MIXES_CACHE.entry_count());
 
-		let mix_endpoints = [
+		let endpoints = [
 			"/userDailyMixes/me",
 			"/userDiscoveryMixes/me",
 			"/userNewReleaseMixes/me",
 			"/userOfflineMixes/me",
 		];
 
-		let mut all_mixes: Vec<crate::tidal::models::entities::MixPlaylistInfo> = Vec::new();
+		let (daily, discovery, new_release, offline) = tokio::join!(
+			self.fetch_mix_endpoint(endpoints[0]),
+			self.fetch_mix_endpoint(endpoints[1]),
+			self.fetch_mix_endpoint(endpoints[2]),
+			self.fetch_mix_endpoint(endpoints[3]),
+		);
 
-		for endpoint in &mix_endpoints {
-			match self
-				.session
-				.request::<MixEndpointResponse>(
-					Method::GET,
-					endpoint,
-					Some(&[("include", "items,items.coverArt")]),
-					None,
-					ApiVersion::OpenApi,
-				)
-				.await
-			{
-				Ok(resp) => {
-					if let Some(included) = resp.included {
-						let mut art_to_url: HashMap<String, String> = HashMap::new();
-						let mut playlist_items: Vec<MixPlaylistResource> = Vec::new();
-
-						for item in included {
-							match item {
-								MixIncluded::Playlist(pl) => playlist_items.push(pl),
-								MixIncluded::Artwork { id, attributes } => {
-									if let Some(url) = best_artwork_url(&attributes) {
-										art_to_url.insert(id, url);
-									}
-								}
-								MixIncluded::Unknown => {}
-							}
-						}
-
-						for pl in playlist_items {
-							let cover_art = pl
-								.relationships
-								.and_then(|r| r.cover_art)
-								.and_then(|ca| ca.data)
-								.and_then(|d| d.into_iter().next())
-								.and_then(|d| art_to_url.get(&d.id).cloned());
-
-							all_mixes.push(crate::tidal::models::entities::MixPlaylistInfo {
-								id: pl.id,
-								name: pl.attributes.name.unwrap_or_else(|| "Mix".to_string()),
-								description: pl.attributes.description,
-								cover_art,
-							});
-						}
-					}
+		let mut all_mixes: Vec<MixPlaylistInfo> = Vec::new();
+		let mut any_succeeded = false;
+		for (endpoint, result) in [
+			(endpoints[0], daily),
+			(endpoints[1], discovery),
+			(endpoints[2], new_release),
+			(endpoints[3], offline),
+		] {
+			match result {
+				Ok(mixes) => {
+					any_succeeded = true;
+					all_mixes.extend(mixes);
 					tracing::debug!(
 						endpoint = %endpoint,
 						found = %all_mixes.len(),
@@ -546,11 +776,21 @@ impl TidalApi {
 			}
 		}
 
-		if let Ok(json) = serde_json::to_value(&all_mixes) {
-			MISC_CACHE.insert(cache_key, json).await;
+		let cached: Arc<[MixPlaylistInfo]> = Arc::from(all_mixes);
+		if any_succeeded {
+			USER_MIXES_CACHE.insert(user_id, Arc::clone(&cached)).await;
+			self.session.observe_cache_access(
+				"user_mixes",
+				"insert",
+				USER_MIXES_CACHE.entry_count(),
+			);
 		}
 
-		Ok(all_mixes)
+		Ok(cached)
+	}
+
+	pub async fn get_user_mixes(&self) -> Result<Vec<MixPlaylistInfo>, TidalError> {
+		self.get_user_mixes_arc().await.map(|mixes| mixes.to_vec())
 	}
 
 	fn parse_iso_duration(s: &str) -> (i64, i64) {
@@ -583,11 +823,15 @@ impl TidalApi {
 		playlist_id: &str,
 	) -> Result<crate::tidal::models::entities::PlaylistDetail, TidalError> {
 		let playlist_id = encode_path_segment(playlist_id)?;
+		let mut path = StackStr::<96>::new();
+		path.push_str("/playlists/");
+		path.push_str(&playlist_id);
+
 		let doc = self
 			.session
 			.request::<JsonApiDocument<crate::tidal::models::PlaylistAttributesV2, PlaylistDetailIncluded>>(
 				Method::GET,
-				&format!("/playlists/{}", playlist_id),
+				path.as_str(),
 				Some(&[("include", "items,coverArt")]),
 				None,
 				ApiVersion::OpenApi,
@@ -596,7 +840,11 @@ impl TidalApi {
 
 		let attrs = doc.data.attributes;
 		let mut duration_secs: i64 = 0;
-		let mut track_ids = Vec::new();
+		let initial_cap = attrs
+			.number_of_items
+			.and_then(|n| usize::try_from(n).ok())
+			.unwrap_or(0);
+		let mut track_ids = Vec::with_capacity(initial_cap);
 		let mut cover_art: Option<String> = None;
 
 		if let Some(included) = doc.included {
@@ -611,7 +859,7 @@ impl TidalApi {
 					}
 					PlaylistDetailIncluded::Artwork { attributes } => {
 						if cover_art.is_none() {
-							cover_art = best_artwork_url(&attributes);
+							cover_art = best_artwork_url_owned(attributes);
 						}
 					}
 					PlaylistDetailIncluded::Unknown => {}
@@ -631,37 +879,58 @@ impl TidalApi {
 	}
 
 	pub fn get_image_url(&self, id: &str, width: u32, height: u32) -> String {
-		let path = id.replace('-', "/");
-		format!(
-			"https://resources.tidal.com/images/{}/{}x{}.jpg",
-			path, width, height
-		)
+		const PREFIX: &str = "https://resources.tidal.com/images/";
+		let mut w_buf = IntBuf::new();
+		let mut h_buf = IntBuf::new();
+		let w_str = w_buf.format_u32(width);
+		let h_str = h_buf.format_u32(height);
+		let mut out =
+			String::with_capacity(PREFIX.len() + id.len() + 1 + w_str.len() + 1 + h_str.len() + 4);
+		out.push_str(PREFIX);
+		for part in id.split('-') {
+			out.push_str(part);
+			out.push('/');
+		}
+		out.push_str(w_str);
+		out.push('x');
+		out.push_str(h_str);
+		out.push_str(".jpg");
+		out
 	}
 
 	pub async fn get_user_playlists(
 		&self,
 		user_id: i64,
 	) -> Result<crate::tidal::models::SearchResultItems<Playlist>, TidalError> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/playlists");
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<Playlist>>(
 				Method::GET,
-				&format!("/users/{}/playlists", user_id),
+				path.as_str(),
 				None,
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
 
-	pub async fn search(
+	pub async fn search_arc(
 		&self,
 		query: &str,
 		limit: u32,
 		offset: u32,
-	) -> Result<crate::tidal::models::SearchResult, TidalError> {
-		let country_code = self.session.country_code();
-		let cache_key = search_cache_key(&country_code, query, limit, offset);
-		if let Some(cached) = SEARCH_CACHE.get(&cache_key).await {
+	) -> Result<Arc<SearchResult>, TidalError> {
+		let country_code = self.session.country_code_arc();
+		let lookup_key = SearchCacheKeyRef {
+			country_code: country_code.as_ref(),
+			query,
+			limit,
+			offset,
+		};
+		if let Some(cached) = SEARCH_CACHE.get(&lookup_key).await {
 			self.session
 				.observe_cache_access("search", "hit", SEARCH_CACHE.entry_count());
 			return Ok(cached);
@@ -669,49 +938,69 @@ impl TidalApi {
 		self.session
 			.observe_cache_access("search", "miss", SEARCH_CACHE.entry_count());
 
-		let limit_str = limit.to_string();
-		let offset_str = offset.to_string();
-		let result = self
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
+		let mut result = self
 			.session
-			.request::<crate::tidal::models::SearchResult>(
+			.request::<SearchResult>(
 				Method::GET,
 				"/search",
 				Some(&[
 					("query", query),
-					("limit", limit_str.as_str()),
-					("offset", offset_str.as_str()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await?;
+		result.shrink_for_cache();
 
-		SEARCH_CACHE.insert(cache_key, result.clone()).await;
+		let result = Arc::new(result);
+		let cache_key = SearchCacheKey::new(country_code.as_ref(), query, limit, offset);
+		SEARCH_CACHE.insert(cache_key, Arc::clone(&result)).await;
 		self.session
 			.observe_cache_access("search", "insert", SEARCH_CACHE.entry_count());
 
-		let res_for_cache = result.clone();
+		let res_for_cache = Arc::clone(&result);
 		tokio::spawn(async move {
 			if let Some(ref tracks) = res_for_cache.tracks {
 				for track in &tracks.items {
-					TRACK_CACHE.insert(track.id, track.clone()).await;
+					if !TRACK_CACHE.contains_key(&track.id) {
+						TRACK_CACHE.insert(track.id, track.clone()).await;
+					}
 				}
 			}
 
 			if let Some(ref albums) = res_for_cache.albums {
 				for album in &albums.items {
-					ALBUM_CACHE.insert(album.id, album.clone()).await;
+					if !ALBUM_CACHE.contains_key(&album.id) {
+						ALBUM_CACHE.insert(album.id, album.clone()).await;
+					}
 				}
 			}
 
 			if let Some(ref artists) = res_for_cache.artists {
 				for artist in &artists.items {
-					ARTIST_CACHE.insert(artist.id, artist.clone()).await;
+					if !ARTIST_CACHE.contains_key(&artist.id) {
+						ARTIST_CACHE.insert(artist.id, artist.clone()).await;
+					}
 				}
 			}
 		});
 
 		Ok(result)
+	}
+
+	pub async fn search(
+		&self,
+		query: &str,
+		limit: u32,
+		offset: u32,
+	) -> Result<SearchResult, TidalError> {
+		self.search_arc(query, limit, offset)
+			.await
+			.map(|res| (*res).clone())
 	}
 
 	pub async fn get_album_tracks(
@@ -720,16 +1009,22 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResultItems<Track>, TidalError> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/albums/");
+		path.push_i64(album_id);
+		path.push_str("/tracks");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<Track>>(
 				Method::GET,
-				&format!("/albums/{}/tracks", album_id),
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
@@ -740,17 +1035,23 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResultItems<Album>, TidalError> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/artists/");
+		path.push_i64(artist_id);
+		path.push_str("/albums");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		let result = self
 			.session
 			.request::<crate::tidal::models::SearchResultItems<Album>>(
 				Method::GET,
-				&format!("/artists/{}/albums", artist_id),
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await;
 
@@ -769,16 +1070,22 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResultItems<Track>, TidalError> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/artists/");
+		path.push_i64(artist_id);
+		path.push_str("/toptracks");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<Track>>(
 				Method::GET,
-				&format!("/artists/{}/toptracks", artist_id),
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
@@ -789,16 +1096,22 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResultItems<Artist>, TidalError> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/artists/");
+		path.push_i64(artist_id);
+		path.push_str("/similar");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<Artist>>(
 				Method::GET,
-				&format!("/artists/{}/similar", artist_id),
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
@@ -810,16 +1123,22 @@ impl TidalApi {
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResultItems<Track>, TidalError> {
 		let playlist_id = encode_path_segment(playlist_id)?;
+		let mut path = StackStr::<96>::new();
+		path.push_str("/playlists/");
+		path.push_str(&playlist_id);
+		path.push_str("/tracks");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<Track>>(
 				Method::GET,
-				&format!("/playlists/{}/tracks", playlist_id),
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
@@ -829,20 +1148,25 @@ impl TidalApi {
 		track_id: i64,
 		quality: crate::tidal::models::Quality,
 	) -> Result<crate::tidal::models::PlaybackInfo, TidalError> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/tracks/");
+		path.push_i64(track_id);
+		path.push_str("/playbackinfopostpaywall");
 		self.session
 			.request::<crate::tidal::models::PlaybackInfo>(
-				reqwest::Method::GET,
-				&format!("/tracks/{}/playbackinfopostpaywall", track_id),
+				Method::GET,
+				path.as_str(),
 				Some(&[
 					("audioquality", quality.as_api_str()),
 					("playbackmode", "STREAM"),
 					("assetpresentation", "FULL"),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
+
 	pub async fn get_favorite_tracks(
 		&self,
 		user_id: i64,
@@ -852,16 +1176,22 @@ impl TidalApi {
 		crate::tidal::models::SearchResultItems<crate::tidal::models::FavoriteItem<Track>>,
 		TidalError,
 	> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/favorites/tracks");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<crate::tidal::models::FavoriteItem<Track>>>(
-				reqwest::Method::GET,
-				&format!("/users/{}/favorites/tracks", user_id),
+				Method::GET,
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
@@ -875,16 +1205,22 @@ impl TidalApi {
 		crate::tidal::models::SearchResultItems<crate::tidal::models::FavoriteItem<Album>>,
 		TidalError,
 	> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/favorites/albums");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<crate::tidal::models::FavoriteItem<Album>>>(
-				reqwest::Method::GET,
-				&format!("/users/{}/favorites/albums", user_id),
+				Method::GET,
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
@@ -898,16 +1234,22 @@ impl TidalApi {
 		crate::tidal::models::SearchResultItems<crate::tidal::models::FavoriteItem<Artist>>,
 		TidalError,
 	> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/favorites/artists");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<crate::tidal::models::FavoriteItem<Artist>>>(
-				reqwest::Method::GET,
-				&format!("/users/{}/favorites/artists", user_id),
+				Method::GET,
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
@@ -918,17 +1260,23 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResultItems<Album>, TidalError> {
+		let mut path = StackStr::<64>::new();
+		path.push_str("/artists/");
+		path.push_i64(artist_id);
+		path.push_str("/albums");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<Album>>(
-				reqwest::Method::GET,
-				&format!("/artists/{}/albums", artist_id),
+				Method::GET,
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 					("filter", "EPSANDSINGLES"),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
@@ -937,18 +1285,23 @@ impl TidalApi {
 		let user_id = self.user_id().ok_or_else(|| {
 			TidalError::Authentication("User ID required for favorite operations".into())
 		})?;
-		let body = [("trackIds", track_id.to_string())];
-		add_favorite(user_id, track_id, Utc::now().to_rfc3339());
+		let mut id_buf = IntBuf::new();
+		let body = [("trackIds", id_buf.format_i64(track_id))];
+		let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+		add_favorite_str(user_id, track_id, &now);
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/favorites/tracks");
 		self.session
-			.request::<()>(
-				reqwest::Method::POST,
-				&format!("/users/{}/favorites/tracks", user_id),
+			.request_form_str::<()>(
+				Method::POST,
+				path.as_str(),
 				None,
 				Some(&body),
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn remove_favorite_track(&self, track_id: i64) -> Result<(), TidalError> {
@@ -956,34 +1309,37 @@ impl TidalApi {
 			TidalError::Authentication("User ID required for favorite operations".into())
 		})?;
 		remove_favorite(user_id, track_id);
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/favorites/tracks/");
+		path.push_i64(track_id);
 		self.session
-			.request::<()>(
-				reqwest::Method::DELETE,
-				&format!("/users/{}/favorites/tracks/{}", user_id, track_id),
-				None,
-				None,
-				crate::tidal::session::ApiVersion::V1,
-			)
+			.request::<()>(Method::DELETE, path.as_str(), None, None, ApiVersion::V1)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn add_favorite_album(&self, album_id: i64) -> Result<(), TidalError> {
 		let user_id = self.user_id().ok_or_else(|| {
 			TidalError::Authentication("User ID required for favorite operations".into())
 		})?;
-		let body = [("albumIds", album_id.to_string())];
-		add_favorite(user_id, album_id, Utc::now().to_rfc3339());
+		let mut id_buf = IntBuf::new();
+		let body = [("albumIds", id_buf.format_i64(album_id))];
+		let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+		add_favorite_str(user_id, album_id, &now);
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/favorites/albums");
 		self.session
-			.request::<()>(
-				reqwest::Method::POST,
-				&format!("/users/{}/favorites/albums", user_id),
+			.request_form_str::<()>(
+				Method::POST,
+				path.as_str(),
 				None,
 				Some(&body),
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn remove_favorite_album(&self, album_id: i64) -> Result<(), TidalError> {
@@ -991,34 +1347,37 @@ impl TidalApi {
 			TidalError::Authentication("User ID required for favorite operations".into())
 		})?;
 		remove_favorite(user_id, album_id);
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/favorites/albums/");
+		path.push_i64(album_id);
 		self.session
-			.request::<()>(
-				reqwest::Method::DELETE,
-				&format!("/users/{}/favorites/albums/{}", user_id, album_id),
-				None,
-				None,
-				crate::tidal::session::ApiVersion::V1,
-			)
+			.request::<()>(Method::DELETE, path.as_str(), None, None, ApiVersion::V1)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn add_favorite_artist(&self, artist_id: i64) -> Result<(), TidalError> {
 		let user_id = self.user_id().ok_or_else(|| {
 			TidalError::Authentication("User ID required for favorite operations".into())
 		})?;
-		let body = [("artistIds", artist_id.to_string())];
-		add_favorite(user_id, artist_id, Utc::now().to_rfc3339());
+		let mut id_buf = IntBuf::new();
+		let body = [("artistIds", id_buf.format_i64(artist_id))];
+		let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+		add_favorite_str(user_id, artist_id, &now);
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/favorites/artists");
 		self.session
-			.request::<()>(
-				reqwest::Method::POST,
-				&format!("/users/{}/favorites/artists", user_id),
+			.request_form_str::<()>(
+				Method::POST,
+				path.as_str(),
 				None,
 				Some(&body),
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn remove_favorite_artist(&self, artist_id: i64) -> Result<(), TidalError> {
@@ -1026,16 +1385,14 @@ impl TidalApi {
 			TidalError::Authentication("User ID required for favorite operations".into())
 		})?;
 		remove_favorite(user_id, artist_id);
+		let mut path = StackStr::<64>::new();
+		path.push_str("/users/");
+		path.push_i64(user_id);
+		path.push_str("/favorites/artists/");
+		path.push_i64(artist_id);
 		self.session
-			.request::<()>(
-				reqwest::Method::DELETE,
-				&format!("/users/{}/favorites/artists/{}", user_id, artist_id),
-				None,
-				None,
-				crate::tidal::session::ApiVersion::V1,
-			)
+			.request::<()>(Method::DELETE, path.as_str(), None, None, ApiVersion::V1)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn create_playlist(
@@ -1043,28 +1400,44 @@ impl TidalApi {
 		title: &str,
 		description: Option<&str>,
 	) -> Result<Playlist, TidalError> {
-		let body = serde_json::json!({
-			"data": {
-				"type": "playlists",
-				"attributes": {
-					"name": title,
-					"description": description,
-					"accessType": "UNLISTED"
-				}
-			}
-		});
+		#[derive(serde::Serialize)]
+		struct CreatePlaylistBody<'a> {
+			data: CreatePlaylistData<'a>,
+		}
+		#[derive(serde::Serialize)]
+		struct CreatePlaylistData<'a> {
+			r#type: &'static str,
+			attributes: CreatePlaylistAttributes<'a>,
+		}
+		#[derive(serde::Serialize)]
+		#[serde(rename_all = "camelCase")]
+		struct CreatePlaylistAttributes<'a> {
+			name: &'a str,
+			description: Option<&'a str>,
+			access_type: &'static str,
+		}
+
+		let body = CreatePlaylistBody {
+			data: CreatePlaylistData {
+				r#type: "playlists",
+				attributes: CreatePlaylistAttributes {
+					name: title,
+					description,
+					access_type: "UNLISTED",
+				},
+			},
+		};
 
 		let response = self
 			.session
-			.request_full::<crate::tidal::models::JsonApiResponse<
+			.request_json::<crate::tidal::models::JsonApiResponse<
 				crate::tidal::models::PlaylistAttributesV2,
-			>>(
-				reqwest::Method::POST,
+			>, _>(
+				Method::POST,
 				"/playlists",
 				None,
-				None,
-				Some(body),
-				crate::tidal::session::ApiVersion::OpenApi,
+				&body,
+				ApiVersion::OpenApi,
 			)
 			.await?;
 
@@ -1079,16 +1452,18 @@ impl TidalApi {
 	}
 
 	pub async fn delete_playlist(&self, playlist_id: &str) -> Result<(), TidalError> {
+		let mut trn = StackStr::<96>::new();
+		trn.push_str("trn:playlist:");
+		trn.push_str(playlist_id);
 		self.session
 			.request::<()>(
-				reqwest::Method::PUT,
+				Method::PUT,
 				"/my-collection/playlists/folders/remove",
-				Some(&[("trns", format!("trn:playlist:{}", playlist_id).as_str())]),
+				Some(&[("trns", trn.as_str())]),
 				None,
-				crate::tidal::session::ApiVersion::V2,
+				ApiVersion::V2,
 			)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn add_tracks_to_playlist(
@@ -1099,19 +1474,22 @@ impl TidalApi {
 		let playlist_id = encode_path_segment(playlist_id)?;
 		let joined = track_ids.join(",");
 		let body = [
-			("trackIds", joined),
-			("onArtifactNotFound", "FAIL".to_string()),
+			("trackIds", joined.as_str()),
+			("onArtifactNotFound", "FAIL"),
 		];
+		let mut path = StackStr::<96>::new();
+		path.push_str("/playlists/");
+		path.push_str(&playlist_id);
+		path.push_str("/items");
 		self.session
-			.request::<()>(
-				reqwest::Method::POST,
-				&format!("/playlists/{}/items", playlist_id),
+			.request_form_str::<()>(
+				Method::POST,
+				path.as_str(),
 				None,
 				Some(&body),
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn remove_tracks_from_playlist(
@@ -1120,16 +1498,14 @@ impl TidalApi {
 		index: u32,
 	) -> Result<(), TidalError> {
 		let playlist_id = encode_path_segment(playlist_id)?;
+		let mut path = StackStr::<96>::new();
+		path.push_str("/playlists/");
+		path.push_str(&playlist_id);
+		path.push_str("/items/");
+		path.push_u32(index);
 		self.session
-			.request::<()>(
-				reqwest::Method::DELETE,
-				&format!("/playlists/{}/items/{}", playlist_id, index),
-				None,
-				None,
-				crate::tidal::session::ApiVersion::V1,
-			)
+			.request::<()>(Method::DELETE, path.as_str(), None, None, ApiVersion::V1)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn update_playlist(
@@ -1139,24 +1515,29 @@ impl TidalApi {
 		description: Option<&str>,
 	) -> Result<(), TidalError> {
 		let playlist_id = encode_path_segment(playlist_id)?;
-		let mut body: Vec<(&str, String)> = Vec::new();
+		let mut body: [(&str, &str); 2] = [("", ""); 2];
+		let mut body_len = 0;
 		if let Some(t) = title {
-			body.push(("title", t.to_string()));
+			body[body_len] = ("title", t);
+			body_len += 1;
 		}
 		if let Some(desc) = description {
-			body.push(("description", desc.to_string()));
+			body[body_len] = ("description", desc);
+			body_len += 1;
 		}
 
+		let mut path = StackStr::<96>::new();
+		path.push_str("/playlists/");
+		path.push_str(&playlist_id);
 		self.session
-			.request::<()>(
-				reqwest::Method::POST,
-				&format!("/playlists/{}", playlist_id),
+			.request_form_str::<()>(
+				Method::POST,
+				path.as_str(),
 				None,
-				Some(&body),
-				crate::tidal::session::ApiVersion::V1,
+				Some(&body[..body_len]),
+				ApiVersion::V1,
 			)
 			.await
-			.map(|_| ())
 	}
 
 	pub async fn get_genre_tracks(
@@ -1166,47 +1547,65 @@ impl TidalApi {
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResultItems<Track>, TidalError> {
 		let genre_id = encode_path_segment(genre_id)?;
+		let mut path = StackStr::<96>::new();
+		path.push_str("/genres/");
+		path.push_str(&genre_id);
+		path.push_str("/tracks");
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<Track>>(
-				reqwest::Method::GET,
-				&format!("/genres/{}/tracks", genre_id),
+				Method::GET,
+				path.as_str(),
 				Some(&[
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_buf.format_u32(limit)),
+					("offset", offset_buf.format_u32(offset)),
 				]),
 				None,
-				crate::tidal::session::ApiVersion::V1,
+				ApiVersion::V1,
 			)
 			.await
 	}
 
-	pub async fn get_categories(
-		&self,
-	) -> Result<Vec<crate::tidal::models::entities::Category>, TidalError> {
+	pub async fn get_categories_arc(&self) -> Result<Arc<[Category]>, TidalError> {
+		let country_code = self.session.country_code_arc();
+		if let Some(cached) = CATEGORIES_CACHE.get(&country_code).await {
+			self.session
+				.observe_cache_access("categories", "hit", CATEGORIES_CACHE.entry_count());
+			return Ok(cached);
+		}
+		self.session
+			.observe_cache_access("categories", "miss", CATEGORIES_CACHE.entry_count());
+
 		#[derive(serde::Deserialize)]
 		#[serde(untagged)]
 		enum Response {
-			Array(Vec<crate::tidal::models::entities::Category>),
-			Object {
-				items: Vec<crate::tidal::models::entities::Category>,
-			},
+			Array(Vec<Category>),
+			Object { items: Vec<Category> },
 		}
 
 		let response = self
 			.session
-			.request::<Response>(
-				reqwest::Method::GET,
-				"/genres",
-				None,
-				None,
-				crate::tidal::session::ApiVersion::V1,
-			)
+			.request::<Response>(Method::GET, "/genres", None, None, ApiVersion::V1)
 			.await?;
 
-		Ok(match response {
+		let items = match response {
 			Response::Array(arr) => arr,
 			Response::Object { items } => items,
-		})
+		};
+		let categories: Arc<[Category]> = Arc::from(items);
+		CATEGORIES_CACHE
+			.insert(country_code, Arc::clone(&categories))
+			.await;
+		self.session
+			.observe_cache_access("categories", "insert", CATEGORIES_CACHE.entry_count());
+		Ok(categories)
+	}
+
+	pub async fn get_categories(&self) -> Result<Vec<Category>, TidalError> {
+		self.get_categories_arc()
+			.await
+			.map(|categories| categories.to_vec())
 	}
 
 	pub async fn send_event_batch(
@@ -1389,13 +1788,18 @@ mod tests {
 
 	#[test]
 	fn test_encode_path_segment_encodes_and_rejects_traversal() {
-		assert_eq!(encode_path_segment("Pop").unwrap(), "Pop");
-		assert_eq!(encode_path_segment("  indie-rock  ").unwrap(), "indie-rock");
-		assert_eq!(
-			encode_path_segment("550e8400-e29b-41d4-a716-446655440000").unwrap(),
-			"550e8400-e29b-41d4-a716-446655440000"
-		);
-		assert_eq!(encode_path_segment("R&B").unwrap(), "R%26B");
+		let pop = encode_path_segment("Pop").unwrap();
+		assert!(matches!(pop, Cow::Borrowed("Pop")));
+		let indie = encode_path_segment("  indie-rock  ").unwrap();
+		assert!(matches!(indie, Cow::Borrowed("indie-rock")));
+		let uuid_seg = encode_path_segment("550e8400-e29b-41d4-a716-446655440000").unwrap();
+		assert!(matches!(
+			uuid_seg,
+			Cow::Borrowed("550e8400-e29b-41d4-a716-446655440000")
+		));
+		let rnb = encode_path_segment("R&B").unwrap();
+		assert!(matches!(rnb, Cow::Owned(_)));
+		assert_eq!(rnb, "R%26B");
 		assert_eq!(encode_path_segment("Hip Hop").unwrap(), "Hip%20Hop");
 
 		for bad in [
@@ -1415,6 +1819,249 @@ mod tests {
 				"expected path segment rejection for {bad:?}"
 			);
 		}
+	}
+
+	#[test]
+	fn test_get_image_url_formats_without_intermediate_replace() {
+		let session = Arc::new(Session::new(SessionOptions::default(), None));
+		let api = TidalApi::new(session, false);
+		assert_eq!(
+			api.get_image_url("8d3e2329-873b-4c07-b353-0b0c5cbbf3b8", 750, 750),
+			"https://resources.tidal.com/images/8d3e2329/873b/4c07/b353/0b0c5cbbf3b8/750x750.jpg"
+		);
+		assert_eq!(
+			api.get_image_url("single", 160, 160),
+			"https://resources.tidal.com/images/single/160x160.jpg"
+		);
+		assert_eq!(
+			api.get_image_url("", 320, 320),
+			"https://resources.tidal.com/images//320x320.jpg"
+		);
+	}
+
+	#[test]
+	fn test_search_cache_key_equivalent_and_hash_match() {
+		use std::collections::hash_map::DefaultHasher;
+		use std::hash::{Hash, Hasher};
+
+		let owned = SearchCacheKey::new("US", "daft punk", 25, 50);
+		let borrowed = SearchCacheKeyRef {
+			country_code: "US",
+			query: "daft punk",
+			limit: 25,
+			offset: 50,
+		};
+		assert!(borrowed.equivalent(&owned));
+
+		let mut h1 = DefaultHasher::new();
+		owned.hash(&mut h1);
+		let mut h2 = DefaultHasher::new();
+		borrowed.hash(&mut h2);
+		assert_eq!(h1.finish(), h2.finish());
+	}
+
+	#[tokio::test]
+	async fn test_categories_cache_hits_per_country_code() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let calls_srv = Arc::clone(&calls);
+
+		let server = MockServer::start(move |req: MockRequest| {
+			let calls = Arc::clone(&calls_srv);
+			async move {
+				let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+				let country = if req.path.contains("countryCode=C1") {
+					"C1"
+				} else {
+					"C2"
+				};
+				MockResponse::json(
+					200,
+					format!(r#"[{{"id":"g-{n}","name":"Genre {country}","path":"{country}"}}]"#),
+				)
+			}
+		})
+		.await;
+
+		let creds = TidalCredentials::new("api-tok", "cid", "csec");
+		let make_api = |cc: &str| {
+			let session = Arc::new(
+				Session::new(
+					SessionOptions {
+						country_code: Some(cc.to_string()),
+						access_token: Some("tok".to_string()),
+						credentials: Some(creds.clone()),
+						..Default::default()
+					},
+					None,
+				)
+				.with_test_endpoints(server.base_url.clone(), server.base_url.clone()),
+			);
+			TidalApi::new(session, false)
+		};
+
+		let cc1 = format!("C1_{}", uuid::Uuid::new_v4());
+		let cc2 = format!("C2_{}", uuid::Uuid::new_v4());
+		let api1 = make_api(&cc1);
+		let api2 = make_api(&cc2);
+
+		let first = api1.get_categories_arc().await.expect("first categories");
+		let second = api1.get_categories_arc().await.expect("cached categories");
+		assert!(Arc::ptr_eq(&first, &second));
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+		let other_first = api2.get_categories_arc().await.expect("cc2 categories");
+		let other_second = api2.get_categories_arc().await.expect("cc2 cached");
+		assert!(Arc::ptr_eq(&other_first, &other_second));
+		assert!(!Arc::ptr_eq(&first, &other_first));
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
+	async fn test_typed_arc_caches_for_bio_lyrics_contributors_and_mixes() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let calls_srv = Arc::clone(&calls);
+
+		let server = MockServer::start(move |req: MockRequest| {
+			let calls = Arc::clone(&calls_srv);
+			async move {
+				calls.fetch_add(1, Ordering::SeqCst);
+				if req.path.starts_with("/artists/") && req.path.contains("/bio") {
+					MockResponse::json(200, r#"{"text":"Bio body","source":"TiVo"}"#)
+				} else if req.path.starts_with("/tracks/") && req.path.contains("/lyrics") {
+					MockResponse::json(
+						200,
+						r#"{"trackId":777001,"lyrics":"Hello","subtitles":"[00:01.00] Hello"}"#,
+					)
+				} else if req.path.starts_with("/tracks/") && req.path.contains("/contributors") {
+					MockResponse::json(
+						200,
+						r#"{"items":[{"name":"Producer A","role":"Producer"}]}"#,
+					)
+				} else if req.path.starts_with("/userDailyMixes/me") {
+					MockResponse::json(
+						200,
+						r#"{"included":[{"type":"playlists","id":"m-daily","attributes":{"name":"Daily"}}]}"#,
+					)
+				} else if req.path.starts_with("/userDiscoveryMixes/me") {
+					MockResponse::json(
+						200,
+						r#"{"included":[{"type":"playlists","id":"m-disc","attributes":{"name":"Discovery"}}]}"#,
+					)
+				} else if req.path.starts_with("/userNewReleaseMixes/me") {
+					MockResponse::json(200, r#"{"included":[]}"#)
+				} else if req.path.starts_with("/userOfflineMixes/me") {
+					MockResponse::json(
+						200,
+						r#"{"included":[{"type":"playlists","id":"m-off","attributes":{"name":"Offline"}}]}"#,
+					)
+				} else {
+					MockResponse::json(404, r#"{"error":"not_found"}"#)
+				}
+			}
+		})
+		.await;
+
+		let creds = TidalCredentials::new("api-tok", "cid", "csec");
+		let mut session = Session::new(
+			SessionOptions {
+				country_code: Some("US".to_string()),
+				access_token: Some("tok".to_string()),
+				credentials: Some(creds),
+				..Default::default()
+			},
+			None,
+		)
+		.with_test_endpoints(server.base_url.clone(), server.base_url.clone());
+		session.user_id = Some(888_001);
+		let api = TidalApi::new(Arc::new(session), false);
+
+		let bio1 = api.get_artist_bio_arc(888_101).await.expect("bio1");
+		let bio2 = api.get_artist_bio_arc(888_101).await.expect("bio2");
+		assert!(Arc::ptr_eq(&bio1, &bio2));
+		assert_eq!(bio1.text, "Bio body");
+
+		let lyr1 = api.get_lyrics_arc(888_201).await.expect("lyr1");
+		let lyr2 = api.get_lyrics_arc(888_201).await.expect("lyr2");
+		assert!(Arc::ptr_eq(&lyr1, &lyr2));
+		assert_eq!(lyr1.lyrics, "Hello");
+
+		let con1 = api.get_track_contributors_arc(888_201).await.expect("con1");
+		let con2 = api.get_track_contributors_arc(888_201).await.expect("con2");
+		assert!(Arc::ptr_eq(&con1, &con2));
+		assert_eq!(con1.len(), 1);
+
+		let mix1 = api.get_user_mixes_arc().await.expect("mix1");
+		let mix2 = api.get_user_mixes_arc().await.expect("mix2");
+		assert!(Arc::ptr_eq(&mix1, &mix2));
+		let ids: Vec<&str> = mix1.iter().map(|m| m.id.as_str()).collect();
+		assert_eq!(ids, vec!["m-daily", "m-disc", "m-off"]);
+
+		// 1 bio + 1 lyrics + 1 contributors + 4 mix endpoints = 7 upstream calls total.
+		assert_eq!(calls.load(Ordering::SeqCst), 7);
+	}
+
+	#[tokio::test]
+	async fn test_search_arc_returns_shared_arc_and_preload_deduplicates() {
+		let search_calls = Arc::new(AtomicUsize::new(0));
+		let fav_album_calls = Arc::new(AtomicUsize::new(0));
+		let search_calls_srv = Arc::clone(&search_calls);
+		let fav_album_calls_srv = Arc::clone(&fav_album_calls);
+
+		let server = MockServer::start(move |req: MockRequest| {
+			let search_calls = Arc::clone(&search_calls_srv);
+			let fav_album_calls = Arc::clone(&fav_album_calls_srv);
+			async move {
+				if req.path.starts_with("/search") {
+					search_calls.fetch_add(1, Ordering::SeqCst);
+					MockResponse::json(
+						200,
+						r#"{"artists":{"limit":10,"offset":0,"totalNumberOfItems":1,"items":[{"id":71001,"name":"Arc Artist"}]}}"#,
+					)
+				} else if req.path.contains("/favorites/albums") {
+					fav_album_calls.fetch_add(1, Ordering::SeqCst);
+					tokio::time::sleep(Duration::from_millis(30)).await;
+					MockResponse::json(200, r#"{"items":[]}"#)
+				} else if req.path.contains("/favorites/") || req.path.contains("/playlists") {
+					MockResponse::json(200, r#"{"items":[]}"#)
+				} else {
+					MockResponse::json(200, r#"{"included":[]}"#)
+				}
+			}
+		})
+		.await;
+
+		let creds = TidalCredentials::new("api-tok", "cid", "csec");
+		let mut session = Session::new(
+			SessionOptions {
+				country_code: Some("US".to_string()),
+				access_token: Some("tok".to_string()),
+				credentials: Some(creds),
+				..Default::default()
+			},
+			None,
+		)
+		.with_test_endpoints(server.base_url.clone(), server.base_url.clone());
+		session.user_id = Some(991_234);
+		let api = TidalApi::new(Arc::new(session), false);
+
+		let query = format!("arc-dedup-{}", uuid::Uuid::new_v4());
+		let r1 = api
+			.search_arc(&query, 10, 0)
+			.await
+			.expect("first search_arc");
+		let r2 = api
+			.search_arc(&query, 10, 0)
+			.await
+			.expect("cached search_arc");
+		assert!(Arc::ptr_eq(&r1, &r2));
+		assert_eq!(search_calls.load(Ordering::SeqCst), 1);
+
+		// Concurrent preload calls must only trigger a single upstream preload sequence.
+		for _ in 0..8 {
+			api.preload();
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		assert_eq!(fav_album_calls.load(Ordering::SeqCst), 1);
 	}
 
 	#[tokio::test]

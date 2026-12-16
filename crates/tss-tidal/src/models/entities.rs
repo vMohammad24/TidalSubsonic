@@ -380,14 +380,307 @@ pub struct FavoriteItem<T> {
 	pub item: T,
 }
 
+fn shrink_vec<T>(vec: &mut Vec<T>) {
+	if vec.capacity() > vec.len() {
+		vec.shrink_to_fit();
+	}
+}
+
+fn opt_string_bytes(value: &Option<String>) -> usize {
+	value.as_ref().map_or(0, String::capacity)
+}
+
+fn str_vec_bytes(values: &[String], capacity: usize) -> usize {
+	capacity * std::mem::size_of::<String>() + values.iter().map(String::capacity).sum::<usize>()
+}
+
+fn opt_str_vec_bytes(values: &Option<Vec<String>>) -> usize {
+	values
+		.as_ref()
+		.map_or(0, |v| str_vec_bytes(v, v.capacity()))
+}
+
+impl MediaMetadata {
+	pub(crate) fn shrink_for_cache(&mut self) {
+		if let Some(tags) = &mut self.tags {
+			shrink_vec(tags);
+		}
+	}
+
+	pub(crate) fn heap_bytes(&self) -> usize {
+		opt_str_vec_bytes(&self.tags)
+	}
+}
+
+impl Artist {
+	pub(crate) fn shrink_for_cache(&mut self) {
+		if let Some(types) = &mut self.artist_types {
+			shrink_vec(types);
+		}
+	}
+
+	pub(crate) fn heap_bytes(&self) -> usize {
+		self.name.capacity()
+			+ opt_string_bytes(&self.url)
+			+ opt_string_bytes(&self.picture)
+			+ opt_str_vec_bytes(&self.artist_types)
+			+ opt_string_bytes(&self.selected_album_cover_fallback)
+	}
+
+	pub(crate) fn estimated_bytes(&self) -> usize {
+		std::mem::size_of::<Self>() + self.heap_bytes()
+	}
+}
+
+impl Album {
+	pub(crate) fn shrink_for_cache(&mut self) {
+		if let Some(artist) = &mut self.artist {
+			artist.shrink_for_cache();
+		}
+		if let Some(artists) = &mut self.artists {
+			for artist in artists.iter_mut() {
+				artist.shrink_for_cache();
+			}
+			shrink_vec(artists);
+		}
+		if let Some(modes) = &mut self.audio_modes {
+			shrink_vec(modes);
+		}
+		if let Some(meta) = &mut self.media_metadata {
+			meta.shrink_for_cache();
+		}
+	}
+
+	pub(crate) fn heap_bytes(&self) -> usize {
+		let artists_bytes = self.artists.as_ref().map_or(0, |list| {
+			list.capacity() * std::mem::size_of::<Artist>()
+				+ list.iter().map(Artist::heap_bytes).sum::<usize>()
+		});
+		self.title.capacity()
+			+ opt_string_bytes(&self.stream_start_date)
+			+ opt_string_bytes(&self.release_date)
+			+ opt_string_bytes(&self.cover)
+			+ opt_string_bytes(&self.video_cover)
+			+ self.artist.as_ref().map_or(0, Artist::heap_bytes)
+			+ artists_bytes
+			+ opt_string_bytes(&self.audio_quality)
+			+ opt_str_vec_bytes(&self.audio_modes)
+			+ self
+				.media_metadata
+				.as_ref()
+				.map_or(0, MediaMetadata::heap_bytes)
+			+ opt_string_bytes(&self.copyright)
+			+ opt_string_bytes(&self.upc)
+			+ opt_string_bytes(&self.album_type)
+	}
+
+	pub(crate) fn estimated_bytes(&self) -> usize {
+		std::mem::size_of::<Self>() + self.heap_bytes()
+	}
+}
+
+impl Track {
+	pub(crate) fn shrink_for_cache(&mut self) {
+		self.artist.shrink_for_cache();
+		for artist in &mut self.artists {
+			artist.shrink_for_cache();
+		}
+		shrink_vec(&mut self.artists);
+		self.album.shrink_for_cache();
+		if let Some(modes) = &mut self.audio_modes {
+			shrink_vec(modes);
+		}
+		if let Some(meta) = &mut self.media_metadata {
+			meta.shrink_for_cache();
+		}
+	}
+
+	pub(crate) fn heap_bytes(&self) -> usize {
+		let artists_bytes = self.artists.capacity() * std::mem::size_of::<Artist>()
+			+ self.artists.iter().map(Artist::heap_bytes).sum::<usize>();
+		self.title.capacity()
+			+ opt_string_bytes(&self.audio_quality)
+			+ self.artist.heap_bytes()
+			+ artists_bytes
+			+ self.album.heap_bytes()
+			+ self.url.capacity()
+			+ opt_str_vec_bytes(&self.audio_modes)
+			+ opt_string_bytes(&self.release_date)
+			+ opt_string_bytes(&self.stream_start_date)
+			+ self
+				.media_metadata
+				.as_ref()
+				.map_or(0, MediaMetadata::heap_bytes)
+			+ opt_string_bytes(&self.isrc)
+			+ opt_string_bytes(&self.copyright)
+			+ opt_string_bytes(&self.version)
+	}
+
+	pub(crate) fn estimated_bytes(&self) -> usize {
+		std::mem::size_of::<Self>() + self.heap_bytes()
+	}
+}
+
+impl Playlist {
+	pub(crate) fn heap_bytes(&self) -> usize {
+		self.uuid.capacity()
+			+ self.title.capacity()
+			+ opt_string_bytes(&self.description)
+			+ self
+				.creator
+				.as_ref()
+				.map_or(0, |c| opt_string_bytes(&c.name))
+			+ opt_string_bytes(&self.image)
+			+ opt_string_bytes(&self.url)
+			+ opt_string_bytes(&self.created)
+			+ opt_string_bytes(&self.last_updated)
+			+ opt_string_bytes(&self.square_image)
+			+ opt_string_bytes(&self.custom_image_url)
+	}
+}
+
+impl Video {
+	pub(crate) fn shrink_for_cache(&mut self) {
+		self.artist.shrink_for_cache();
+		for artist in &mut self.artists {
+			artist.shrink_for_cache();
+		}
+		shrink_vec(&mut self.artists);
+		if let Some(album) = &mut self.album {
+			album.shrink_for_cache();
+		}
+	}
+
+	pub(crate) fn heap_bytes(&self) -> usize {
+		self.title.capacity()
+			+ self.artist.heap_bytes()
+			+ self.artists.capacity() * std::mem::size_of::<Artist>()
+			+ self.artists.iter().map(Artist::heap_bytes).sum::<usize>()
+			+ self.album.as_ref().map_or(0, Album::heap_bytes)
+			+ self.url.capacity()
+	}
+}
+
+impl SearchResult {
+	pub(crate) fn shrink_for_cache(&mut self) {
+		if let Some(artists) = &mut self.artists {
+			for artist in &mut artists.items {
+				artist.shrink_for_cache();
+			}
+			shrink_vec(&mut artists.items);
+		}
+		if let Some(albums) = &mut self.albums {
+			for album in &mut albums.items {
+				album.shrink_for_cache();
+			}
+			shrink_vec(&mut albums.items);
+		}
+		if let Some(tracks) = &mut self.tracks {
+			for track in &mut tracks.items {
+				track.shrink_for_cache();
+			}
+			shrink_vec(&mut tracks.items);
+		}
+		if let Some(playlists) = &mut self.playlists {
+			shrink_vec(&mut playlists.items);
+		}
+		if let Some(videos) = &mut self.videos {
+			for video in &mut videos.items {
+				video.shrink_for_cache();
+			}
+			shrink_vec(&mut videos.items);
+		}
+	}
+
+	pub(crate) fn estimated_bytes(&self) -> usize {
+		let mut total = std::mem::size_of::<Self>();
+		if let Some(artists) = &self.artists {
+			total += artists.items.capacity() * std::mem::size_of::<Artist>()
+				+ artists.items.iter().map(Artist::heap_bytes).sum::<usize>();
+		}
+		if let Some(albums) = &self.albums {
+			total += albums.items.capacity() * std::mem::size_of::<Album>()
+				+ albums.items.iter().map(Album::heap_bytes).sum::<usize>();
+		}
+		if let Some(tracks) = &self.tracks {
+			total += tracks.items.capacity() * std::mem::size_of::<Track>()
+				+ tracks.items.iter().map(Track::heap_bytes).sum::<usize>();
+		}
+		if let Some(playlists) = &self.playlists {
+			total += playlists.items.capacity() * std::mem::size_of::<Playlist>()
+				+ playlists
+					.items
+					.iter()
+					.map(Playlist::heap_bytes)
+					.sum::<usize>();
+		}
+		if let Some(videos) = &self.videos {
+			total += videos.items.capacity() * std::mem::size_of::<Video>()
+				+ videos.items.iter().map(Video::heap_bytes).sum::<usize>();
+		}
+		total
+	}
+}
+
+impl ArtistBio {
+	pub(crate) fn estimated_bytes(&self) -> usize {
+		std::mem::size_of::<Self>()
+			+ opt_string_bytes(&self.source)
+			+ opt_string_bytes(&self.last_updated)
+			+ self.text.capacity()
+			+ opt_string_bytes(&self.summary)
+	}
+}
+
+impl Lyrics {
+	pub(crate) fn estimated_bytes(&self) -> usize {
+		std::mem::size_of::<Self>()
+			+ self.lyrics_provider.capacity()
+			+ self.provider_commontrack_id.capacity()
+			+ self.provider_lyrics_id.capacity()
+			+ self.lyrics.capacity()
+			+ self.subtitles.capacity()
+	}
+}
+
+impl TrackContributor {
+	pub(crate) fn estimated_bytes(&self) -> usize {
+		std::mem::size_of::<Self>() + self.name.capacity() + self.role.capacity()
+	}
+}
+
+impl MixPlaylistInfo {
+	pub(crate) fn estimated_bytes(&self) -> usize {
+		std::mem::size_of::<Self>()
+			+ self.id.capacity()
+			+ self.name.capacity()
+			+ opt_string_bytes(&self.description)
+			+ opt_string_bytes(&self.cover_art)
+	}
+}
+
 macro_rules! impl_cacheable {
 	($type:ty, $cache_static:ident) => {
 		impl $type {
 			pub fn cache(&self) {
-				let item = self.clone();
-				tokio::spawn(async move {
-					$cache_static.insert(item.id, item).await;
-				});
+				if $cache_static.contains_key(&self.id) {
+					return;
+				}
+				if let Ok(handle) = tokio::runtime::Handle::try_current() {
+					let mut item = self.clone();
+					item.shrink_for_cache();
+					handle.spawn(async move {
+						$cache_static.insert(item.id, item).await;
+					});
+				}
+			}
+
+			pub(crate) async fn cache_owned(mut self) {
+				if $cache_static.contains_key(&self.id) {
+					return;
+				}
+				self.shrink_for_cache();
+				$cache_static.insert(self.id, self).await;
 			}
 		}
 	};
@@ -544,5 +837,56 @@ mod tests {
 				},
 			]
 		);
+	}
+
+	#[test]
+	fn test_shrink_for_cache_reclaims_vec_slack_and_estimates_bytes() {
+		let mut artists = Vec::with_capacity(16);
+		artists.push(Artist {
+			id: 1,
+			name: "Daft Punk".to_string(),
+			..Default::default()
+		});
+		let mut track = Track {
+			id: 99,
+			title: "Aerodynamic".to_string(),
+			artists,
+			..Default::default()
+		};
+
+		let before_bytes = track.estimated_bytes();
+		assert!(track.artists.capacity() >= 16);
+
+		track.shrink_for_cache();
+		assert_eq!(track.artists.capacity(), 1);
+		assert!(track.estimated_bytes() < before_bytes);
+	}
+
+	#[tokio::test]
+	async fn test_cache_skips_existing_entries() {
+		let id = 999_888_777;
+		ALBUM_CACHE
+			.insert(
+				id,
+				Album {
+					id,
+					title: "Original".to_string(),
+					..Default::default()
+				},
+			)
+			.await;
+
+		let duplicate = Album {
+			id,
+			title: "Should Not Replace".to_string(),
+			..Default::default()
+		};
+		duplicate.cache();
+		duplicate.cache_owned().await;
+		tokio::task::yield_now().await;
+
+		let cached = ALBUM_CACHE.get(&id).await.expect("album cached");
+		assert_eq!(cached.title, "Original");
+		ALBUM_CACHE.invalidate(&id).await;
 	}
 }

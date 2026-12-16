@@ -1,17 +1,21 @@
 use crate::observability::{NoopTidalObserver, TidalObserver};
+use crate::stack_buf::StackStr;
 use crate::tidal::{
 	config::{self, TidalCredentials},
 	error::TidalError,
 	event_batch::{
-		self, CachedDeviceMetadata, ClientsResponse, DEVICE_METADATA_CACHE, DeviceMetadata,
-		EVENT_BATCH_URL, MAX_EVENTS_PER_BATCH, PlaybackEvent, TokenClaims,
+		self, CachedDeviceMetadata, ClientsResponse, DEFAULT_DEVICE_METADATA,
+		DEVICE_METADATA_CACHE, DeviceMetadata, EVENT_BATCH_URL, MAX_EVENTS_PER_BATCH,
+		PlaybackEvent, TokenClaims,
 	},
 	models::{AudioMode, Quality, VideoQuality},
 };
-use crate::util::http_client;
+use crate::util::http_client_ref;
 use chrono::Utc;
 use reqwest::Method;
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -21,6 +25,15 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_MAX_HTTP_RETRIES: u32 = 3;
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+const HEADER_X_TIDAL_TOKEN: HeaderName = HeaderName::from_static("x-tidal-token");
+const HEADER_X_TIDAL_CLIENT_VERSION: HeaderName = HeaderName::from_static("x-tidal-client-version");
+const HEADER_X_TIDAL_SESSION_ID: HeaderName = HeaderName::from_static("x-tidal-sessionid");
+const HEADER_VAL_USER_AGENT: HeaderValue = HeaderValue::from_static(config::CLIENT_USER_AGENT);
+const HEADER_VAL_CLIENT_VERSION: HeaderValue = HeaderValue::from_static(config::TIDAL_VERSION);
+const HEADER_VAL_ACCEPT_V2: HeaderValue = HeaderValue::from_static("application/vnd.tidal.v1+json");
+const HEADER_VAL_ACCEPT_OPENAPI: HeaderValue = HeaderValue::from_static("application/vnd.api+json");
+const HEADER_VAL_ACCEPT_JSON: HeaderValue = HeaderValue::from_static("application/json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 pub enum ApiVersion {
@@ -74,6 +87,17 @@ pub struct DeviceAuthorizationResponse {
 	pub interval: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDeviceAuthorizationResponse {
+	device_code: Option<String>,
+	user_code: Option<String>,
+	verification_uri: Option<String>,
+	verification_uri_complete: Option<String>,
+	expires_in: Option<u64>,
+	interval: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TokenUpdate {
 	pub user_id: i64,
@@ -82,14 +106,99 @@ pub struct TokenUpdate {
 	pub token_expiry: Option<u64>,
 }
 
+#[derive(Default)]
+struct CachedSessionHeaders {
+	api_token_src: Option<String>,
+	api_token_val: Option<HeaderValue>,
+	access_token_src: Option<String>,
+	bearer_val: Option<HeaderValue>,
+	session_id_src: Option<String>,
+	session_id_val: Option<HeaderValue>,
+	country_code: Option<Arc<str>>,
+}
+
+impl CachedSessionHeaders {
+	fn parse_header_value(raw: &str, label: &str) -> Result<HeaderValue, TidalError> {
+		HeaderValue::from_str(raw).map_err(|_| {
+			TidalError::Authentication(format!("Invalid HTTP header value for {label}"))
+		})
+	}
+
+	fn parse_bearer_header(token: &str) -> Result<HeaderValue, TidalError> {
+		let mut raw = String::with_capacity(7 + token.len());
+		raw.push_str("Bearer ");
+		raw.push_str(token);
+		let mut val = HeaderValue::from_str(&raw).map_err(|_| {
+			TidalError::Authentication("Invalid HTTP header value for Authorization".to_string())
+		})?;
+		val.set_sensitive(true);
+		Ok(val)
+	}
+
+	fn get_or_update_country_code(&mut self, country_code: &str) -> Arc<str> {
+		if let Some(ref cached) = self.country_code
+			&& cached.as_ref() == country_code
+		{
+			return Arc::clone(cached);
+		}
+		let arc: Arc<str> = Arc::from(country_code);
+		self.country_code = Some(Arc::clone(&arc));
+		arc
+	}
+
+	fn get_or_update_api_token(&mut self, api_token: &str) -> Result<HeaderValue, TidalError> {
+		if self.api_token_src.as_deref() == Some(api_token)
+			&& let Some(ref val) = self.api_token_val
+		{
+			return Ok(val.clone());
+		}
+		let val = Self::parse_header_value(api_token, "X-Tidal-Token")?;
+		self.api_token_src = Some(api_token.to_owned());
+		self.api_token_val = Some(val.clone());
+		Ok(val)
+	}
+
+	fn get_or_update_bearer(&mut self, access_token: &str) -> Result<HeaderValue, TidalError> {
+		if self.access_token_src.as_deref() == Some(access_token)
+			&& let Some(ref val) = self.bearer_val
+		{
+			return Ok(val.clone());
+		}
+		let val = Self::parse_bearer_header(access_token)?;
+		self.access_token_src = Some(access_token.to_owned());
+		self.bearer_val = Some(val.clone());
+		Ok(val)
+	}
+
+	fn get_or_update_session_id(&mut self, session_id: &str) -> Result<HeaderValue, TidalError> {
+		if self.session_id_src.as_deref() == Some(session_id)
+			&& let Some(ref val) = self.session_id_val
+		{
+			return Ok(val.clone());
+		}
+		let mut val = Self::parse_header_value(session_id, "X-Tidal-SessionId")?;
+		val.set_sensitive(true);
+		self.session_id_src = Some(session_id.to_owned());
+		self.session_id_val = Some(val.clone());
+		Ok(val)
+	}
+
+	fn clear_auth(&mut self) {
+		self.access_token_src = None;
+		self.bearer_val = None;
+		self.session_id_src = None;
+		self.session_id_val = None;
+	}
+}
+
 #[derive(Clone)]
 pub struct Session {
-	client: reqwest::Client,
 	pub options: Arc<RwLock<SessionOptions>>,
 	pub user_id: Option<i64>,
 	pub token_update_tx: Option<Sender<TokenUpdate>>,
 	observer: Arc<dyn TidalObserver>,
 	refresh_lock: Arc<Mutex<()>>,
+	header_cache: Arc<RwLock<CachedSessionHeaders>>,
 	#[cfg(test)]
 	api_base_url_override: Option<String>,
 	#[cfg(test)]
@@ -100,25 +209,50 @@ pub struct Session {
 	retry_base_backoff_override: Option<Duration>,
 }
 
-struct AuthSnapshot {
-	use_oauth: bool,
-	use_session_id: bool,
-	access_token: Option<String>,
-	session_id: Option<String>,
-	country_code: String,
+enum AuthHeader {
+	OAuth(HeaderValue),
+	SessionId(HeaderValue),
 }
 
-struct RequestObservation {
-	observer: Arc<dyn TidalObserver>,
+impl AuthHeader {
+	fn is_oauth(&self) -> bool {
+		matches!(self, Self::OAuth(_))
+	}
+
+	fn oauth_token_str(&self) -> Option<&str> {
+		match self {
+			Self::OAuth(val) => val.to_str().ok().and_then(|s| s.strip_prefix("Bearer ")),
+			Self::SessionId(_) => None,
+		}
+	}
+}
+
+struct RequestSnapshot {
+	request_timeout: Duration,
+	max_retries: u32,
+	api_token_header: HeaderValue,
+	auth: AuthHeader,
+	country_code: Arc<str>,
+}
+
+#[derive(Clone, Copy)]
+enum FormParams<'a> {
+	None,
+	Owned(&'a [(&'a str, String)]),
+	Borrowed(&'a [(&'a str, &'a str)]),
+}
+
+struct RequestObservation<'a> {
+	observer: &'a dyn TidalObserver,
 	api_version: &'static str,
 	method: &'static str,
 	started_at: std::time::Instant,
 	finished: bool,
 }
 
-impl RequestObservation {
+impl<'a> RequestObservation<'a> {
 	fn new(
-		observer: Arc<dyn TidalObserver>,
+		observer: &'a dyn TidalObserver,
 		api_version: &'static str,
 		method: &'static str,
 	) -> Self {
@@ -143,7 +277,7 @@ impl RequestObservation {
 	}
 }
 
-impl Drop for RequestObservation {
+impl Drop for RequestObservation<'_> {
 	fn drop(&mut self) {
 		if !self.finished {
 			self.observer.request_finished(
@@ -187,10 +321,7 @@ fn random_jitter_unit() -> f64 {
 
 impl Session {
 	pub fn new(options: SessionOptions, token_update_tx: Option<Sender<TokenUpdate>>) -> Self {
-		let client = http_client();
-
 		Self {
-			client,
 			options: Arc::new(RwLock::new(SessionOptions {
 				country_code: options.country_code.or_else(|| Some("US".to_string())),
 				quality: options.quality.or(Some(Quality::HiRes)),
@@ -207,6 +338,7 @@ impl Session {
 			token_update_tx,
 			observer: Arc::new(NoopTidalObserver),
 			refresh_lock: Arc::new(Mutex::new(())),
+			header_cache: Arc::new(RwLock::new(CachedSessionHeaders::default())),
 			#[cfg(test)]
 			api_base_url_override: None,
 			#[cfg(test)]
@@ -227,8 +359,35 @@ impl Session {
 		{
 			let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
 			opts.credentials = Some(credentials);
+			let mut cache = self.header_cache.write().unwrap_or_else(|e| e.into_inner());
+			cache.api_token_src = None;
+			cache.api_token_val = None;
 		}
 		self
+	}
+
+	pub fn update_tokens(
+		&self,
+		access_token: String,
+		refresh_token: Option<String>,
+		token_expiry: Option<u64>,
+	) {
+		let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
+		let mut cache = self.header_cache.write().unwrap_or_else(|e| e.into_inner());
+		let _ = cache.get_or_update_bearer(&access_token);
+		opts.access_token = Some(access_token);
+		opts.refresh_token = refresh_token;
+		opts.token_expiry = token_expiry;
+	}
+
+	pub fn clear_tokens(&self) {
+		let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
+		let mut cache = self.header_cache.write().unwrap_or_else(|e| e.into_inner());
+		opts.access_token = None;
+		opts.refresh_token = None;
+		opts.token_expiry = None;
+		opts.session_id = None;
+		cache.clear_auth();
 	}
 
 	pub fn request_timeout(&self) -> Duration {
@@ -248,6 +407,21 @@ impl Session {
 		opts.country_code
 			.clone()
 			.unwrap_or_else(|| "US".to_string())
+	}
+
+	pub fn country_code_arc(&self) -> Arc<str> {
+		let opts = self.options.read().unwrap_or_else(|e| e.into_inner());
+		let country_str = opts.country_code.as_deref().unwrap_or("US");
+		{
+			let cache = self.header_cache.read().unwrap_or_else(|e| e.into_inner());
+			if let Some(ref cached) = cache.country_code
+				&& cached.as_ref() == country_str
+			{
+				return Arc::clone(cached);
+			}
+		}
+		let mut cache = self.header_cache.write().unwrap_or_else(|e| e.into_inner());
+		cache.get_or_update_country_code(country_str)
 	}
 
 	#[cfg(test)]
@@ -305,29 +479,14 @@ impl Session {
 		EVENT_BATCH_URL
 	}
 
-	fn resolve_api_token(&self) -> Result<String, TidalError> {
-		let configured = {
-			let opts = self.options.read().unwrap_or_else(|e| e.into_inner());
-			opts.credentials
-				.as_ref()
-				.map(|c| c.api_token.trim().to_string())
-				.filter(|v| !v.is_empty())
-		};
-		match configured {
-			Some(token) => Ok(token),
-			None => {
-				config::api_token_from_env().map_err(|e| TidalError::Authentication(e.to_string()))
-			}
-		}
-	}
-
 	fn resolve_client_id(&self) -> Result<String, TidalError> {
 		let configured = {
 			let opts = self.options.read().unwrap_or_else(|e| e.into_inner());
 			opts.credentials
 				.as_ref()
-				.map(|c| c.client_id.trim().to_string())
+				.map(|c| c.client_id.trim())
 				.filter(|v| !v.is_empty())
+				.map(str::to_owned)
 		};
 		match configured {
 			Some(client_id) => Ok(client_id),
@@ -342,8 +501,9 @@ impl Session {
 			let opts = self.options.read().unwrap_or_else(|e| e.into_inner());
 			opts.credentials
 				.as_ref()
-				.map(|c| c.client_secret.trim().to_string())
+				.map(|c| c.client_secret.trim())
 				.filter(|v| !v.is_empty())
+				.map(str::to_owned)
 		};
 		match configured {
 			Some(secret) => Ok(secret),
@@ -352,20 +512,91 @@ impl Session {
 		}
 	}
 
-	fn snapshot_auth(&self) -> AuthSnapshot {
+	fn snapshot_request_context(&self) -> Result<RequestSnapshot, TidalError> {
 		let opts = self.options.read().unwrap_or_else(|e| e.into_inner());
-		let use_oauth = opts.access_token.is_some();
-		let use_session_id = opts.session_id.is_some() && !use_oauth;
-		AuthSnapshot {
-			use_oauth,
-			use_session_id,
-			access_token: opts.access_token.clone(),
-			session_id: opts.session_id.clone(),
-			country_code: opts
-				.country_code
-				.clone()
-				.unwrap_or_else(|| "US".to_string()),
+		let access_token = opts.access_token.as_deref();
+		let session_id = if access_token.is_none() {
+			opts.session_id.as_deref()
+		} else {
+			None
+		};
+		if access_token.is_none() && session_id.is_none() {
+			return Err(TidalError::Authentication(
+				"Session is not valid. Please login first.".to_string(),
+			));
 		}
+
+		let request_timeout = opts
+			.request_timeout
+			.filter(|d| !d.is_zero())
+			.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
+		let max_retries = opts.max_http_retries.unwrap_or(DEFAULT_MAX_HTTP_RETRIES);
+		let country_str = opts.country_code.as_deref().unwrap_or("US");
+
+		let api_token_cow: Cow<'_, str> = match opts
+			.credentials
+			.as_ref()
+			.map(|c| c.api_token.trim())
+			.filter(|v| !v.is_empty())
+		{
+			Some(tok) => Cow::Borrowed(tok),
+			None => Cow::Owned(
+				config::api_token_from_env()
+					.map_err(|e| TidalError::Authentication(e.to_string()))?,
+			),
+		};
+		let api_token_str = api_token_cow.as_ref();
+
+		// Fast path: lock order is strictly options -> header_cache.
+		{
+			let cache = self.header_cache.read().unwrap_or_else(|e| e.into_inner());
+			if cache.api_token_src.as_deref() == Some(api_token_str)
+				&& let Some(ref api_token_header) = cache.api_token_val
+				&& let Some(ref country_code) = cache.country_code
+				&& country_code.as_ref() == country_str
+			{
+				let auth = match (access_token, session_id) {
+					(Some(tok), _) if cache.access_token_src.as_deref() == Some(tok) => {
+						cache.bearer_val.clone().map(AuthHeader::OAuth)
+					}
+					(None, Some(sid)) if cache.session_id_src.as_deref() == Some(sid) => {
+						cache.session_id_val.clone().map(AuthHeader::SessionId)
+					}
+					_ => None,
+				};
+				if let Some(auth) = auth {
+					return Ok(RequestSnapshot {
+						request_timeout,
+						max_retries,
+						api_token_header: api_token_header.clone(),
+						auth,
+						country_code: Arc::clone(country_code),
+					});
+				}
+			}
+		}
+
+		// Cold path: populate/refresh cached headers under write lock (still options -> header_cache).
+		let mut cache = self.header_cache.write().unwrap_or_else(|e| e.into_inner());
+		let api_token_header = cache.get_or_update_api_token(api_token_str)?;
+		let country_code = cache.get_or_update_country_code(country_str);
+		let auth = match (access_token, session_id) {
+			(Some(tok), _) => AuthHeader::OAuth(cache.get_or_update_bearer(tok)?),
+			(None, Some(sid)) => AuthHeader::SessionId(cache.get_or_update_session_id(sid)?),
+			(None, None) => {
+				return Err(TidalError::Authentication(
+					"Session is not valid. Please login first.".to_string(),
+				));
+			}
+		};
+
+		Ok(RequestSnapshot {
+			request_timeout,
+			max_retries,
+			api_token_header,
+			auth,
+			country_code,
+		})
 	}
 
 	pub(crate) fn observe_cache_access(
@@ -380,10 +611,14 @@ impl Session {
 	pub async fn device_authorization(&self) -> Result<DeviceAuthorizationResponse, TidalError> {
 		let client_id = self.resolve_client_id()?;
 		let request_timeout = self.request_timeout();
+		let mut url_buf = StackStr::<128>::new();
+		url_buf.push_str(self.auth_base_url());
+		url_buf.push_str("/device_authorization");
+
 		let response = tokio::time::timeout(
 			request_timeout,
-			self.client
-				.post(format!("{}/device_authorization", self.auth_base_url()))
+			http_client_ref()
+				.post(url_buf.as_str())
 				.timeout(request_timeout.saturating_add(Duration::from_secs(1)))
 				.form(&[
 					("client_id", client_id.as_str()),
@@ -399,96 +634,85 @@ impl Session {
 			return Err(TidalError::Authentication(error_text));
 		}
 
-		let data = response.json::<serde_json::Value>().await?;
+		let body = response.bytes().await?;
+		let data: RawDeviceAuthorizationResponse = serde_json::from_slice(&body)?;
 
 		Ok(DeviceAuthorizationResponse {
-			device_code: data["deviceCode"].as_str().unwrap_or_default().to_string(),
-			user_code: data["userCode"].as_str().unwrap_or_default().to_string(),
-			verification_uri: data["verificationUri"]
-				.as_str()
-				.unwrap_or_default()
-				.to_string(),
-			verification_uri_complete: data["verificationUriComplete"]
-				.as_str()
-				.unwrap_or_default()
-				.to_string(),
-			expires_in: data["expiresIn"].as_u64().unwrap_or(300),
-			interval: data["interval"].as_u64().unwrap_or(5),
+			device_code: data.device_code.unwrap_or_default(),
+			user_code: data.user_code.unwrap_or_default(),
+			verification_uri: data.verification_uri.unwrap_or_default(),
+			verification_uri_complete: data.verification_uri_complete.unwrap_or_default(),
+			expires_in: data.expires_in.unwrap_or(300),
+			interval: data.interval.unwrap_or(5),
 		})
 	}
 
 	#[allow(clippy::too_many_arguments)]
-	async fn send_request_inner(
+	async fn send_request_inner<B: Serialize + ?Sized>(
 		&self,
 		method: Method,
 		url: &str,
 		api_version: ApiVersion,
-		auth: &AuthSnapshot,
+		snapshot: &RequestSnapshot,
 		query: Option<&[(&str, &str)]>,
-		form: Option<&[(&str, String)]>,
-		json: Option<serde_json::Value>,
-		request_timeout: Duration,
+		form: FormParams<'_>,
+		json: Option<&B>,
 	) -> Result<reqwest::Response, TidalError> {
-		let api_token = self.resolve_api_token()?;
-		let mut req = self
-			.client
+		let mut req = http_client_ref()
 			.request(method, url)
-			.timeout(request_timeout.saturating_add(Duration::from_secs(1)))
-			.header("X-Tidal-Token", api_token)
-			.header("user-agent", config::CLIENT_USER_AGENT)
-			.header("x-tidal-client-version", config::TIDAL_VERSION);
+			.timeout(
+				snapshot
+					.request_timeout
+					.saturating_add(Duration::from_secs(1)),
+			)
+			.header(HEADER_X_TIDAL_TOKEN, snapshot.api_token_header.clone())
+			.header(USER_AGENT, HEADER_VAL_USER_AGENT)
+			.header(HEADER_X_TIDAL_CLIENT_VERSION, HEADER_VAL_CLIENT_VERSION);
 
-		if auth.use_oauth {
-			if let Some(ref tok) = auth.access_token {
-				req = req.header("Authorization", format!("Bearer {}", tok));
+		match &snapshot.auth {
+			AuthHeader::OAuth(bearer) => {
+				req = req.header(AUTHORIZATION, bearer.clone());
 
 				if matches!(
 					api_version,
 					ApiVersion::V2 | ApiVersion::OpenApi | ApiVersion::Desktop
 				) {
 					let accept = match api_version {
-						ApiVersion::V2 => "application/vnd.tidal.v1+json",
-						ApiVersion::OpenApi => "application/vnd.api+json",
-						_ => "application/json",
+						ApiVersion::V2 => HEADER_VAL_ACCEPT_V2,
+						ApiVersion::OpenApi => HEADER_VAL_ACCEPT_OPENAPI,
+						_ => HEADER_VAL_ACCEPT_JSON,
 					};
-					req = req.header("Accept", accept);
+					req = req.header(ACCEPT, accept);
 				}
-			} else {
-				return Err(TidalError::Authentication(
-					"OAuth token required but not available.".to_string(),
-				));
 			}
-		} else if auth.use_session_id {
-			if let Some(ref sid) = auth.session_id {
-				req = req.header("X-Tidal-SessionId", sid);
-			} else {
-				return Err(TidalError::Authentication(
-					"Session ID required but not available.".to_string(),
-				));
+			AuthHeader::SessionId(sid) => {
+				req = req.header(HEADER_X_TIDAL_SESSION_ID, sid.clone());
 			}
 		}
 
-		let mut final_query = vec![
-			("countryCode".to_string(), auth.country_code.clone()),
-			("deviceType".to_string(), "DESKTOP".to_string()),
-			("locale".to_string(), "en_US".to_string()),
-			("platform".to_string(), "DESKTOP".to_string()),
-		];
+		req = req.query(&[
+			("countryCode", snapshot.country_code.as_ref()),
+			("deviceType", "DESKTOP"),
+			("locale", "en_US"),
+			("platform", "DESKTOP"),
+		]);
 
 		if let Some(q) = query {
-			for (k, v) in q {
-				final_query.push((k.to_string(), v.to_string()));
-			}
+			req = req.query(q);
 		}
 
-		req = req.query(&final_query);
-
-		if let Some(f) = form {
-			req = req.form(f);
+		match form {
+			FormParams::None => {}
+			FormParams::Owned(f) => {
+				req = req.form(f);
+			}
+			FormParams::Borrowed(f) => {
+				req = req.form(f);
+			}
 		}
 
 		if let Some(j) = json {
-			req = req.json(&j);
+			req = req.json(j);
 		}
 
 		let res = req.send().await?;
@@ -503,8 +727,41 @@ impl Session {
 		form: Option<&[(&str, String)]>,
 		api_version: ApiVersion,
 	) -> Result<T, TidalError> {
-		self.request_full(method, path, query, form, None, api_version)
+		let form_params = form.map_or(FormParams::None, FormParams::Owned);
+		self.request_observed::<T, ()>(method, path, query, form_params, None, api_version)
 			.await
+	}
+
+	pub(crate) async fn request_form_str<T: for<'de> Deserialize<'de>>(
+		&self,
+		method: Method,
+		path: &str,
+		query: Option<&[(&str, &str)]>,
+		form: Option<&[(&str, &str)]>,
+		api_version: ApiVersion,
+	) -> Result<T, TidalError> {
+		let form_params = form.map_or(FormParams::None, FormParams::Borrowed);
+		self.request_observed::<T, ()>(method, path, query, form_params, None, api_version)
+			.await
+	}
+
+	pub(crate) async fn request_json<T: for<'de> Deserialize<'de>, B: Serialize + ?Sized>(
+		&self,
+		method: Method,
+		path: &str,
+		query: Option<&[(&str, &str)]>,
+		json: &B,
+		api_version: ApiVersion,
+	) -> Result<T, TidalError> {
+		self.request_observed(
+			method,
+			path,
+			query,
+			FormParams::None,
+			Some(json),
+			api_version,
+		)
+		.await
 	}
 
 	pub async fn request_full<T: for<'de> Deserialize<'de>>(
@@ -516,10 +773,24 @@ impl Session {
 		json: Option<serde_json::Value>,
 		api_version: ApiVersion,
 	) -> Result<T, TidalError> {
+		let form_params = form.map_or(FormParams::None, FormParams::Owned);
+		self.request_observed(method, path, query, form_params, json.as_ref(), api_version)
+			.await
+	}
+
+	async fn request_observed<T: for<'de> Deserialize<'de>, B: Serialize + ?Sized>(
+		&self,
+		method: Method,
+		path: &str,
+		query: Option<&[(&str, &str)]>,
+		form: FormParams<'_>,
+		json: Option<&B>,
+		api_version: ApiVersion,
+	) -> Result<T, TidalError> {
 		let api_version_label = api_version.as_label();
 		let method_label = method_label(&method);
 		let observation =
-			RequestObservation::new(Arc::clone(&self.observer), api_version_label, method_label);
+			RequestObservation::new(self.observer.as_ref(), api_version_label, method_label);
 		let result = self
 			.request_full_inner(method, path, query, form, json, api_version)
 			.await;
@@ -536,40 +807,37 @@ impl Session {
 		result
 	}
 
-	async fn request_full_inner<T: for<'de> Deserialize<'de>>(
+	async fn request_full_inner<T: for<'de> Deserialize<'de>, B: Serialize + ?Sized>(
 		&self,
 		method: Method,
 		path: &str,
 		query: Option<&[(&str, &str)]>,
-		form: Option<&[(&str, String)]>,
-		json: Option<serde_json::Value>,
+		form: FormParams<'_>,
+		json: Option<&B>,
 		api_version: ApiVersion,
 	) -> Result<T, TidalError> {
-		let url = format!("{}{}", self.api_base_url(api_version), path);
-		let request_timeout = self.request_timeout();
-		let max_retries = self.max_http_retries();
+		let mut url_buf = StackStr::<128>::new();
+		url_buf.push_str(self.api_base_url(api_version));
+		url_buf.push_str(path);
+		let url = url_buf.as_str();
+
 		let mut retries = 0u32;
 		let mut backoff = self.initial_retry_backoff();
 		let mut refreshed_token = false;
 
 		loop {
-			let auth = self.snapshot_auth();
-			if !auth.use_oauth && !auth.use_session_id {
-				return Err(TidalError::Authentication(
-					"Session is not valid. Please login first.".to_string(),
-				));
-			}
+			let snapshot = self.snapshot_request_context()?;
+			let request_timeout = snapshot.request_timeout;
+			let max_retries = snapshot.max_retries;
 
-			let attempted_access_token = auth.access_token.clone();
 			let request_fut = self.send_request_inner(
 				method.clone(),
-				&url,
+				url,
 				api_version,
-				&auth,
+				&snapshot,
 				query,
 				form,
-				json.clone(),
-				request_timeout,
+				json,
 			);
 
 			match tokio::time::timeout(request_timeout, request_fut).await {
@@ -577,10 +845,11 @@ impl Session {
 					let status = res.status();
 
 					if status == reqwest::StatusCode::UNAUTHORIZED
-						&& auth.use_oauth && !refreshed_token
+						&& snapshot.auth.is_oauth()
+						&& !refreshed_token
 					{
 						refreshed_token = true;
-						self.refresh_access_token_for_failed(attempted_access_token.as_deref())
+						self.refresh_access_token_for_failed(snapshot.auth.oauth_token_str())
 							.await?;
 						continue;
 					}
@@ -629,12 +898,12 @@ impl Session {
 						return Err(TidalError::ApiError(status.as_u16(), text));
 					}
 
-					let text = res.text().await?;
-					if text.is_empty() && std::any::type_name::<T>() == "()" {
-						return serde_json::from_str("null").map_err(Into::into);
+					let body = res.bytes().await?;
+					if body.is_empty() && std::any::type_name::<T>() == "()" {
+						return serde_json::from_slice(b"null").map_err(Into::into);
 					}
 
-					return serde_json::from_str(&text).map_err(Into::into);
+					return serde_json::from_slice(&body).map_err(Into::into);
 				}
 				Ok(Err(TidalError::Http(err))) if err.is_timeout() => {
 					if retries < max_retries {
@@ -708,20 +977,24 @@ impl Session {
 	}
 
 	async fn refresh_access_token_inner(&self) -> Result<TokenResponse, TidalError> {
-		let refresh_token = {
+		let (refresh_token, request_timeout) = {
 			let opts = self.options.read().unwrap_or_else(|e| e.into_inner());
-			match &opts.refresh_token {
+			let refresh = match &opts.refresh_token {
 				Some(t) => t.clone(),
 				None => {
 					return Err(TidalError::Authentication(
 						"No refresh token available".to_string(),
 					));
 				}
-			}
+			};
+			let timeout = opts
+				.request_timeout
+				.filter(|d| !d.is_zero())
+				.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
+			(refresh, timeout)
 		};
 		let client_id = self.resolve_client_id()?;
 		let client_secret = self.resolve_client_secret()?;
-		let request_timeout = self.request_timeout();
 
 		let form = [
 			("client_id", client_id.as_str()),
@@ -730,10 +1003,14 @@ impl Session {
 			("grant_type", "refresh_token"),
 		];
 
+		let mut url_buf = StackStr::<128>::new();
+		url_buf.push_str(self.auth_base_url());
+		url_buf.push_str("/token");
+
 		let response = tokio::time::timeout(
 			request_timeout,
-			self.client
-				.post(format!("{}/token", self.auth_base_url()))
+			http_client_ref()
+				.post(url_buf.as_str())
 				.timeout(request_timeout.saturating_add(Duration::from_secs(1)))
 				.form(&form)
 				.send(),
@@ -752,7 +1029,7 @@ impl Session {
 		})?;
 
 		let status = response.status();
-		let text = tokio::time::timeout(request_timeout, response.text())
+		let body = tokio::time::timeout(request_timeout, response.bytes())
 			.await
 			.map_err(|_| {
 				tracing::warn!("OAuth token refresh body read timed out; preserving stored tokens");
@@ -767,6 +1044,7 @@ impl Session {
 			})?;
 
 		if !status.is_success() {
+			let text = String::from_utf8_lossy(&body).into_owned();
 			if status == reqwest::StatusCode::BAD_REQUEST
 				|| status == reqwest::StatusCode::UNAUTHORIZED
 			{
@@ -774,11 +1052,7 @@ impl Session {
 					status = status.as_u16(),
 					"OAuth refresh rejected definitively; clearing stored session tokens"
 				);
-				let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
-				opts.access_token = None;
-				opts.refresh_token = None;
-				opts.token_expiry = None;
-				opts.session_id = None;
+				self.clear_tokens();
 				return Err(TidalError::Authentication(format!(
 					"Failed to refresh token: {}",
 					text
@@ -795,39 +1069,37 @@ impl Session {
 			return Err(TidalError::ApiError(status.as_u16(), text));
 		}
 
-		let token_resp: TokenResponse = serde_json::from_str(&text)?;
+		let token_resp: TokenResponse = serde_json::from_slice(&body)?;
 		let now = Utc::now().timestamp() as u64;
+		let new_expiry = now + token_resp.expires_in;
 
-		{
+		let pending_update = {
 			let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
+			let mut cache = self.header_cache.write().unwrap_or_else(|e| e.into_inner());
+			let _ = cache.get_or_update_bearer(&token_resp.access_token);
 			opts.access_token = Some(token_resp.access_token.clone());
 
 			if let Some(ref new_refresh) = token_resp.refresh_token {
 				opts.refresh_token = Some(new_refresh.clone());
 			}
 
-			opts.token_expiry = Some(now + token_resp.expires_in);
-		}
+			opts.token_expiry = Some(new_expiry);
 
-		if let Some(user_id) = self.user_id
+			match (self.user_id, &self.token_update_tx) {
+				(Some(user_id), Some(_)) => Some(TokenUpdate {
+					user_id,
+					access_token: token_resp.access_token.clone(),
+					refresh_token: opts.refresh_token.clone(),
+					token_expiry: Some(new_expiry),
+				}),
+				_ => None,
+			}
+		};
+
+		if let Some(update) = pending_update
 			&& let Some(tx) = &self.token_update_tx
 		{
-			let (access_token, refresh_token, token_expiry) = {
-				let opts = self.options.read().unwrap_or_else(|e| e.into_inner());
-				(
-					opts.access_token.clone().unwrap_or_default(),
-					opts.refresh_token.clone(),
-					opts.token_expiry,
-				)
-			};
-			let _ = tx
-				.send(TokenUpdate {
-					user_id,
-					access_token,
-					refresh_token,
-					token_expiry,
-				})
-				.await;
+			let _ = tx.send(update).await;
 		}
 
 		Ok(token_resp)
@@ -846,10 +1118,14 @@ impl Session {
 			("scope", "r_usr w_usr"),
 		];
 
+		let mut url_buf = StackStr::<128>::new();
+		url_buf.push_str(self.auth_base_url());
+		url_buf.push_str("/token");
+
 		let response = tokio::time::timeout(
 			request_timeout,
-			self.client
-				.post(format!("{}/token", self.auth_base_url()))
+			http_client_ref()
+				.post(url_buf.as_str())
 				.timeout(request_timeout.saturating_add(Duration::from_secs(1)))
 				.form(&form)
 				.send(),
@@ -858,9 +1134,10 @@ impl Session {
 		.map_err(|_| TidalError::Unexpected("Device auth poll timed out".into()))??;
 
 		let status = response.status();
-		let text = response.text().await.unwrap_or_default();
+		let body = response.bytes().await.unwrap_or_default();
 
 		if !status.is_success() {
+			let text = String::from_utf8_lossy(&body);
 			if text.contains("authorization_pending") {
 				return Err(TidalError::Authentication("authorization_pending".into()));
 			} else if text.contains("expired_token") {
@@ -868,18 +1145,17 @@ impl Session {
 			} else if text.contains("access_denied") {
 				return Err(TidalError::Authentication("access_denied".into()));
 			}
-			return Err(TidalError::Authentication(text));
+			return Err(TidalError::Authentication(text.into_owned()));
 		}
 
-		let token_resp: TokenResponse = serde_json::from_str(&text)?;
+		let token_resp: TokenResponse = serde_json::from_slice(&body)?;
 		let now = Utc::now().timestamp() as u64;
 
-		{
-			let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
-			opts.access_token = Some(token_resp.access_token.clone());
-			opts.refresh_token = token_resp.refresh_token.clone();
-			opts.token_expiry = Some(now + token_resp.expires_in);
-		}
+		self.update_tokens(
+			token_resp.access_token.clone(),
+			token_resp.refresh_token.clone(),
+			Some(now + token_resp.expires_in),
+		);
 
 		if let Some(user_val) = &token_resp.user
 			&& let Some(id) = user_val.get("userId").and_then(|v| v.as_i64())
@@ -890,12 +1166,12 @@ impl Session {
 		Ok(token_resp)
 	}
 
-	async fn resolve_device_metadata(&self, claims: &TokenClaims) -> DeviceMetadata {
+	async fn resolve_device_metadata(&self, claims: &TokenClaims) -> Arc<DeviceMetadata> {
 		let Some(user_id) = self
 			.user_id
 			.or_else(|| claims.uid.and_then(|u| i64::try_from(u).ok()))
 		else {
-			return DeviceMetadata::default();
+			return Arc::clone(&DEFAULT_DEVICE_METADATA);
 		};
 
 		let cache_key = (user_id, claims.cid);
@@ -903,31 +1179,48 @@ impl Session {
 			return cached.metadata;
 		}
 
-		let path = format!("/users/{user_id}/clients");
+		let mut path_buf = StackStr::<64>::new();
+		path_buf.push_str("/users/");
+		path_buf.push_i64(user_id);
+		path_buf.push_str("/clients");
+
 		let entry = match self
-			.request::<ClientsResponse>(Method::GET, &path, None, None, ApiVersion::V1)
+			.request::<ClientsResponse>(Method::GET, path_buf.as_str(), None, None, ApiVersion::V1)
 			.await
 		{
 			Ok(resp) => CachedDeviceMetadata {
-				metadata: event_batch::device_metadata_from_clients(&resp.into_vec(), claims.cid),
+				metadata: Arc::new(event_batch::device_metadata_from_clients(
+					resp.as_slice(),
+					claims.cid,
+				)),
 				from_api: true,
 			},
 			Err(_) => CachedDeviceMetadata {
-				metadata: DeviceMetadata::default(),
+				metadata: Arc::clone(&DEFAULT_DEVICE_METADATA),
 				from_api: false,
 			},
 		};
 
-		let metadata = entry.metadata.clone();
+		let metadata = Arc::clone(&entry.metadata);
 		DEVICE_METADATA_CACHE.insert(cache_key, entry).await;
 		metadata
 	}
 
-	fn current_access_token(&self) -> Result<String, TidalError> {
+	fn current_oauth_bearer(&self) -> Result<HeaderValue, TidalError> {
 		let opts = self.options.read().unwrap_or_else(|e| e.into_inner());
-		opts.access_token.clone().ok_or_else(|| {
+		let tok = opts.access_token.as_deref().ok_or_else(|| {
 			TidalError::Authentication("OAuth token required for event batch.".to_string())
-		})
+		})?;
+		{
+			let cache = self.header_cache.read().unwrap_or_else(|e| e.into_inner());
+			if cache.access_token_src.as_deref() == Some(tok)
+				&& let Some(ref val) = cache.bearer_val
+			{
+				return Ok(val.clone());
+			}
+		}
+		let mut cache = self.header_cache.write().unwrap_or_else(|e| e.into_inner());
+		cache.get_or_update_bearer(tok)
 	}
 
 	pub async fn send_event_batch(&self, events: &[PlaybackEvent]) -> Result<(), TidalError> {
@@ -937,33 +1230,50 @@ impl Session {
 
 		let client_id = self.resolve_client_id()?;
 		let request_timeout = self.request_timeout();
-		let mut last_device = DeviceMetadata::default();
+		let mut last_device: Option<Arc<DeviceMetadata>> = None;
 		let mut last_status = 0u16;
 		let result: Result<(), TidalError> = async {
-			let mut access_token = self.current_access_token()?;
-			let mut claims = event_batch::extract_token_claims(&access_token);
+			let mut bearer = self.current_oauth_bearer()?;
+			let access_token = bearer
+				.to_str()
+				.ok()
+				.and_then(|s| s.strip_prefix("Bearer "))
+				.ok_or_else(|| {
+					TidalError::Authentication("OAuth token required for event batch.".to_string())
+				})?;
+			let mut claims = event_batch::extract_token_claims(access_token);
 			let mut device = self.resolve_device_metadata(&claims).await;
-			last_device = device.clone();
+			last_device = Some(Arc::clone(&device));
 
 			for chunk in events.chunks(MAX_EVENTS_PER_BATCH) {
 				let mut refreshed = false;
 				loop {
-					let form = event_batch::build_batch_form(
+					let token_str = bearer
+						.to_str()
+						.ok()
+						.and_then(|s| s.strip_prefix("Bearer "))
+						.ok_or_else(|| {
+							TidalError::Authentication(
+								"OAuth token required for event batch.".to_string(),
+							)
+						})?;
+					let batch = event_batch::build_batch_form(
 						chunk,
 						&client_id,
-						&access_token,
+						token_str,
 						&claims,
 						Utc::now().timestamp_millis(),
-						&device,
+						device.as_ref(),
 					);
+					let form_pairs = batch.as_pairs();
 
 					let response = tokio::time::timeout(
 						request_timeout,
-						self.client
+						http_client_ref()
 							.post(self.event_batch_url())
 							.timeout(request_timeout.saturating_add(Duration::from_secs(1)))
-							.header("Authorization", format!("Bearer {access_token}"))
-							.form(&form)
+							.header(AUTHORIZATION, bearer.clone())
+							.form(&form_pairs)
 							.send(),
 					)
 					.await
@@ -980,12 +1290,18 @@ impl Session {
 					{
 						if !refreshed {
 							refreshed = true;
-							self.refresh_access_token_for_failed(Some(&access_token))
-								.await?;
-							access_token = self.current_access_token()?;
-							claims = event_batch::extract_token_claims(&access_token);
+							let failed_tok =
+								bearer.to_str().ok().and_then(|s| s.strip_prefix("Bearer "));
+							self.refresh_access_token_for_failed(failed_tok).await?;
+							bearer = self.current_oauth_bearer()?;
+							let fresh_tok = bearer
+								.to_str()
+								.ok()
+								.and_then(|s| s.strip_prefix("Bearer "))
+								.unwrap_or("");
+							claims = event_batch::extract_token_claims(fresh_tok);
 							device = self.resolve_device_metadata(&claims).await;
-							last_device = device.clone();
+							last_device = Some(Arc::clone(&device));
 							continue;
 						}
 						return Err(TidalError::Authentication(format!(
@@ -1005,13 +1321,17 @@ impl Session {
 		}
 		.await;
 
+		let log_device = last_device
+			.as_deref()
+			.unwrap_or(DEFAULT_DEVICE_METADATA.as_ref());
+
 		match &result {
 			Ok(()) => {
 				tracing::debug!(
 					count = events.len(),
 					status = last_status,
-					device_model = %last_device.model,
-					device_vendor = %last_device.vendor,
+					device_model = %log_device.model,
+					device_vendor = %log_device.vendor,
 					"Tidal event batch succeeded"
 				);
 			}
@@ -1019,8 +1339,8 @@ impl Session {
 				tracing::warn!(
 					count = events.len(),
 					status = last_status,
-					device_model = %last_device.model,
-					device_vendor = %last_device.vendor,
+					device_model = %log_device.model,
+					device_vendor = %log_device.vendor,
 					%error,
 					"Tidal event batch failed"
 				);
@@ -1588,5 +1908,126 @@ mod tests {
 			started.elapsed()
 		);
 		assert_eq!(rl_attempts.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
+	async fn test_header_cache_reuses_and_tracks_direct_option_mutations() {
+		let seen = Arc::new(std::sync::Mutex::new(Vec::<MockRequest>::new()));
+		let seen_srv = Arc::clone(&seen);
+		let server = MockServer::start(move |req: MockRequest| {
+			let seen = Arc::clone(&seen_srv);
+			async move {
+				seen.lock().unwrap().push(req);
+				MockResponse::json(200, r#"{"ok":true}"#)
+			}
+		})
+		.await;
+
+		let session = Session::new(
+			SessionOptions {
+				country_code: Some("US".to_string()),
+				access_token: Some("tok_1".to_string()),
+				credentials: Some(test_credentials()),
+				request_timeout: Some(Duration::from_secs(2)),
+				..Default::default()
+			},
+			None,
+		)
+		.with_test_endpoints(server.base_url.clone(), server.base_url.clone());
+
+		let _: serde_json::Value = session
+			.request(
+				Method::GET,
+				"/tracks/1",
+				Some(&[("limit", "10")]),
+				None,
+				ApiVersion::V1,
+			)
+			.await
+			.expect("first request");
+		let _: serde_json::Value = session
+			.request(Method::GET, "/tracks/2", None, None, ApiVersion::V1)
+			.await
+			.expect("second request using cached headers");
+
+		// Mutate options directly via pub field and confirm header cache refreshes immediately.
+		{
+			let mut opts = session.options.write().unwrap();
+			opts.access_token = Some("tok_2".to_string());
+			opts.country_code = Some("DE".to_string());
+		}
+		let _: serde_json::Value = session
+			.request(Method::GET, "/tracks/3", None, None, ApiVersion::V1)
+			.await
+			.expect("third request after direct mutation");
+
+		{
+			let recorded = seen.lock().unwrap();
+			assert_eq!(recorded.len(), 3);
+			assert_eq!(
+				recorded[0].headers.get("authorization").map(String::as_str),
+				Some("Bearer tok_1")
+			);
+			assert_eq!(
+				recorded[0].headers.get("x-tidal-token").map(String::as_str),
+				Some("test-api-token")
+			);
+			assert!(recorded[0].path.contains("countryCode=US"));
+			assert!(recorded[0].path.contains("deviceType=DESKTOP"));
+			assert!(recorded[0].path.contains("limit=10"));
+			assert_eq!(
+				recorded[1].headers.get("authorization").map(String::as_str),
+				Some("Bearer tok_1")
+			);
+			assert_eq!(
+				recorded[2].headers.get("authorization").map(String::as_str),
+				Some("Bearer tok_2")
+			);
+			assert!(recorded[2].path.contains("countryCode=DE"));
+		}
+
+		session.clear_tokens();
+		let err = session
+			.request::<serde_json::Value>(Method::GET, "/tracks/4", None, None, ApiVersion::V1)
+			.await
+			.expect_err("cleared session must reject requests");
+		assert!(matches!(err, TidalError::Authentication(_)));
+	}
+
+	#[tokio::test]
+	async fn test_device_authorization_direct_deserialization_and_defaults() {
+		let server = MockServer::start(move |req: MockRequest| async move {
+			assert_eq!(req.path, "/device_authorization");
+			assert_eq!(req.method, "POST");
+			MockResponse::json(
+				200,
+				r#"{"deviceCode":"dev-1","userCode":"ABCD-EFGH","verificationUri":"https://link.tidal.com","verificationUriComplete":"https://link.tidal.com/ABCD-EFGH"}"#,
+			)
+		})
+		.await;
+
+		let session = Session::new(
+			SessionOptions {
+				credentials: Some(test_credentials()),
+				request_timeout: Some(Duration::from_secs(2)),
+				..Default::default()
+			},
+			None,
+		)
+		.with_test_endpoints(server.base_url.clone(), server.base_url.clone());
+
+		let resp = session
+			.device_authorization()
+			.await
+			.expect("device authorization");
+		assert_eq!(resp.device_code, "dev-1");
+		assert_eq!(resp.user_code, "ABCD-EFGH");
+		assert_eq!(resp.verification_uri, "https://link.tidal.com");
+		assert_eq!(
+			resp.verification_uri_complete,
+			"https://link.tidal.com/ABCD-EFGH"
+		);
+		assert_eq!(resp.expires_in, 300);
+		assert_eq!(resp.interval, 5);
 	}
 }

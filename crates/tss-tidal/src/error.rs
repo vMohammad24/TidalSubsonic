@@ -46,9 +46,14 @@ impl ResponseError for TidalError {
 	}
 
 	fn error_response(&self) -> HttpResponse {
-		HttpResponse::build(self.status_code()).json(serde_json::json!({
-			"error": self.to_string()
-		}))
+		#[derive(serde::Serialize)]
+		struct ErrorBody {
+			error: String,
+		}
+
+		HttpResponse::build(self.status_code()).json(ErrorBody {
+			error: self.to_string(),
+		})
 	}
 }
 

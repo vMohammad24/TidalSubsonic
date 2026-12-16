@@ -1,9 +1,10 @@
+use crate::stack_buf::IntBuf;
 use base64::Engine;
 use moka::Expiry;
 use moka::future::Cache;
-use serde::Deserialize;
-use serde_json::{Value, json};
-use std::sync::LazyLock;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const EVENT_BATCH_URL: &str = "https://ec.tidal.com/api/event-batch";
@@ -17,7 +18,7 @@ const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CachedDeviceMetadata {
-	pub metadata: DeviceMetadata,
+	pub metadata: Arc<DeviceMetadata>,
 	pub from_api: bool,
 }
 
@@ -46,17 +47,20 @@ pub(crate) static DEVICE_METADATA_CACHE: LazyLock<Cache<(i64, Option<u64>), Cach
 			.build()
 	});
 
+pub(crate) static DEFAULT_DEVICE_METADATA: LazyLock<Arc<DeviceMetadata>> =
+	LazyLock::new(|| Arc::new(DeviceMetadata::default()));
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeviceMetadata {
-	pub model: String,
-	pub vendor: String,
+	pub model: Cow<'static, str>,
+	pub vendor: &'static str,
 }
 
 impl Default for DeviceMetadata {
 	fn default() -> Self {
 		Self {
-			model: FALLBACK_DEVICE_MODEL.to_string(),
-			vendor: FALLBACK_DEVICE_VENDOR.to_string(),
+			model: Cow::Borrowed(FALLBACK_DEVICE_MODEL),
+			vendor: FALLBACK_DEVICE_VENDOR,
 		}
 	}
 }
@@ -69,7 +73,7 @@ pub(crate) enum ClientsResponse {
 }
 
 impl ClientsResponse {
-	pub(crate) fn into_vec(self) -> Vec<UserClient> {
+	pub(crate) fn as_slice(&self) -> &[UserClient] {
 		match self {
 			Self::Items { items } => items,
 			Self::List(list) => list,
@@ -85,31 +89,61 @@ pub(crate) struct UserClient {
 	pub last_login: Option<String>,
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+	value
+		.get(..prefix.len())
+		.is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 fn android_vendor(model: &str) -> Option<&'static str> {
-	let lower = model.to_ascii_lowercase();
-	match lower.as_str() {
-		s if s.starts_with("pixel") || s.starts_with("google") => Some("Google"),
-		s if s.starts_with("sm-") || s.starts_with("samsung") || s.starts_with("galaxy") => {
-			Some("samsung")
-		}
-		s if s.starts_with("oneplus") => Some("OnePlus"),
-		s if s.starts_with("xiaomi") || s.starts_with("redmi") || s.starts_with("poco") => {
-			Some("Xiaomi")
-		}
-		s if s.starts_with("motorola") || s.starts_with("moto") => Some("motorola"),
-		s if s.starts_with("nothing") => Some("Nothing"),
-		s if s.starts_with("sony") || s.starts_with("xperia") => Some("Sony"),
-		s if s.starts_with("asus") || s.starts_with("rog phone") || s.starts_with("zenfone") => {
-			Some("asus")
-		}
-		s if s.starts_with("oppo") => Some("OPPO"),
-		s if s.starts_with("vivo") => Some("vivo"),
-		s if s.starts_with("huawei") => Some("HUAWEI"),
-		s if s.starts_with("honor") => Some("HONOR"),
-		s if s.starts_with("realme") => Some("realme"),
-		s if s.starts_with("nokia") => Some("HMD Global"),
-		s if s.starts_with("fairphone") => Some("Fairphone"),
-		_ => None,
+	if starts_with_ignore_ascii_case(model, "pixel")
+		|| starts_with_ignore_ascii_case(model, "google")
+	{
+		Some("Google")
+	} else if starts_with_ignore_ascii_case(model, "sm-")
+		|| starts_with_ignore_ascii_case(model, "samsung")
+		|| starts_with_ignore_ascii_case(model, "galaxy")
+	{
+		Some("samsung")
+	} else if starts_with_ignore_ascii_case(model, "oneplus") {
+		Some("OnePlus")
+	} else if starts_with_ignore_ascii_case(model, "xiaomi")
+		|| starts_with_ignore_ascii_case(model, "redmi")
+		|| starts_with_ignore_ascii_case(model, "poco")
+	{
+		Some("Xiaomi")
+	} else if starts_with_ignore_ascii_case(model, "motorola")
+		|| starts_with_ignore_ascii_case(model, "moto")
+	{
+		Some("motorola")
+	} else if starts_with_ignore_ascii_case(model, "nothing") {
+		Some("Nothing")
+	} else if starts_with_ignore_ascii_case(model, "sony")
+		|| starts_with_ignore_ascii_case(model, "xperia")
+	{
+		Some("Sony")
+	} else if starts_with_ignore_ascii_case(model, "asus")
+		|| starts_with_ignore_ascii_case(model, "rog phone")
+		|| starts_with_ignore_ascii_case(model, "zenfone")
+	{
+		Some("asus")
+	} else if starts_with_ignore_ascii_case(model, "oppo") {
+		Some("OPPO")
+	} else if starts_with_ignore_ascii_case(model, "vivo") {
+		Some("vivo")
+	} else if starts_with_ignore_ascii_case(model, "huawei") {
+		Some("HUAWEI")
+	} else if starts_with_ignore_ascii_case(model, "honor") {
+		Some("HONOR")
+	} else if starts_with_ignore_ascii_case(model, "realme") {
+		Some("realme")
+	} else if starts_with_ignore_ascii_case(model, "nokia") {
+		Some("HMD Global")
+	} else if starts_with_ignore_ascii_case(model, "fairphone") {
+		Some("Fairphone")
+	} else {
+		None
 	}
 }
 
@@ -117,38 +151,38 @@ pub(crate) fn device_metadata_from_clients(
 	clients: &[UserClient],
 	client_id: Option<u64>,
 ) -> DeviceMetadata {
-	let is_android = |c: &&UserClient| {
-		c.name
-			.as_deref()
-			.map(str::trim)
-			.and_then(android_vendor)
-			.is_some()
-	};
+	let mut best_fallback: Option<(&UserClient, &str, &'static str)> = None;
 
-	let picked = client_id
-		.and_then(|cid| {
-			clients
-				.iter()
-				.filter(is_android)
-				.find(|c| c.id == Some(cid))
-		})
-		.or_else(|| {
-			clients
-				.iter()
-				.filter(is_android)
-				.max_by(|a, b| a.last_login.as_deref().cmp(&b.last_login.as_deref()))
-		});
+	for client in clients {
+		let Some(model) = client.name.as_deref().map(str::trim) else {
+			continue;
+		};
+		let Some(vendor) = android_vendor(model) else {
+			continue;
+		};
 
-	let Some(model) = picked.and_then(|c| c.name.as_deref()).map(str::trim) else {
-		return DeviceMetadata::default();
-	};
-	let Some(vendor) = android_vendor(model) else {
-		return DeviceMetadata::default();
-	};
+		if client_id.is_some() && client.id == client_id {
+			return DeviceMetadata {
+				vendor,
+				model: Cow::Owned(model.to_string()),
+			};
+		}
 
-	DeviceMetadata {
-		vendor: vendor.to_string(),
-		model: model.to_string(),
+		let replace = match best_fallback {
+			None => true,
+			Some((prev, _, _)) => client.last_login.as_deref() > prev.last_login.as_deref(),
+		};
+		if replace {
+			best_fallback = Some((client, model, vendor));
+		}
+	}
+
+	match best_fallback {
+		Some((_, model, vendor)) => DeviceMetadata {
+			vendor,
+			model: Cow::Owned(model.to_string()),
+		},
+		None => DeviceMetadata::default(),
 	}
 }
 
@@ -170,12 +204,12 @@ pub(crate) struct TokenClaims {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ClaimU64 {
+enum ClaimU64<'a> {
 	Num(u64),
-	Str(String),
+	Str(Cow<'a, str>),
 }
 
-impl ClaimU64 {
+impl ClaimU64<'_> {
 	fn into_u64(self) -> Option<u64> {
 		match self {
 			Self::Num(n) => Some(n),
@@ -185,9 +219,11 @@ impl ClaimU64 {
 }
 
 #[derive(Deserialize)]
-struct RawJwtClaims {
-	uid: Option<ClaimU64>,
-	cid: Option<ClaimU64>,
+struct RawJwtClaims<'a> {
+	#[serde(borrow)]
+	uid: Option<ClaimU64<'a>>,
+	#[serde(borrow)]
+	cid: Option<ClaimU64<'a>>,
 	sid: Option<String>,
 }
 
@@ -196,14 +232,39 @@ pub(crate) fn extract_token_claims(access_token: &str) -> TokenClaims {
 		tracing::debug!("Event batch access token missing JWT payload segment");
 		return TokenClaims::default();
 	};
-	let Ok(payload_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD
-		.decode(payload_b64)
-		.or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
-	else {
-		tracing::debug!("Failed to base64-decode event batch JWT payload");
-		return TokenClaims::default();
+
+	const STACK_DECODE_CAP: usize = 1024;
+	let mut stack_buf = [0u8; STACK_DECODE_CAP];
+	let heap_buf: Vec<u8>;
+
+	let payload_slice: &[u8] = if base64::decoded_len_estimate(payload_b64.len())
+		<= STACK_DECODE_CAP
+	{
+		let decoded_len = base64::engine::general_purpose::URL_SAFE_NO_PAD
+			.decode_slice(payload_b64, &mut stack_buf)
+			.or_else(|_| {
+				base64::engine::general_purpose::URL_SAFE.decode_slice(payload_b64, &mut stack_buf)
+			});
+		match decoded_len {
+			Ok(len) => &stack_buf[..len],
+			Err(_) => {
+				tracing::debug!("Failed to base64-decode event batch JWT payload");
+				return TokenClaims::default();
+			}
+		}
+	} else {
+		let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+			.decode(payload_b64)
+			.or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+		else {
+			tracing::debug!("Failed to base64-decode event batch JWT payload");
+			return TokenClaims::default();
+		};
+		heap_buf = bytes;
+		&heap_buf
 	};
-	let Ok(raw) = serde_json::from_slice::<RawJwtClaims>(&payload_bytes) else {
+
+	let Ok(raw) = serde_json::from_slice::<RawJwtClaims<'_>>(payload_slice) else {
 		tracing::debug!("Failed to parse event batch JWT payload as JSON");
 		return TokenClaims::default();
 	};
@@ -215,6 +276,220 @@ pub(crate) fn extract_token_claims(access_token: &str) -> TokenClaims {
 	}
 }
 
+#[derive(Serialize)]
+struct BatchHeaders<'a> {
+	#[serde(rename = "client-id")]
+	client_id: &'a str,
+	#[serde(rename = "app-version")]
+	app_version: &'static str,
+	#[serde(rename = "os-name")]
+	os_name: &'static str,
+	#[serde(rename = "os-version")]
+	os_version: &'static str,
+	#[serde(rename = "device-model")]
+	device_model: &'a str,
+	#[serde(rename = "device-vendor")]
+	device_vendor: &'static str,
+	#[serde(rename = "consent-category")]
+	consent_category: &'static str,
+	#[serde(rename = "requested-sent-timestamp")]
+	requested_sent_timestamp: &'a str,
+	authorization: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum BatchUserId {
+	Uid(u64),
+	Missing(i8),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchEventUser<'a> {
+	id: BatchUserId,
+	client_id: Option<u64>,
+	session_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchEventClient<'a> {
+	token: &'a str,
+	device_type: &'static str,
+	version: &'static str,
+	platform: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchEventPayload<'a> {
+	playback_session_id: &'a str,
+	is_post_paywall: bool,
+	product_type: &'static str,
+	requested_product_id: &'a str,
+	actual_product_id: &'a str,
+	actual_asset_presentation: &'static str,
+	actual_audio_mode: &'a str,
+	actual_quality: &'a str,
+	start_timestamp: i64,
+	end_timestamp: i64,
+	start_asset_position: f64,
+	end_asset_position: f64,
+	actions: [(); 0],
+	source_type: &'static str,
+	source_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct BatchEventBody<'a> {
+	group: &'static str,
+	version: u8,
+	ts: i64,
+	uuid: &'a str,
+	user: BatchEventUser<'a>,
+	client: BatchEventClient<'a>,
+	payload: BatchEventPayload<'a>,
+}
+
+macro_rules! entry_key_set {
+	($n:literal) => {
+		[
+			concat!("SendMessageBatchRequestEntry.", $n, ".Id"),
+			concat!("SendMessageBatchRequestEntry.", $n, ".MessageBody"),
+			concat!(
+				"SendMessageBatchRequestEntry.",
+				$n,
+				".MessageAttribute.1.Name"
+			),
+			concat!(
+				"SendMessageBatchRequestEntry.",
+				$n,
+				".MessageAttribute.1.Value.StringValue"
+			),
+			concat!(
+				"SendMessageBatchRequestEntry.",
+				$n,
+				".MessageAttribute.1.Value.DataType"
+			),
+			concat!(
+				"SendMessageBatchRequestEntry.",
+				$n,
+				".MessageAttribute.2.Name"
+			),
+			concat!(
+				"SendMessageBatchRequestEntry.",
+				$n,
+				".MessageAttribute.2.Value.StringValue"
+			),
+			concat!(
+				"SendMessageBatchRequestEntry.",
+				$n,
+				".MessageAttribute.2.Value.DataType"
+			),
+		]
+	};
+}
+
+const STATIC_ENTRY_KEYS: [[&str; 8]; MAX_EVENTS_PER_BATCH] = [
+	entry_key_set!(1),
+	entry_key_set!(2),
+	entry_key_set!(3),
+	entry_key_set!(4),
+	entry_key_set!(5),
+	entry_key_set!(6),
+	entry_key_set!(7),
+	entry_key_set!(8),
+	entry_key_set!(9),
+	entry_key_set!(10),
+];
+
+struct BatchFormEntry {
+	id: [u8; 36],
+	body_json: String,
+}
+
+pub(crate) struct BatchForm {
+	headers_json: String,
+	entries: Vec<BatchFormEntry>,
+}
+
+impl BatchForm {
+	pub(crate) fn as_pairs(&self) -> Vec<(Cow<'static, str>, Cow<'_, str>)> {
+		let mut pairs = Vec::with_capacity(self.entries.len() * 8);
+		for (idx, entry) in self.entries.iter().enumerate() {
+			let id_str = std::str::from_utf8(&entry.id).unwrap_or("");
+			if let Some(keys) = STATIC_ENTRY_KEYS.get(idx) {
+				pairs.extend([
+					(Cow::Borrowed(keys[0]), Cow::Borrowed(id_str)),
+					(
+						Cow::Borrowed(keys[1]),
+						Cow::Borrowed(entry.body_json.as_str()),
+					),
+					(Cow::Borrowed(keys[2]), Cow::Borrowed("Name")),
+					(Cow::Borrowed(keys[3]), Cow::Borrowed("playback_session")),
+					(Cow::Borrowed(keys[4]), Cow::Borrowed("String")),
+					(Cow::Borrowed(keys[5]), Cow::Borrowed("Headers")),
+					(
+						Cow::Borrowed(keys[6]),
+						Cow::Borrowed(self.headers_json.as_str()),
+					),
+					(Cow::Borrowed(keys[7]), Cow::Borrowed("String")),
+				]);
+			} else {
+				let n = idx + 1;
+				pairs.extend([
+					(
+						Cow::Owned(format!("SendMessageBatchRequestEntry.{n}.Id")),
+						Cow::Borrowed(id_str),
+					),
+					(
+						Cow::Owned(format!("SendMessageBatchRequestEntry.{n}.MessageBody")),
+						Cow::Borrowed(entry.body_json.as_str()),
+					),
+					(
+						Cow::Owned(format!(
+							"SendMessageBatchRequestEntry.{n}.MessageAttribute.1.Name"
+						)),
+						Cow::Borrowed("Name"),
+					),
+					(
+						Cow::Owned(format!(
+							"SendMessageBatchRequestEntry.{n}.MessageAttribute.1.Value.StringValue"
+						)),
+						Cow::Borrowed("playback_session"),
+					),
+					(
+						Cow::Owned(format!(
+							"SendMessageBatchRequestEntry.{n}.MessageAttribute.1.Value.DataType"
+						)),
+						Cow::Borrowed("String"),
+					),
+					(
+						Cow::Owned(format!(
+							"SendMessageBatchRequestEntry.{n}.MessageAttribute.2.Name"
+						)),
+						Cow::Borrowed("Headers"),
+					),
+					(
+						Cow::Owned(format!(
+							"SendMessageBatchRequestEntry.{n}.MessageAttribute.2.Value.StringValue"
+						)),
+						Cow::Borrowed(self.headers_json.as_str()),
+					),
+					(
+						Cow::Owned(format!(
+							"SendMessageBatchRequestEntry.{n}.MessageAttribute.2.Value.DataType"
+						)),
+						Cow::Borrowed("String"),
+					),
+				]);
+			}
+		}
+		pairs
+	}
+}
+
 pub(crate) fn build_batch_form(
 	events: &[PlaybackEvent],
 	oauth_client_id: &str,
@@ -222,110 +497,101 @@ pub(crate) fn build_batch_form(
 	claims: &TokenClaims,
 	now_ms: i64,
 	device: &DeviceMetadata,
-) -> Vec<(String, String)> {
-	let user_id = claims.uid.map(Value::from).unwrap_or_else(|| json!(-1));
-	let session_id = claims.sid.as_deref().unwrap_or("");
-	let client_token = claims.cid.map(|c| c.to_string()).unwrap_or_default();
-	let headers_json = json!({
-		"client-id": oauth_client_id,
-		"app-version": APP_VERSION,
-		"os-name": "Android",
-		"os-version": ANDROID_API_LEVEL,
-		"device-model": device.model,
-		"device-vendor": device.vendor,
-		"consent-category": "NECESSARY",
-		"requested-sent-timestamp": now_ms.to_string(),
-		"authorization": access_token,
-	})
-	.to_string();
+) -> BatchForm {
+	let mut ts_buf = IntBuf::new();
+	let now_ms_str = ts_buf.format_i64(now_ms);
+	let headers = BatchHeaders {
+		client_id: oauth_client_id,
+		app_version: APP_VERSION,
+		os_name: "Android",
+		os_version: ANDROID_API_LEVEL,
+		device_model: device.model.as_ref(),
+		device_vendor: device.vendor,
+		consent_category: "NECESSARY",
+		requested_sent_timestamp: now_ms_str,
+		authorization: access_token,
+	};
+	let headers_json = serde_json::to_string(&headers).unwrap_or_default();
 
-	let mut form = Vec::with_capacity(events.len() * 8);
-	for (idx, ev) in events.iter().enumerate() {
+	let session_id = claims.sid.as_deref().unwrap_or("");
+	let mut cid_buf = IntBuf::new();
+	let client_token = claims.cid.map_or("", |c| cid_buf.format_u64(c));
+
+	let mut entries = Vec::with_capacity(events.len());
+	let mut track_id_buf = IntBuf::new();
+	let mut event_uuid_buf = uuid::Uuid::encode_buffer();
+	let mut playback_uuid_buf = uuid::Uuid::encode_buffer();
+
+	for ev in events {
 		let duration_secs = ev.duration_secs.max(0);
 		let start_ts_ms = ev.end_ts_ms - duration_secs * 1000;
-		let track_id = ev.track_id.to_string();
-		let body_json = json!({
-			"group": "play_log",
-			"version": 2,
-			"ts": ev.end_ts_ms,
-			"uuid": uuid::Uuid::new_v4().to_string(),
-			"user": {
-				"id": user_id,
-				"clientId": claims.cid,
-				"sessionId": session_id,
-			},
-			"client": {
-				"token": client_token,
-				"deviceType": "mobile",
-				"version": APP_VERSION,
-				"platform": "android",
-			},
-			"payload": {
-				"playbackSessionId": uuid::Uuid::new_v4().to_string(),
-				"isPostPaywall": true,
-				"productType": "TRACK",
-				"requestedProductId": track_id,
-				"actualProductId": track_id,
-				"actualAssetPresentation": "FULL",
-				"actualAudioMode": ev.audio_mode,
-				"actualQuality": ev.quality,
-				"startTimestamp": start_ts_ms,
-				"endTimestamp": ev.end_ts_ms,
-				"startAssetPosition": 0.0,
-				"endAssetPosition": duration_secs as f64,
-				"actions": [],
-				"sourceType": "ITEM",
-				"sourceId": track_id,
-			},
-		})
-		.to_string();
+		let track_id = track_id_buf.format_i64(ev.track_id);
+		let event_uuid = uuid::Uuid::new_v4()
+			.hyphenated()
+			.encode_lower(&mut event_uuid_buf);
+		let playback_uuid = uuid::Uuid::new_v4()
+			.hyphenated()
+			.encode_lower(&mut playback_uuid_buf);
 
-		let entry = idx + 1;
-		form.extend([
-			(
-				format!("SendMessageBatchRequestEntry.{entry}.Id"),
-				uuid::Uuid::new_v4().to_string(),
-			),
-			(
-				format!("SendMessageBatchRequestEntry.{entry}.MessageBody"),
-				body_json,
-			),
-			(
-				format!("SendMessageBatchRequestEntry.{entry}.MessageAttribute.1.Name"),
-				"Name".to_string(),
-			),
-			(
-				format!(
-					"SendMessageBatchRequestEntry.{entry}.MessageAttribute.1.Value.StringValue"
-				),
-				"playback_session".to_string(),
-			),
-			(
-				format!("SendMessageBatchRequestEntry.{entry}.MessageAttribute.1.Value.DataType"),
-				"String".to_string(),
-			),
-			(
-				format!("SendMessageBatchRequestEntry.{entry}.MessageAttribute.2.Name"),
-				"Headers".to_string(),
-			),
-			(
-				format!(
-					"SendMessageBatchRequestEntry.{entry}.MessageAttribute.2.Value.StringValue"
-				),
-				headers_json.clone(),
-			),
-			(
-				format!("SendMessageBatchRequestEntry.{entry}.MessageAttribute.2.Value.DataType"),
-				"String".to_string(),
-			),
-		]);
+		let body = BatchEventBody {
+			group: "play_log",
+			version: 2,
+			ts: ev.end_ts_ms,
+			uuid: event_uuid,
+			user: BatchEventUser {
+				id: claims
+					.uid
+					.map_or(BatchUserId::Missing(-1), BatchUserId::Uid),
+				client_id: claims.cid,
+				session_id,
+			},
+			client: BatchEventClient {
+				token: client_token,
+				device_type: "mobile",
+				version: APP_VERSION,
+				platform: "android",
+			},
+			payload: BatchEventPayload {
+				playback_session_id: playback_uuid,
+				is_post_paywall: true,
+				product_type: "TRACK",
+				requested_product_id: track_id,
+				actual_product_id: track_id,
+				actual_asset_presentation: "FULL",
+				actual_audio_mode: ev.audio_mode.as_str(),
+				actual_quality: ev.quality.as_str(),
+				start_timestamp: start_ts_ms,
+				end_timestamp: ev.end_ts_ms,
+				start_asset_position: 0.0,
+				end_asset_position: duration_secs as f64,
+				actions: [],
+				source_type: "ITEM",
+				source_id: track_id,
+			},
+		};
+		let body_json = serde_json::to_string(&body).unwrap_or_default();
+
+		let mut entry_id = [0u8; 36];
+		let _ = uuid::Uuid::new_v4()
+			.hyphenated()
+			.encode_lower(&mut entry_id);
+
+		entries.push(BatchFormEntry {
+			id: entry_id,
+			body_json,
+		});
 	}
-	form
+
+	BatchForm {
+		headers_json,
+		entries,
+	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use serde_json::Value;
 
 	#[test]
 	fn test_event_batch_form_encoding() {
@@ -341,7 +607,7 @@ mod tests {
 			audio_mode: "STEREO".into(),
 		}];
 
-		let form = build_batch_form(
+		let batch = build_batch_form(
 			&events,
 			"test-oauth-client",
 			&access_token,
@@ -349,13 +615,18 @@ mod tests {
 			1_700_000_186_000,
 			&DeviceMetadata::default(),
 		);
+		let form = batch.as_pairs();
 		assert_eq!(form.len(), 8);
+		assert!(matches!(form[0].0, Cow::Borrowed(_)));
+		assert!(matches!(form[6].1, Cow::Borrowed(_)));
 		assert_eq!(form[1].0, "SendMessageBatchRequestEntry.1.MessageBody");
 		assert_eq!(
 			form[3],
 			(
-				"SendMessageBatchRequestEntry.1.MessageAttribute.1.Value.StringValue".into(),
-				"playback_session".into()
+				Cow::Borrowed(
+					"SendMessageBatchRequestEntry.1.MessageAttribute.1.Value.StringValue"
+				),
+				Cow::Borrowed("playback_session")
 			)
 		);
 
@@ -383,6 +654,38 @@ mod tests {
 		assert_eq!(headers["device-vendor"], "Google");
 		assert_eq!(headers["authorization"], access_token);
 		assert_eq!(headers["requested-sent-timestamp"], "1700000186000");
+	}
+
+	#[test]
+	fn test_event_batch_string_claims_and_missing_uid() {
+		let encoded_claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+			.encode(r#"{"uid":"4242","cid":"777","sid":"sid-str"}"#);
+		let claims = extract_token_claims(&format!("hdr.{encoded_claims}.sig"));
+		assert_eq!(claims.uid, Some(4242));
+		assert_eq!(claims.cid, Some(777));
+		assert_eq!(claims.sid.as_deref(), Some("sid-str"));
+
+		let events = [PlaybackEvent {
+			track_id: 1,
+			duration_secs: 10,
+			end_ts_ms: 10_000,
+			quality: "LOSSLESS".into(),
+			audio_mode: "STEREO".into(),
+		}];
+		let batch = build_batch_form(
+			&events,
+			"cid",
+			"tok",
+			&TokenClaims::default(),
+			10_500,
+			&DeviceMetadata::default(),
+		);
+		let form = batch.as_pairs();
+		let body: Value = serde_json::from_str(&form[1].1).unwrap();
+		assert_eq!(body["user"]["id"], -1);
+		assert!(body["user"]["clientId"].is_null());
+		assert_eq!(body["user"]["sessionId"], "");
+		assert_eq!(body["client"]["token"], "");
 	}
 
 	#[test]

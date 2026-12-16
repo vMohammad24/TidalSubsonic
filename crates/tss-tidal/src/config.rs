@@ -40,8 +40,16 @@ impl fmt::Debug for TidalCredentials {
 fn read_non_empty_env(key: &'static str) -> Result<String, CredentialsError> {
 	env::var(key)
 		.ok()
-		.map(|value| value.trim().to_string())
-		.filter(|value| !value.is_empty())
+		.and_then(|value| {
+			let trimmed = value.trim();
+			if trimmed.is_empty() {
+				None
+			} else if trimmed.len() == value.len() {
+				Some(value)
+			} else {
+				Some(trimmed.to_string())
+			}
+		})
 		.ok_or_else(|| CredentialsError { missing: vec![key] })
 }
 

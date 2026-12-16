@@ -3,39 +3,152 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
-type ItemFavorites = Arc<RwLock<HashMap<i64, String>>>;
+const INLINE_DATE_CAP: usize = 38;
+const MAX_FAVORITE_USERS: u64 = 1_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CompactDateInner {
+	Inline { len: u8, buf: [u8; INLINE_DATE_CAP] },
+	Heap(Box<str>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactDate(CompactDateInner);
+
+const _: () = assert!(std::mem::size_of::<CompactDate>() == 40);
+
+impl CompactDate {
+	pub(crate) fn from_str_slice(s: &str) -> Self {
+		let bytes = s.as_bytes();
+		if bytes.len() <= INLINE_DATE_CAP {
+			let mut buf = [0u8; INLINE_DATE_CAP];
+			buf[..bytes.len()].copy_from_slice(bytes);
+			Self(CompactDateInner::Inline {
+				len: bytes.len() as u8,
+				buf,
+			})
+		} else {
+			Self(CompactDateInner::Heap(s.into()))
+		}
+	}
+
+	pub(crate) fn from_string(s: String) -> Self {
+		let bytes = s.as_bytes();
+		if bytes.len() <= INLINE_DATE_CAP {
+			let mut buf = [0u8; INLINE_DATE_CAP];
+			buf[..bytes.len()].copy_from_slice(bytes);
+			Self(CompactDateInner::Inline {
+				len: bytes.len() as u8,
+				buf,
+			})
+		} else {
+			Self(CompactDateInner::Heap(s.into_boxed_str()))
+		}
+	}
+
+	pub fn as_str(&self) -> &str {
+		match &self.0 {
+			CompactDateInner::Inline { len, buf } => {
+				let end = usize::from(*len).min(INLINE_DATE_CAP);
+				std::str::from_utf8(&buf[..end]).unwrap_or("")
+			}
+			CompactDateInner::Heap(s) => s,
+		}
+	}
+}
+
+impl AsRef<str> for CompactDate {
+	fn as_ref(&self) -> &str {
+		self.as_str()
+	}
+}
+
+type ItemFavorites = Arc<RwLock<HashMap<i64, CompactDate>>>;
+
+#[derive(Clone)]
+pub struct FavoritesHandle(ItemFavorites);
+
+impl FavoritesHandle {
+	pub fn get_date(&self, item_id: i64) -> Option<String> {
+		self.0
+			.read()
+			.ok()?
+			.get(&item_id)
+			.map(|date| date.as_str().to_owned())
+	}
+
+	pub fn with_date<R>(&self, item_id: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
+		let guard = self.0.read().ok()?;
+		guard.get(&item_id).map(|date| f(date.as_str()))
+	}
+
+	pub fn contains(&self, item_id: i64) -> bool {
+		self.0
+			.read()
+			.ok()
+			.is_some_and(|guard| guard.contains_key(&item_id))
+	}
+
+	pub fn len(&self) -> usize {
+		self.0.read().ok().map_or(0, |guard| guard.len())
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.len() == 0
+	}
+}
 
 pub static FAVORITE_CACHE: LazyLock<Cache<i64, ItemFavorites>> = LazyLock::new(|| {
 	Cache::builder()
 		.time_to_idle(Duration::from_hours(24))
-		.max_capacity(10_000)
+		.max_capacity(MAX_FAVORITE_USERS)
 		.build()
 });
 
 pub static LOCAL_FAVORITE_CACHE: LazyLock<Cache<String, ItemFavorites>> = LazyLock::new(|| {
 	Cache::builder()
 		.time_to_idle(Duration::from_hours(24))
-		.max_capacity(10_000)
+		.max_capacity(MAX_FAVORITE_USERS)
 		.build()
 });
 
+pub fn get_favorites_handle(user_id: i64) -> Option<FavoritesHandle> {
+	FAVORITE_CACHE.get(&user_id).map(FavoritesHandle)
+}
+
+pub fn get_local_favorites_handle(username: &str) -> Option<FavoritesHandle> {
+	LOCAL_FAVORITE_CACHE.get(username).map(FavoritesHandle)
+}
+
+pub fn with_favorite_date<R>(user_id: i64, item_id: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
+	let favs = FAVORITE_CACHE.get(&user_id)?;
+	let guard = favs.read().ok()?;
+	guard.get(&item_id).map(|date| f(date.as_str()))
+}
+
+pub fn with_local_favorite_date<R>(
+	username: &str,
+	item_id: i64,
+	f: impl FnOnce(&str) -> R,
+) -> Option<R> {
+	let favs = LOCAL_FAVORITE_CACHE.get(username)?;
+	let guard = favs.read().ok()?;
+	guard.get(&item_id).map(|date| f(date.as_str()))
+}
+
 pub fn get_favorite_date(user_id: i64, item_id: i64) -> Option<String> {
-	FAVORITE_CACHE
-		.get(&user_id)
-		.and_then(|favs| favs.read().ok()?.get(&item_id).cloned())
+	with_favorite_date(user_id, item_id, str::to_owned)
 }
 
 pub fn get_local_favorite_date(username: &str, item_id: i64) -> Option<String> {
-	LOCAL_FAVORITE_CACHE
-		.get(username)
-		.and_then(|favs| favs.read().ok()?.get(&item_id).cloned())
+	with_local_favorite_date(username, item_id, str::to_owned)
 }
 
 fn insert_into_cache<K: std::hash::Hash + Eq + Send + Sync + 'static>(
 	cache: &Cache<K, ItemFavorites>,
 	key: K,
 	item_id: i64,
-	created: String,
+	created: CompactDate,
 ) {
 	let user_favorites = cache.get_with(key, || Arc::new(RwLock::new(HashMap::new())));
 	if let Ok(mut guard) = user_favorites.write() {
@@ -58,10 +171,24 @@ fn remove_from_cache<K: std::hash::Hash + Eq + Send + Sync + std::borrow::Borrow
 }
 
 pub fn add_favorite(user_id: i64, item_id: i64, created: String) {
+	let created = CompactDate::from_string(created);
+	if let Some(user_favorites) = FAVORITE_CACHE.get(&user_id) {
+		if let Ok(mut guard) = user_favorites.write() {
+			guard.insert(item_id, created);
+		}
+		return;
+	}
 	insert_into_cache(&FAVORITE_CACHE, user_id, item_id, created);
 }
 
 pub fn add_local_favorite(username: &str, item_id: i64, created: String) {
+	let created = CompactDate::from_string(created);
+	if let Some(user_favorites) = LOCAL_FAVORITE_CACHE.get(username) {
+		if let Ok(mut guard) = user_favorites.write() {
+			guard.insert(item_id, created);
+		}
+		return;
+	}
 	insert_into_cache(
 		&LOCAL_FAVORITE_CACHE,
 		username.to_string(),
@@ -70,7 +197,35 @@ pub fn add_local_favorite(username: &str, item_id: i64, created: String) {
 	);
 }
 
+pub(crate) fn add_favorite_str(user_id: i64, item_id: i64, created: &str) {
+	let created = CompactDate::from_str_slice(created);
+	if let Some(user_favorites) = FAVORITE_CACHE.get(&user_id) {
+		if let Ok(mut guard) = user_favorites.write() {
+			guard.insert(item_id, created);
+		}
+		return;
+	}
+	insert_into_cache(&FAVORITE_CACHE, user_id, item_id, created);
+}
+
+fn to_compact_map(favorites: HashMap<i64, String>) -> HashMap<i64, CompactDate> {
+	let mut compact = HashMap::with_capacity(favorites.len());
+	for (id, created) in favorites {
+		compact.insert(id, CompactDate::from_string(created));
+	}
+	compact
+}
+
 pub fn set_favorites_map(user_id: i64, favorites: HashMap<i64, String>) {
+	tracing::debug!(
+		"Setting favorites for user_id {}: count {}",
+		user_id,
+		favorites.len()
+	);
+	FAVORITE_CACHE.insert(user_id, Arc::new(RwLock::new(to_compact_map(favorites))));
+}
+
+pub(crate) fn set_favorites_compact_map(user_id: i64, favorites: HashMap<i64, CompactDate>) {
 	tracing::debug!(
 		"Setting favorites for user_id {}: count {}",
 		user_id,
@@ -85,7 +240,10 @@ pub fn set_local_favorites_map(username: &str, favorites: HashMap<i64, String>) 
 		username,
 		favorites.len()
 	);
-	LOCAL_FAVORITE_CACHE.insert(username.to_string(), Arc::new(RwLock::new(favorites)));
+	LOCAL_FAVORITE_CACHE.insert(
+		username.to_string(),
+		Arc::new(RwLock::new(to_compact_map(favorites))),
+	);
 }
 
 pub fn remove_favorite(user_id: i64, item_id: i64) {
@@ -159,5 +317,54 @@ mod tests {
 		for handle in handles {
 			handle.await.expect("Task should join successfully");
 		}
+	}
+
+	#[test]
+	fn test_compact_date_inline_and_heap_roundtrip() {
+		let short = "2023-01-01T00:00:00Z";
+		let tidal = "2024-05-12T18:22:31.123+0000";
+		let pg = "2026-12-16T16:40:51.123456+00:00";
+		let nanos = "2026-12-16T16:40:51.123456789+00:00";
+		let exact_max = "a".repeat(INLINE_DATE_CAP);
+		let overflow = "b".repeat(INLINE_DATE_CAP + 1);
+
+		for sample in [short, tidal, pg, nanos, exact_max.as_str()] {
+			let cd = CompactDate::from_str_slice(sample);
+			assert!(matches!(cd.0, CompactDateInner::Inline { .. }));
+			assert_eq!(cd.as_str(), sample);
+		}
+
+		let heap_cd = CompactDate::from_string(overflow.clone());
+		assert!(matches!(heap_cd.0, CompactDateInner::Heap(_)));
+		assert_eq!(heap_cd.as_str(), overflow);
+	}
+
+	#[test]
+	fn test_favorites_handle_and_zero_copy_lookup() {
+		let user_id = 776655;
+		let username = "zero_copy_fav_user";
+		add_favorite_str(user_id, 10, "2025-01-01T00:00:00Z");
+		add_local_favorite(username, 20, "2025-02-02T00:00:00Z".to_string());
+		add_local_favorite(username, 21, "2025-03-03T00:00:00Z".to_string());
+
+		let handle = get_favorites_handle(user_id).expect("user favorites handle");
+		assert!(handle.contains(10));
+		assert_eq!(handle.len(), 1);
+		assert_eq!(handle.with_date(10, |d| d.len()), Some(20));
+		assert_eq!(
+			with_favorite_date(user_id, 10, |d| d.starts_with("2025-01")),
+			Some(true)
+		);
+
+		let local = get_local_favorites_handle(username).expect("local favorites handle");
+		assert_eq!(local.len(), 2);
+		assert_eq!(
+			with_local_favorite_date(username, 21, str::to_owned),
+			Some("2025-03-03T00:00:00Z".to_string())
+		);
+
+		remove_favorite(user_id, 10);
+		remove_local_favorite(username, 20);
+		remove_local_favorite(username, 21);
 	}
 }
