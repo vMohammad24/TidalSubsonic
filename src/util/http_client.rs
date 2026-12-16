@@ -11,6 +11,16 @@ pub use tss_tidal::http_client::http_client;
 #[derive(Clone, Debug)]
 pub struct MergedQueryString(pub String);
 
+pub fn with_merged_query_string<R>(req: &HttpRequest, f: impl FnOnce(&str) -> R) -> R {
+	let extensions = req.extensions();
+	if let Some(merged) = extensions.get::<MergedQueryString>() {
+		f(merged.0.as_str())
+	} else {
+		drop(extensions);
+		f(req.query_string())
+	}
+}
+
 pub fn merged_query_string(req: &HttpRequest) -> Cow<'_, str> {
 	if let Some(merged) = req.extensions().get::<MergedQueryString>() {
 		Cow::Owned(merged.0.clone())
@@ -36,6 +46,11 @@ where
 		where
 			E: de::Error,
 		{
+			if !v.contains(',') {
+				let trimmed = v.trim();
+				return Ok((!trimmed.is_empty()).then(|| vec![trimmed.to_owned()]));
+			}
+
 			let res: Vec<String> = v
 				.split(',')
 				.map(str::trim)
@@ -52,7 +67,18 @@ where
 		{
 			let mut res = Vec::with_capacity(seq.size_hint().unwrap_or(0));
 
-			while let Some(value) = seq.next_element::<String>()? {
+			while let Some(value) = seq.next_element::<Cow<'de, str>>()? {
+				if !value.contains(',') {
+					let trimmed = value.trim();
+					if !trimmed.is_empty() {
+						if trimmed.len() == value.len() {
+							res.push(value.into_owned());
+						} else {
+							res.push(trimmed.to_owned());
+						}
+					}
+					continue;
+				}
 				res.extend(
 					value
 						.split(',')
@@ -107,9 +133,9 @@ where
 	type Future = Ready<Result<Self, Self::Error>>;
 
 	fn from_request(req: &HttpRequest, _payload: &mut Payload) -> Self::Future {
-		let query = merged_query_string(req);
+		let parsed = with_merged_query_string(req, |query| serde_qs::from_str::<T>(query));
 
-		match serde_qs::from_str::<T>(query.as_ref()) {
+		match parsed {
 			Ok(val) => ready(Ok(QsQuery(val))),
 			Err(e) => {
 				tracing::error!(error = %e, path = %req.path(), "Query deserialize error");
@@ -162,5 +188,33 @@ mod tests {
 				size: Some(640),
 			}
 		);
+	}
+
+	#[derive(Debug, Deserialize, PartialEq, Eq)]
+	struct ListQuery {
+		#[serde(default, deserialize_with = "deserialize_list")]
+		id: Option<Vec<String>>,
+	}
+
+	#[test]
+	fn deserialize_list_handles_single_csv_and_repeated_values() {
+		let single: ListQuery = serde_qs::from_str("id=123").expect("single");
+		assert_eq!(single.id, Some(vec!["123".to_string()]));
+
+		let csv: ListQuery = serde_qs::from_str("id=1,2%20,%203,").expect("csv");
+		assert_eq!(
+			csv.id,
+			Some(vec!["1".to_string(), "2".to_string(), "3".to_string()])
+		);
+
+		let repeated: ListQuery =
+			serde_qs::from_str("id[0]=10&id[1]=20,30&id[2]=%20").expect("seq");
+		assert_eq!(
+			repeated.id,
+			Some(vec!["10".to_string(), "20".to_string(), "30".to_string()])
+		);
+
+		let empty: ListQuery = serde_qs::from_str("id=%20,%20").expect("empty");
+		assert_eq!(empty.id, None);
 	}
 }

@@ -14,13 +14,13 @@ use uuid::Uuid;
 
 use crate::db::DbManager;
 use crate::tidal::manager::TidalClientManager;
-use crate::util::rate_limit::{RateLimiter, client_peer_key};
+use crate::util::rate_limit::{RateLimiter, client_peer_key_buf};
 use crate::util::session::{
-	WEB_SESSION_COOKIE, generate_session_token, hash_session_token, is_secure_request, set_flash,
+	SessionTokenHash, WEB_SESSION_COOKIE, generate_session_token, is_secure_request, set_flash,
 };
 
 const WEB_SESSION_TTL_DAYS: i64 = 30;
-const MAX_DEVICE_AUTH_SESSIONS: u64 = 10_000;
+const MAX_DEVICE_AUTH_SESSIONS: u64 = 1_024;
 const DEVICE_AUTH_TTL_SECS: u64 = 900;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,17 +56,27 @@ static DATA_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(2
 
 #[derive(Template)]
 #[template(path = "login.html")]
-pub struct LoginTemplate {
-	pub auth_session_id: String,
-	pub user_code: String,
-	pub verification_uri: String,
-	pub verification_uri_complete: String,
+pub struct LoginTemplate<'a> {
+	pub auth_session_id: &'a str,
+	pub user_code: &'a str,
+	pub verification_uri: &'a str,
+	pub verification_uri_complete: &'a str,
 	pub expires_in_minutes: u64,
-	pub error: Option<String>,
+	pub error: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AuthStatusResp<'a> {
+	status: &'a str,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	error: Option<&'a str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	message: Option<&'a str>,
+	#[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
+	user_id: Option<&'a str>,
 }
 
 pub fn config(cfg: &mut web::ServiceConfig) {
-	cfg.app_data(web::Data::new(SESSION_STORE.clone()));
 	cfg.route("/login", web::get().to(initiate_login))
 		.route("/auth/status", web::get().to(check_auth_status))
 		.service(web::resource("/logout").route(web::post().to(logout)))
@@ -106,11 +116,16 @@ pub(crate) fn sanitize_filename_component(input: &str, fallback: &str) -> String
 			break;
 		}
 	}
-	let trimmed = out.trim_matches(|c| c == '_' || c == '.');
-	if trimmed.is_empty() {
+	let trimmed_end = out.trim_end_matches(['_', '.']).len();
+	out.truncate(trimmed_end);
+	let trimmed_start = out.len() - out.trim_start_matches(['_', '.']).len();
+	if trimmed_start > 0 {
+		out.drain(..trimmed_start);
+	}
+	if out.is_empty() {
 		fallback.to_string()
 	} else {
-		trimmed.to_string()
+		out
 	}
 }
 
@@ -123,10 +138,10 @@ pub(crate) fn data_export_content_disposition(username: &str, host: &str) -> Str
 async fn initiate_login(
 	req: HttpRequest,
 	manager: web::Data<TidalClientManager>,
-	store: web::Data<DeviceAuthStore>,
+	store: Option<web::Data<DeviceAuthStore>>,
 ) -> impl Responder {
-	let client_ip = client_peer_key(&req);
-	if !LOGIN_LIMITER.check_and_increment(&client_ip) {
+	let client_ip = client_peer_key_buf(&req);
+	if !LOGIN_LIMITER.check_and_increment(client_ip.as_str()) {
 		return HttpResponse::TooManyRequests()
 			.body("Too many login attempts. Please try again later.");
 	}
@@ -138,13 +153,26 @@ async fn initiate_login(
 			let auth_attempt_id = Uuid::new_v4().to_string();
 			let expires_at = now + device_auth.expires_in;
 
-			store.insert(
-				auth_attempt_id.clone(),
+			let response = render_login_template(LoginTemplate {
+				auth_session_id: &auth_attempt_id,
+				user_code: &device_auth.user_code,
+				verification_uri: &device_auth.verification_uri,
+				verification_uri_complete: &device_auth.verification_uri_complete,
+				expires_in_minutes: device_auth.expires_in / 60,
+				error: None,
+			});
+
+			let store_ref = store
+				.as_ref()
+				.map(web::Data::get_ref)
+				.unwrap_or_else(|| &*SESSION_STORE);
+			store_ref.insert(
+				auth_attempt_id,
 				DeviceAuthSession {
 					device_code: device_auth.device_code,
-					user_code: device_auth.user_code.clone(),
-					verification_uri: device_auth.verification_uri.clone(),
-					verification_uri_complete: device_auth.verification_uri_complete.clone(),
+					user_code: device_auth.user_code,
+					verification_uri: device_auth.verification_uri,
+					verification_uri_complete: device_auth.verification_uri_complete,
 					expires_at,
 					interval: device_auth.interval,
 					status: "pending".to_string(),
@@ -152,32 +180,23 @@ async fn initiate_login(
 				},
 			);
 
-			let template = LoginTemplate {
-				auth_session_id: auth_attempt_id,
-				user_code: device_auth.user_code,
-				verification_uri: device_auth.verification_uri,
-				verification_uri_complete: device_auth.verification_uri_complete,
-				expires_in_minutes: device_auth.expires_in / 60,
-				error: None,
-			};
-			render_login_template(template)
+			response
 		}
 		Err(e) => {
 			tracing::error!(error = %e, "Failed to start authorization");
-			let template = LoginTemplate {
-				auth_session_id: String::new(),
-				user_code: String::new(),
-				verification_uri: String::new(),
-				verification_uri_complete: String::new(),
+			render_login_template(LoginTemplate {
+				auth_session_id: "",
+				user_code: "",
+				verification_uri: "",
+				verification_uri_complete: "",
 				expires_in_minutes: 0,
-				error: Some("Failed to start Tidal authorization. Please try again.".to_string()),
-			};
-			render_login_template(template)
+				error: Some("Failed to start Tidal authorization. Please try again."),
+			})
 		}
 	}
 }
 
-fn render_login_template(template: LoginTemplate) -> HttpResponse {
+fn render_login_template(template: LoginTemplate<'_>) -> HttpResponse {
 	match template.render() {
 		Ok(html) => HttpResponse::Ok().content_type("text/html").body(html),
 		Err(e) => {
@@ -197,50 +216,52 @@ async fn check_auth_status(
 	req: HttpRequest,
 	query: web::Query<AuthStatusQuery>,
 	manager: web::Data<TidalClientManager>,
-	store: web::Data<DeviceAuthStore>,
+	store: Option<web::Data<DeviceAuthStore>>,
 ) -> impl Responder {
-	let client_ip = client_peer_key(&req);
-	if !AUTH_STATUS_LIMITER.check_and_increment(&client_ip) {
-		return HttpResponse::TooManyRequests().json(serde_json::json!({
-			"status": "error",
-			"error": "Too many status checks. Please slow down."
-		}));
+	let client_ip = client_peer_key_buf(&req);
+	if !AUTH_STATUS_LIMITER.check_and_increment(client_ip.as_str()) {
+		return HttpResponse::TooManyRequests()
+			.content_type("application/json")
+			.body(r#"{"status":"error","error":"Too many status checks. Please slow down."}"#);
 	}
 
 	let q = query.into_inner();
 	let Some(session_id) = q.session_id else {
-		return HttpResponse::Ok().json(serde_json::json!({
-			"status": "failed",
-			"error": "Invalid or expired session"
-		}));
+		return HttpResponse::Ok()
+			.content_type("application/json")
+			.body(r#"{"status":"failed","error":"Invalid or expired session"}"#);
 	};
 
-	let Some(mut auth_attempt) = store.get(&session_id) else {
-		return HttpResponse::Ok().json(serde_json::json!({
-			"status": "failed",
-			"error": "Invalid or expired session"
-		}));
+	let store_ref = store
+		.as_ref()
+		.map(web::Data::get_ref)
+		.unwrap_or_else(|| &*SESSION_STORE);
+	let Some(mut auth_attempt) = store_ref.get(&session_id) else {
+		return HttpResponse::Ok()
+			.content_type("application/json")
+			.body(r#"{"status":"failed","error":"Invalid or expired session"}"#);
 	};
 
 	let now = Utc::now().timestamp() as u64;
 	if now > auth_attempt.expires_at {
-		store.invalidate(&session_id);
-		return HttpResponse::Ok().json(serde_json::json!({
-			"status": "expired",
-			"message": "Authorization session has expired. Please try again."
-		}));
+		store_ref.invalidate(&session_id);
+		return HttpResponse::Ok().content_type("application/json").body(
+			r#"{"status":"expired","message":"Authorization session has expired. Please try again."}"#,
+		);
 	}
 
 	if auth_attempt.status != "pending" {
-		return HttpResponse::Ok().json(serde_json::json!({
-			"status": auth_attempt.status,
-			"error": auth_attempt.error,
-			"message": if auth_attempt.status == "complete" {
-				"Authorization successful!"
-			} else {
-				"Authorization failed."
-			}
-		}));
+		let message = if auth_attempt.status == "complete" {
+			"Authorization successful!"
+		} else {
+			"Authorization failed."
+		};
+		return HttpResponse::Ok().json(AuthStatusResp {
+			status: &auth_attempt.status,
+			error: auth_attempt.error.as_deref(),
+			message: Some(message),
+			user_id: None,
+		});
 	}
 
 	let mut temp_session = manager.new_ephemeral_session();
@@ -273,11 +294,10 @@ async fn check_auth_status(
 					auth_attempt.status = "failed".to_string();
 					auth_attempt.error =
 						Some("Failed to get user info after authorization".to_string());
-					store.insert(session_id, auth_attempt);
-					return HttpResponse::Ok().json(serde_json::json!({
-						"status": "failed",
-						"error": "Failed to get user info after authorization"
-					}));
+					store_ref.insert(session_id, auth_attempt);
+					return HttpResponse::Ok().content_type("application/json").body(
+						r#"{"status":"failed","error":"Failed to get user info after authorization"}"#,
+					);
 				}
 
 				let profile_res = temp_session
@@ -301,12 +321,12 @@ async fn check_auth_status(
 				}
 
 				let session_token = generate_session_token();
-				let token_hash = hash_session_token(&session_token);
+				let token_hash = SessionTokenHash::from_token(&session_token);
 				let expires_at = Utc::now() + Duration::days(WEB_SESSION_TTL_DAYS);
 
 				if let Err(e) = manager
 					.db
-					.save_web_session(&token_hash, &user_id_str, display_name, expires_at)
+					.save_web_session(token_hash.as_str(), &user_id_str, display_name, expires_at)
 					.await
 				{
 					tracing::error!(
@@ -316,68 +336,68 @@ async fn check_auth_status(
 					);
 					auth_attempt.status = "failed".to_string();
 					auth_attempt.error = Some("Failed to save web session".to_string());
-					store.insert(session_id, auth_attempt);
-					return HttpResponse::Ok().json(serde_json::json!({
-						"status": "failed",
-						"error": "Failed to save web session"
-					}));
+					store_ref.insert(session_id, auth_attempt);
+					return HttpResponse::Ok()
+						.content_type("application/json")
+						.body(r#"{"status":"failed","error":"Failed to save web session"}"#);
 				}
 
 				auth_attempt.status = "complete".to_string();
-				store.insert(session_id, auth_attempt);
+				store_ref.insert(session_id, auth_attempt);
 
 				let secure = is_secure_request(&req);
 				HttpResponse::Ok()
 					.cookie(session_cookie(session_token, secure))
-					.json(serde_json::json!({
-						"status": "complete",
-						"userId": user_id_str,
-						"message": "Authorization successful!"
-					}))
+					.json(AuthStatusResp {
+						status: "complete",
+						error: None,
+						message: Some("Authorization successful!"),
+						user_id: Some(&user_id_str),
+					})
 			} else {
 				auth_attempt.status = "failed".to_string();
 				auth_attempt.error =
 					Some("Failed to get user info after authorization".to_string());
-				store.insert(session_id, auth_attempt);
-				HttpResponse::Ok().json(serde_json::json!({
-					"status": "failed",
-					"error": "Failed to get user info after authorization"
-				}))
+				store_ref.insert(session_id, auth_attempt);
+				HttpResponse::Ok().content_type("application/json").body(
+					r#"{"status":"failed","error":"Failed to get user info after authorization"}"#,
+				)
 			}
 		}
 		Err(crate::tidal::error::TidalError::Authentication(msg))
 			if msg == "authorization_pending" =>
 		{
-			HttpResponse::Ok().json(serde_json::json!({
-				"status": "pending",
-				"message": "Waiting for user to complete authorization"
-			}))
+			HttpResponse::Ok().content_type("application/json").body(
+				r#"{"status":"pending","message":"Waiting for user to complete authorization"}"#,
+			)
 		}
 		Err(crate::tidal::error::TidalError::Authentication(msg))
 			if msg == "expired_token" || msg == "access_denied" =>
 		{
+			let response = HttpResponse::Ok().json(AuthStatusResp {
+				status: "failed",
+				error: Some(&msg),
+				message: None,
+				user_id: None,
+			});
 			auth_attempt.status = "failed".to_string();
-			auth_attempt.error = Some(msg.clone());
-			store.insert(session_id, auth_attempt);
-			HttpResponse::Ok().json(serde_json::json!({
-				"status": "failed",
-				"error": msg
-			}))
+			auth_attempt.error = Some(msg);
+			store_ref.insert(session_id, auth_attempt);
+			response
 		}
 		Err(e) => {
 			tracing::error!(error = %e, "Server error checking authorization status");
-			HttpResponse::Ok().json(serde_json::json!({
-				"status": "error",
-				"message": "An internal server error occurred while verifying authorization status."
-			}))
+			HttpResponse::Ok().content_type("application/json").body(
+				r#"{"status":"error","message":"An internal server error occurred while verifying authorization status."}"#,
+			)
 		}
 	}
 }
 
 async fn logout(req: HttpRequest, db: web::Data<DbManager>) -> impl Responder {
 	if let Some(cookie) = req.cookie(WEB_SESSION_COOKIE) {
-		let token_hash = hash_session_token(cookie.value());
-		if let Err(e) = db.delete_web_session(&token_hash).await {
+		let token_hash = SessionTokenHash::from_token(cookie.value());
+		if let Err(e) = db.delete_web_session(token_hash.as_str()).await {
 			tracing::error!(error = %e, "Failed to delete web session");
 		}
 	}
@@ -393,8 +413,9 @@ async fn delete_account(
 	manager: web::Data<TidalClientManager>,
 ) -> impl Responder {
 	if let Some(cookie) = req.cookie(WEB_SESSION_COOKIE) {
-		let token_hash = hash_session_token(cookie.value());
-		if let Ok(Some((tidal_user_id, _))) = manager.db.get_web_session(&token_hash).await {
+		let token_hash = SessionTokenHash::from_token(cookie.value());
+		if let Ok(Some((tidal_user_id, _))) = manager.db.get_web_session(token_hash.as_str()).await
+		{
 			if let Err(e) = manager
 				.db
 				.delete_web_sessions_for_tidal_user(&tidal_user_id)
@@ -431,9 +452,9 @@ async fn request_data(
 	let Some(cookie) = req.cookie(WEB_SESSION_COOKIE) else {
 		return HttpResponse::Unauthorized().finish();
 	};
-	let token_hash = hash_session_token(cookie.value());
+	let token_hash = SessionTokenHash::from_token(cookie.value());
 
-	let (tidal_user_id, username) = match manager.db.get_web_session(&token_hash).await {
+	let (tidal_user_id, username) = match manager.db.get_web_session(token_hash.as_str()).await {
 		Ok(Some(data)) => data,
 		_ => return HttpResponse::Unauthorized().finish(),
 	};
@@ -479,7 +500,11 @@ async fn request_data(
 		}
 	}
 
-	let users_data = match manager.db.get_all_users_export_data(&tidal_user_id).await {
+	let (users_res, play_queues_res) = tokio::join!(
+		manager.db.get_all_users_export_data(&tidal_user_id),
+		manager.db.get_play_queues_for_tidal_user(&tidal_user_id),
+	);
+	let users_data = match users_res {
 		Ok(data) => data,
 		Err(e) => {
 			tracing::error!(
@@ -490,49 +515,57 @@ async fn request_data(
 			return HttpResponse::InternalServerError().finish();
 		}
 	};
+	let play_queues = play_queues_res.unwrap_or_default();
 
-	let play_queues = manager
-		.db
-		.get_play_queues_for_tidal_user(&tidal_user_id)
-		.await
-		.unwrap_or_default();
-
-	let mut buffer = Vec::new();
+	let mut buffer = Vec::with_capacity(4096);
 	let mut writer = ZipFileWriter::with_tokio(&mut buffer);
 
-	let profile_json = serde_json::to_vec_pretty(&users_data).unwrap_or_default();
-	let profile_entry = ZipEntryBuilder::new("profile.json".into(), Compression::Deflate);
-	if let Err(e) = writer.write_entry_whole(profile_entry, &profile_json).await {
-		tracing::error!(error = %e, "Failed to write profile.json to zip");
-		return HttpResponse::InternalServerError().finish();
+	{
+		let profile_json = serde_json::to_vec_pretty(&users_data).unwrap_or_default();
+		drop(users_data);
+		let profile_entry = ZipEntryBuilder::new("profile.json".into(), Compression::Deflate);
+		if let Err(e) = writer.write_entry_whole(profile_entry, &profile_json).await {
+			tracing::error!(error = %e, "Failed to write profile.json to zip");
+			return HttpResponse::InternalServerError().finish();
+		}
 	}
 
-	let play_queues_json = serde_json::to_vec_pretty(&play_queues).unwrap_or_default();
-	let play_queues_entry = ZipEntryBuilder::new("play_queues.json".into(), Compression::Deflate);
-	if let Err(e) = writer
-		.write_entry_whole(play_queues_entry, &play_queues_json)
-		.await
 	{
-		tracing::error!(error = %e, "Failed to write play_queues.json to zip");
-		return HttpResponse::InternalServerError().finish();
+		let play_queues_json = serde_json::to_vec_pretty(&play_queues).unwrap_or_default();
+		drop(play_queues);
+		let play_queues_entry =
+			ZipEntryBuilder::new("play_queues.json".into(), Compression::Deflate);
+		if let Err(e) = writer
+			.write_entry_whole(play_queues_entry, &play_queues_json)
+			.await
+		{
+			tracing::error!(error = %e, "Failed to write play_queues.json to zip");
+			return HttpResponse::InternalServerError().finish();
+		}
 	}
 
-	let host = req.connection_info().host().to_string();
-	let readme_content = format!(
-		"This ZIP file contains your personal data stored by the Tidal Subsonic Server hosted on {}.\n\n\
-		 - profile.json: Your account settings, linked Tidal ID, and feature flags.\n\
-		 - play_queues.json: Your active listening state and queued tracks.\n\n\
-		 NOTE:\n\
-		 - Your Tidal credentials (access and refresh tokens) and Subsonic passwords are encrypted in our database and are not included in this export for security reasons.\n",
-		host
-	);
-	let readme_entry = ZipEntryBuilder::new("README.txt".into(), Compression::Deflate);
-	if let Err(e) = writer
-		.write_entry_whole(readme_entry, readme_content.as_bytes())
-		.await
+	let (readme_content, content_disposition) = {
+		let conn_info = req.connection_info();
+		let host = conn_info.host();
+		let readme_content = format!(
+			"This ZIP file contains your personal data stored by the Tidal Subsonic Server hosted on {host}.\n\n\
+			 - profile.json: Your account settings, linked Tidal ID, and feature flags.\n\
+			 - play_queues.json: Your active listening state and queued tracks.\n\n\
+			 NOTE:\n\
+			 - Your Tidal credentials (access and refresh tokens) and Subsonic passwords are encrypted in our database and are not included in this export for security reasons.\n",
+		);
+		let content_disposition = data_export_content_disposition(&username, host);
+		(readme_content, content_disposition)
+	};
 	{
-		tracing::error!(error = %e, "Failed to write README.txt to zip");
-		return HttpResponse::InternalServerError().finish();
+		let readme_entry = ZipEntryBuilder::new("README.txt".into(), Compression::Deflate);
+		if let Err(e) = writer
+			.write_entry_whole(readme_entry, readme_content.as_bytes())
+			.await
+		{
+			tracing::error!(error = %e, "Failed to write README.txt to zip");
+			return HttpResponse::InternalServerError().finish();
+		}
 	}
 
 	if let Err(e) = writer.close().await {
@@ -550,10 +583,7 @@ async fn request_data(
 
 	HttpResponse::Ok()
 		.content_type("application/zip")
-		.append_header((
-			"Content-Disposition",
-			data_export_content_disposition(&username, &host),
-		))
+		.append_header(("Content-Disposition", content_disposition))
 		.body(buffer)
 }
 

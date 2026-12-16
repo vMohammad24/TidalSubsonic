@@ -7,6 +7,7 @@ use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use rand::RngExt;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::LazyLock;
@@ -49,6 +50,8 @@ pub struct ScrobbleTrack {
 
 pub struct ListenBrainzClient {
 	base_url: String,
+	validate_token_url: String,
+	submit_listens_url: String,
 	prefer_ipv4: AtomicBool,
 }
 
@@ -58,6 +61,8 @@ pub static LISTENBRAINZ_CLIENT: LazyLock<ListenBrainzClient> =
 static IPV4_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 	let builder = reqwest::Client::builder()
 		.timeout(Duration::from_secs(30))
+		.pool_max_idle_per_host(2)
+		.pool_idle_timeout(Duration::from_secs(60))
 		.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
 	#[cfg(debug_assertions)]
@@ -66,30 +71,51 @@ static IPV4_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 	builder.build().unwrap_or_default()
 });
 
+fn cow_trimmed_into_string(value: Cow<'_, str>) -> String {
+	let trimmed = value.trim();
+	match value {
+		Cow::Owned(s) if trimmed.len() == s.len() => s,
+		_ => trimmed.to_owned(),
+	}
+}
+
+fn auth_header_value(token: Option<&str>) -> Option<String> {
+	let trimmed = token.map(str::trim).filter(|t| !t.is_empty())?;
+	let mut header = String::with_capacity(6 + trimmed.len());
+	header.push_str("Token ");
+	header.push_str(trimmed);
+	Some(header)
+}
+
 impl ListenBrainzClient {
+	fn build_client(base_url: String) -> Self {
+		let validate_token_url = format!("{base_url}/1/validate-token");
+		let submit_listens_url = format!("{base_url}/1/submit-listens");
+		Self {
+			base_url,
+			validate_token_url,
+			submit_listens_url,
+			prefer_ipv4: AtomicBool::new(false),
+		}
+	}
+
 	fn from_env() -> Self {
 		let base_url = std::env::var("LISTENBRAINZ_API_URL")
 			.ok()
 			.map(|s| s.trim().trim_end_matches('/').to_string())
 			.filter(|s| !s.is_empty())
 			.unwrap_or_else(|| DEFAULT_API_URL.to_string());
-		Self {
-			base_url,
-			prefer_ipv4: AtomicBool::new(false),
-		}
+		Self::build_client(base_url)
 	}
 
 	#[cfg(test)]
 	pub fn with_base_url(base_url: impl Into<String>) -> Self {
 		let base_url = base_url.into().trim().trim_end_matches('/').to_string();
-		Self {
-			base_url: if base_url.is_empty() {
-				DEFAULT_API_URL.to_string()
-			} else {
-				base_url
-			},
-			prefer_ipv4: AtomicBool::new(false),
-		}
+		Self::build_client(if base_url.is_empty() {
+			DEFAULT_API_URL.to_string()
+		} else {
+			base_url
+		})
 	}
 
 	async fn send_with_fallback<F>(&self, build: F) -> Result<reqwest::Response, reqwest::Error>
@@ -97,17 +123,23 @@ impl ListenBrainzClient {
 		F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
 	{
 		let use_ipv4_first = self.prefer_ipv4.load(Ordering::Relaxed);
-		let default_client = http_client();
-		let (primary, secondary) = if use_ipv4_first {
-			(&*IPV4_HTTP_CLIENT, &default_client)
+		let primary_res = if use_ipv4_first {
+			build(&IPV4_HTTP_CLIENT).send().await
 		} else {
-			(&default_client, &*IPV4_HTTP_CLIENT)
+			let default_client = http_client();
+			build(&default_client).send().await
 		};
 
-		match build(primary).send().await {
+		match primary_res {
 			Ok(resp) => Ok(resp),
 			Err(err) if err.is_connect() || err.is_request() => {
-				match build(secondary).send().await {
+				let fallback_res = if use_ipv4_first {
+					let default_client = http_client();
+					build(&default_client).send().await
+				} else {
+					build(&IPV4_HTTP_CLIENT).send().await
+				};
+				match fallback_res {
 					Ok(resp) => {
 						let next_prefer_ipv4 = !use_ipv4_first;
 						self.prefer_ipv4.store(next_prefer_ipv4, Ordering::Relaxed);
@@ -132,15 +164,11 @@ impl ListenBrainzClient {
 	}
 
 	fn api_error_from_response(status: reqwest::StatusCode, body_text: &str) -> ListenBrainzError {
-		let message = serde_json::from_str::<serde_json::Value>(body_text)
+		let message = serde_json::from_str::<ApiErrorBody<'_>>(body_text)
 			.ok()
-			.and_then(|v| {
-				v.get("error")
-					.or_else(|| v.get("message"))
-					.and_then(|m| m.as_str())
-					.map(ToString::to_string)
-			})
+			.and_then(|parsed| parsed.error.or(parsed.message))
 			.filter(|m| !m.trim().is_empty())
+			.map(Cow::into_owned)
 			.unwrap_or_else(|| {
 				let trimmed = body_text.trim();
 				if trimmed.is_empty() {
@@ -148,9 +176,11 @@ impl ListenBrainzClient {
 						.canonical_reason()
 						.unwrap_or("HTTP error")
 						.to_string()
-				} else if trimmed.chars().count() > 200 {
-					let prefix: String = trimmed.chars().take(200).collect();
-					format!("{prefix}...")
+				} else if let Some((idx, _)) = trimmed.char_indices().nth(200) {
+					let mut msg = String::with_capacity(idx + 3);
+					msg.push_str(&trimmed[..idx]);
+					msg.push_str("...");
+					msg
 				} else {
 					trimmed.to_string()
 				}
@@ -159,32 +189,34 @@ impl ListenBrainzClient {
 	}
 
 	pub async fn validate_token(&self, token: &str) -> Result<String, ListenBrainzError> {
-		let token = token.trim();
-		if token.is_empty() {
+		let Some(auth_header) = auth_header_value(Some(token)) else {
 			return Err(ListenBrainzError::InvalidToken);
-		}
+		};
 
-		let url = format!("{}/1/validate-token", self.base_url);
-		let auth_header = format!("Token {token}");
 		let res = self
-			.send_with_fallback(|client| client.get(&url).header("Authorization", &auth_header))
+			.send_with_fallback(|client| {
+				client
+					.get(&self.validate_token_url)
+					.header("Authorization", &auth_header)
+			})
 			.await?;
 		let status = res.status();
 		if matches!(status.as_u16(), 400 | 401) {
 			return Err(ListenBrainzError::InvalidToken);
 		}
-		let body_text = res.text().await?;
+		let body = res.bytes().await?;
 		if !status.is_success() {
+			let body_text = String::from_utf8_lossy(&body);
 			return Err(Self::api_error_from_response(status, &body_text));
 		}
 
-		let parsed: ValidateTokenResponse = serde_json::from_str(&body_text)?;
+		let parsed: ValidateTokenResponse<'_> = serde_json::from_slice(&body)?;
 		if parsed.valid
 			&& let Some(user_name) = parsed.user_name
 		{
 			let trimmed = user_name.trim();
 			if !trimmed.is_empty() {
-				return Ok(trimmed.to_string());
+				return Ok(cow_trimmed_into_string(user_name));
 			}
 		}
 
@@ -204,15 +236,12 @@ impl ListenBrainzClient {
 			self.base_url,
 			urlencoding::encode(username)
 		);
-		let mut query = vec![("range", range.to_string()), ("count", limit.to_string())];
-		if let Some(offset) = offset {
-			query.push(("offset", offset.to_string()));
-		}
-
-		let auth_header = token
-			.map(str::trim)
-			.filter(|t| !t.is_empty())
-			.map(|t| format!("Token {t}"));
+		let query = TopReleasesQuery {
+			range,
+			count: limit,
+			offset,
+		};
+		let auth_header = auth_header_value(token);
 
 		let res = self
 			.send_with_fallback(|client| {
@@ -235,26 +264,23 @@ impl ListenBrainzClient {
 			);
 			return Ok(None);
 		}
-		let body_text = res.text().await?;
+		let body = res.bytes().await?;
 		if !status.is_success() {
+			let body_text = String::from_utf8_lossy(&body);
 			return Err(Self::api_error_from_response(status, &body_text));
 		}
 
-		let parsed: StatsReleasesResponse = serde_json::from_str(&body_text)?;
-		let albums: Vec<_> = parsed
-			.payload
-			.releases
-			.into_iter()
-			.filter_map(|entry| {
-				let artist = entry.artist_name.trim().to_string();
-				let album = entry.release_name.trim().to_string();
-				if artist.is_empty() || album.is_empty() {
-					None
-				} else {
-					Some(ListenBrainzAlbum { artist, album })
-				}
-			})
-			.collect();
+		let parsed: StatsReleasesResponse<'_> = serde_json::from_slice(&body)?;
+		let mut albums = Vec::with_capacity(parsed.payload.releases.len());
+		for entry in parsed.payload.releases {
+			if entry.artist_name.trim().is_empty() || entry.release_name.trim().is_empty() {
+				continue;
+			}
+			albums.push(ListenBrainzAlbum {
+				artist: cow_trimmed_into_string(entry.artist_name),
+				album: cow_trimmed_into_string(entry.release_name),
+			});
+		}
 
 		tracing::debug!(
 			username = %username,
@@ -300,21 +326,18 @@ impl ListenBrainzClient {
 		Ok(None)
 	}
 
-	async fn fetch_user_listens(
+	async fn fetch_user_listens_raw(
 		&self,
 		username: &str,
 		token: Option<&str>,
 		count: u32,
-	) -> Result<Vec<ListenBrainzAlbum>, ListenBrainzError> {
+	) -> Result<Option<web::Bytes>, ListenBrainzError> {
 		let url = format!(
 			"{}/1/user/{}/listens",
 			self.base_url,
 			urlencoding::encode(username)
 		);
-		let auth_header = token
-			.map(str::trim)
-			.filter(|t| !t.is_empty())
-			.map(|t| format!("Token {t}"));
+		let auth_header = auth_header_value(token);
 
 		let res = self
 			.send_with_fallback(|client| {
@@ -333,38 +356,15 @@ impl ListenBrainzClient {
 				url = %url,
 				"ListenBrainz user listens returned 204 No Content"
 			);
-			return Ok(Vec::new());
+			return Ok(None);
 		}
-		let body_text = res.text().await?;
+		let body = res.bytes().await?;
 		if !status.is_success() {
+			let body_text = String::from_utf8_lossy(&body);
 			return Err(Self::api_error_from_response(status, &body_text));
 		}
 
-		let parsed: UserListensResponse = serde_json::from_str(&body_text)?;
-		let albums: Vec<_> = parsed
-			.payload
-			.listens
-			.into_iter()
-			.filter_map(|listen| {
-				let artist = listen.track_metadata.artist_name.trim().to_string();
-				let album = listen.track_metadata.release_name?.trim().to_string();
-				if artist.is_empty() || album.is_empty() {
-					None
-				} else {
-					Some(ListenBrainzAlbum { artist, album })
-				}
-			})
-			.collect();
-
-		tracing::debug!(
-			username = %username,
-			count,
-			returned = albums.len(),
-			url = %url,
-			"Fetched ListenBrainz user listens"
-		);
-
-		Ok(albums)
+		Ok(Some(body))
 	}
 
 	pub async fn top_albums(
@@ -381,11 +381,23 @@ impl ListenBrainzClient {
 			return Ok(albums);
 		}
 
-		let listens = self.fetch_user_listens(username, token, 1000).await?;
-		let mut counts: HashMap<ListenBrainzAlbum, (usize, usize)> = HashMap::new();
-		for (idx, album) in listens.into_iter().enumerate() {
+		let Some(body) = self.fetch_user_listens_raw(username, token, 1000).await? else {
+			return Ok(Vec::new());
+		};
+		let parsed: UserListensResponse<'_> = serde_json::from_slice(&body)?;
+
+		let mut counts: HashMap<(&str, &str), (usize, usize)> =
+			HashMap::with_capacity(parsed.payload.listens.len().min(256));
+		for (idx, listen) in parsed.payload.listens.iter().enumerate() {
+			let artist = listen.track_metadata.artist_name.trim();
+			let Some(album) = listen.track_metadata.release_name.as_deref().map(str::trim) else {
+				continue;
+			};
+			if artist.is_empty() || album.is_empty() {
+				continue;
+			}
 			counts
-				.entry(album)
+				.entry((artist, album))
 				.and_modify(|(count, _)| *count += 1)
 				.or_insert((1, idx));
 		}
@@ -395,11 +407,16 @@ impl ListenBrainzClient {
 			count_b.cmp(count_a).then_with(|| first_a.cmp(first_b))
 		});
 
+		let skip = offset.unwrap_or(0) as usize;
+		let take = limit as usize;
 		let result: Vec<_> = ranked
 			.into_iter()
-			.skip(offset.unwrap_or(0) as usize)
-			.take(limit as usize)
-			.map(|(album, _)| album)
+			.skip(skip)
+			.take(take)
+			.map(|((artist, album), _)| ListenBrainzAlbum {
+				artist: artist.to_owned(),
+				album: album.to_owned(),
+			})
 			.collect();
 
 		tracing::debug!(
@@ -423,7 +440,7 @@ impl ListenBrainzClient {
 		let page = rand::rng().random_range(0..10u32);
 		let offset = page.saturating_mul(limit);
 
-		let mut albums = if let Some((range, mut albums, total_release_count)) = self
+		let albums = if let Some((range, mut albums, total_release_count)) = self
 			.fetch_top_releases_with_fallback(username, token, limit, Some(offset))
 			.await?
 		{
@@ -446,14 +463,39 @@ impl ListenBrainzClient {
 					albums = retry_albums;
 				}
 			}
+			albums.shuffle(&mut rand::rng());
+			albums.truncate(limit as usize);
 			albums
+		} else if let Some(body) = self.fetch_user_listens_raw(username, token, 1000).await? {
+			let parsed: UserListensResponse<'_> = serde_json::from_slice(&body)?;
+			let mut seen = HashSet::with_capacity(parsed.payload.listens.len().min(256));
+			let mut unique = Vec::with_capacity(parsed.payload.listens.len().min(256));
+			for listen in &parsed.payload.listens {
+				let artist = listen.track_metadata.artist_name.trim();
+				let Some(album) = listen.track_metadata.release_name.as_deref().map(str::trim)
+				else {
+					continue;
+				};
+				if artist.is_empty() || album.is_empty() {
+					continue;
+				}
+				if seen.insert((artist, album)) {
+					unique.push((artist, album));
+				}
+			}
+			let chosen_len = unique.len().min(limit as usize);
+			let (chosen, _) = unique.partial_shuffle(&mut rand::rng(), chosen_len);
+			chosen
+				.iter()
+				.map(|&(artist, album)| ListenBrainzAlbum {
+					artist: artist.to_owned(),
+					album: album.to_owned(),
+				})
+				.collect()
 		} else {
-			let listens = self.fetch_user_listens(username, token, 1000).await?;
-			dedupe_albums(listens, None)
+			Vec::new()
 		};
 
-		albums.shuffle(&mut rand::rng());
-		albums.truncate(limit as usize);
 		tracing::debug!(
 			username = %username,
 			limit,
@@ -471,11 +513,41 @@ impl ListenBrainzClient {
 		token: Option<&str>,
 		limit: u32,
 	) -> Result<Vec<ListenBrainzAlbum>, ListenBrainzError> {
+		let limit_usize = limit as usize;
+		if limit_usize == 0 {
+			return Ok(Vec::new());
+		}
+
 		let fetch_count = limit.saturating_mul(4).clamp(50, 1000);
-		let listens = self
-			.fetch_user_listens(username, token, fetch_count)
-			.await?;
-		let albums = dedupe_albums(listens, Some(limit as usize));
+		let Some(body) = self
+			.fetch_user_listens_raw(username, token, fetch_count)
+			.await?
+		else {
+			return Ok(Vec::new());
+		};
+		let parsed: UserListensResponse<'_> = serde_json::from_slice(&body)?;
+
+		let mut seen = HashSet::with_capacity(limit_usize);
+		let mut albums = Vec::with_capacity(limit_usize);
+		for listen in &parsed.payload.listens {
+			if albums.len() >= limit_usize {
+				break;
+			}
+			let artist = listen.track_metadata.artist_name.trim();
+			let Some(album) = listen.track_metadata.release_name.as_deref().map(str::trim) else {
+				continue;
+			};
+			if artist.is_empty() || album.is_empty() {
+				continue;
+			}
+			if seen.insert((artist, album)) {
+				albums.push(ListenBrainzAlbum {
+					artist: artist.to_owned(),
+					album: album.to_owned(),
+				});
+			}
+		}
+
 		tracing::debug!(
 			username = %username,
 			limit,
@@ -492,6 +564,11 @@ impl ListenBrainzClient {
 		token: Option<&str>,
 		limit: u32,
 	) -> Result<Vec<ListenBrainzAlbum>, ListenBrainzError> {
+		let limit_usize = limit as usize;
+		if limit_usize == 0 {
+			return Ok(Vec::new());
+		}
+
 		let url = format!(
 			"{}/1/user/{}/fresh_releases",
 			self.base_url,
@@ -503,10 +580,7 @@ impl ListenBrainzClient {
 			("future", "false"),
 			("days", "90"),
 		];
-		let auth_header = token
-			.map(str::trim)
-			.filter(|t| !t.is_empty())
-			.map(|t| format!("Token {t}"));
+		let auth_header = auth_header_value(token);
 
 		let res = self
 			.send_with_fallback(|client| {
@@ -526,37 +600,47 @@ impl ListenBrainzClient {
 			);
 			return Ok(Vec::new());
 		}
-		let body_text = res.text().await?;
+		let body = res.bytes().await?;
 		if !status.is_success() {
+			let body_text = String::from_utf8_lossy(&body);
 			return Err(Self::api_error_from_response(status, &body_text));
 		}
 
-		let parsed: FreshReleasesResponse = serde_json::from_str(&body_text)?;
-		let mut entries: Vec<_> = parsed
-			.payload
-			.releases
-			.into_iter()
-			.filter_map(|entry| {
-				let artist = entry.artist_credit_name.trim().to_string();
-				let album = entry.release_name.trim().to_string();
-				if artist.is_empty() || album.is_empty() {
-					None
-				} else {
-					Some((
-						entry.release_date,
-						entry.confidence.unwrap_or(0),
-						ListenBrainzAlbum { artist, album },
-					))
-				}
-			})
-			.collect();
+		let parsed: FreshReleasesResponse<'_> = serde_json::from_slice(&body)?;
+		let mut entries: Vec<(&str, i64, &str, &str)> =
+			Vec::with_capacity(parsed.payload.releases.len());
+		for entry in &parsed.payload.releases {
+			let artist = entry.artist_credit_name.trim();
+			let album = entry.release_name.trim();
+			if artist.is_empty() || album.is_empty() {
+				continue;
+			}
+			entries.push((
+				entry.release_date.as_ref(),
+				entry.confidence.unwrap_or(0),
+				artist,
+				album,
+			));
+		}
 
-		entries.sort_unstable_by(|(date_a, conf_a, _), (date_b, conf_b, _)| {
+		entries.sort_unstable_by(|(date_a, conf_a, _, _), (date_b, conf_b, _, _)| {
 			date_b.cmp(date_a).then_with(|| conf_b.cmp(conf_a))
 		});
 
-		let albums = entries.into_iter().map(|(_, _, album)| album).collect();
-		let albums = dedupe_albums(albums, Some(limit as usize));
+		let mut seen = HashSet::with_capacity(limit_usize.min(entries.len()));
+		let mut albums = Vec::with_capacity(limit_usize.min(entries.len()));
+		for (_, _, artist, album) in entries {
+			if albums.len() >= limit_usize {
+				break;
+			}
+			if seen.insert((artist, album)) {
+				albums.push(ListenBrainzAlbum {
+					artist: artist.to_owned(),
+					album: album.to_owned(),
+				});
+			}
+		}
+
 		tracing::debug!(
 			username = %username,
 			limit,
@@ -582,9 +666,10 @@ impl ListenBrainzClient {
 			return Ok(());
 		}
 
+		let items = [build_listen_payload(None, track, artist, album, duration)];
 		let payload = SubmitListensRequest {
 			listen_type: "playing_now",
-			payload: vec![build_listen_payload(None, track, artist, album, duration)],
+			payload: &items,
 		};
 		self.submit_listens(token, &payload).await
 	}
@@ -594,33 +679,61 @@ impl ListenBrainzClient {
 		token: &str,
 		tracks: &[ScrobbleTrack],
 	) -> Result<(), ListenBrainzError> {
-		let valid_tracks: Vec<_> = tracks
-			.iter()
-			.filter_map(|t| {
-				let track = t.track.trim();
-				let artist = t.artist.trim();
-				if track.is_empty() || artist.is_empty() {
-					tracing::debug!(
-						"Skipping ListenBrainz scrobble entry due to empty track or artist"
-					);
-					None
-				} else {
-					Some((track, artist, t.album.as_deref(), t.duration, t.timestamp))
-				}
-			})
-			.collect();
+		if let [single] = tracks {
+			let track = single.track.trim();
+			let artist = single.artist.trim();
+			if track.is_empty() || artist.is_empty() {
+				tracing::debug!(
+					"Skipping ListenBrainz scrobble entry due to empty track or artist"
+				);
+				return Ok(());
+			}
+			let items = [build_listen_payload(
+				Some(single.timestamp),
+				track,
+				artist,
+				single.album.as_deref(),
+				single.duration,
+			)];
+			let payload = SubmitListensRequest {
+				listen_type: "single",
+				payload: &items,
+			};
+			return self.submit_listens(token, &payload).await;
+		}
 
-		for chunk in valid_tracks.chunks(MAX_LISTENS_PER_REQUEST) {
-			let listen_type = if chunk.len() == 1 { "single" } else { "import" };
-			let items = chunk
-				.iter()
-				.map(|&(track, artist, album, duration, timestamp)| {
-					build_listen_payload(Some(timestamp), track, artist, album, duration)
-				})
-				.collect();
+		let mut batch = Vec::with_capacity(tracks.len().min(MAX_LISTENS_PER_REQUEST));
+		for t in tracks {
+			let track = t.track.trim();
+			let artist = t.artist.trim();
+			if track.is_empty() || artist.is_empty() {
+				tracing::debug!(
+					"Skipping ListenBrainz scrobble entry due to empty track or artist"
+				);
+				continue;
+			}
+			batch.push(build_listen_payload(
+				Some(t.timestamp),
+				track,
+				artist,
+				t.album.as_deref(),
+				t.duration,
+			));
+			if batch.len() == MAX_LISTENS_PER_REQUEST {
+				let payload = SubmitListensRequest {
+					listen_type: "import",
+					payload: &batch,
+				};
+				self.submit_listens(token, &payload).await?;
+				batch.clear();
+			}
+		}
+
+		if !batch.is_empty() {
+			let listen_type = if batch.len() == 1 { "single" } else { "import" };
 			let payload = SubmitListensRequest {
 				listen_type,
-				payload: items,
+				payload: &batch,
 			};
 			self.submit_listens(token, &payload).await?;
 		}
@@ -632,17 +745,14 @@ impl ListenBrainzClient {
 		token: &str,
 		payload: &SubmitListensRequest<'_>,
 	) -> Result<(), ListenBrainzError> {
-		let token = token.trim();
-		if token.is_empty() {
+		let Some(auth_header) = auth_header_value(Some(token)) else {
 			return Err(ListenBrainzError::InvalidToken);
-		}
+		};
 
-		let url = format!("{}/1/submit-listens", self.base_url);
-		let auth_header = format!("Token {token}");
 		let res = self
 			.send_with_fallback(|client| {
 				client
-					.post(&url)
+					.post(&self.submit_listens_url)
 					.header("Authorization", &auth_header)
 					.json(payload)
 			})
@@ -657,23 +767,6 @@ impl ListenBrainzClient {
 		}
 		Ok(())
 	}
-}
-
-fn dedupe_albums(listens: Vec<ListenBrainzAlbum>, max: Option<usize>) -> Vec<ListenBrainzAlbum> {
-	let capacity = max.unwrap_or(listens.len());
-	let mut seen = HashSet::with_capacity(capacity);
-	let mut albums = Vec::with_capacity(capacity);
-
-	for item in listens {
-		if max.is_some_and(|limit| albums.len() >= limit) {
-			break;
-		}
-		if seen.insert(item.clone()) {
-			albums.push(item);
-		}
-	}
-
-	albums
 }
 
 fn build_listen_payload<'a>(
@@ -700,84 +793,106 @@ fn build_listen_payload<'a>(
 	}
 }
 
+#[derive(Serialize)]
+struct TopReleasesQuery<'a> {
+	range: &'a str,
+	count: u32,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	offset: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorBody<'a> {
+	#[serde(default, borrow)]
+	error: Option<Cow<'a, str>>,
+	#[serde(default, borrow)]
+	message: Option<Cow<'a, str>>,
+}
+
 #[derive(Debug, Deserialize)]
-struct ValidateTokenResponse {
+struct ValidateTokenResponse<'a> {
 	#[serde(default)]
 	valid: bool,
-	user_name: Option<String>,
+	#[serde(default, borrow)]
+	user_name: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct StatsReleasesResponse {
-	payload: StatsReleasesPayload,
+struct StatsReleasesResponse<'a> {
+	#[serde(borrow)]
+	payload: StatsReleasesPayload<'a>,
 }
 
 #[derive(Debug, Deserialize)]
-struct StatsReleasesPayload {
-	#[serde(default)]
-	releases: Vec<StatsReleaseEntry>,
+struct StatsReleasesPayload<'a> {
+	#[serde(default, borrow)]
+	releases: Vec<StatsReleaseEntry<'a>>,
 	#[serde(default)]
 	total_release_count: u32,
 }
 
 #[derive(Debug, Deserialize)]
-struct StatsReleaseEntry {
-	#[serde(default)]
-	artist_name: String,
-	#[serde(default)]
-	release_name: String,
+struct StatsReleaseEntry<'a> {
+	#[serde(default, borrow)]
+	artist_name: Cow<'a, str>,
+	#[serde(default, borrow)]
+	release_name: Cow<'a, str>,
 }
 
 #[derive(Debug, Deserialize)]
-struct FreshReleasesResponse {
-	payload: FreshReleasesPayload,
+struct FreshReleasesResponse<'a> {
+	#[serde(borrow)]
+	payload: FreshReleasesPayload<'a>,
 }
 
 #[derive(Debug, Deserialize)]
-struct FreshReleasesPayload {
-	#[serde(default)]
-	releases: Vec<FreshReleaseEntry>,
+struct FreshReleasesPayload<'a> {
+	#[serde(default, borrow)]
+	releases: Vec<FreshReleaseEntry<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct FreshReleaseEntry {
-	#[serde(default)]
-	artist_credit_name: String,
-	#[serde(default)]
-	release_name: String,
-	#[serde(default)]
-	release_date: String,
+struct FreshReleaseEntry<'a> {
+	#[serde(default, borrow)]
+	artist_credit_name: Cow<'a, str>,
+	#[serde(default, borrow)]
+	release_name: Cow<'a, str>,
+	#[serde(default, borrow)]
+	release_date: Cow<'a, str>,
 	#[serde(default)]
 	confidence: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
-struct UserListensResponse {
-	payload: UserListensPayload,
+struct UserListensResponse<'a> {
+	#[serde(borrow)]
+	payload: UserListensPayload<'a>,
 }
 
 #[derive(Debug, Deserialize)]
-struct UserListensPayload {
-	#[serde(default)]
-	listens: Vec<UserListenEntry>,
+struct UserListensPayload<'a> {
+	#[serde(default, borrow)]
+	listens: Vec<UserListenEntry<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct UserListenEntry {
-	track_metadata: ListenTrackMetadata,
+struct UserListenEntry<'a> {
+	#[serde(borrow)]
+	track_metadata: ListenTrackMetadata<'a>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ListenTrackMetadata {
-	#[serde(default)]
-	artist_name: String,
-	release_name: Option<String>,
+struct ListenTrackMetadata<'a> {
+	#[serde(default, borrow)]
+	artist_name: Cow<'a, str>,
+	#[serde(default, borrow)]
+	release_name: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug, Serialize)]
 struct SubmitListensRequest<'a> {
 	listen_type: &'a str,
-	payload: Vec<SubmitListenItem<'a>>,
+	payload: &'a [SubmitListenItem<'a>],
 }
 
 #[derive(Debug, Serialize)]
@@ -819,31 +934,30 @@ async fn unlink_api(
 	manager: web::Data<TidalClientManager>,
 ) -> impl Responder {
 	let Some(tidal_user_id) = extract_user_id(&req, &manager).await else {
-		return HttpResponse::Unauthorized().json(serde_json::json!({
-			"error": "Unauthorized"
-		}));
+		return HttpResponse::Unauthorized()
+			.content_type("application/json")
+			.body(r#"{"error":"Unauthorized"}"#);
 	};
 
 	let body = body.into_inner();
-	if !manager
+	match manager
 		.db
-		.verify_user_ownership(&body.username, &tidal_user_id)
+		.unlink_listenbrainz_account_for_owner(&body.username, &tidal_user_id)
 		.await
-		.unwrap_or(false)
 	{
-		return HttpResponse::Forbidden().json(serde_json::json!({
-			"error": "User not found or does not belong to this Tidal account"
-		}));
+		Ok(true) => HttpResponse::Ok()
+			.content_type("application/json")
+			.body(r#"{"success":true}"#),
+		Ok(false) => HttpResponse::Forbidden()
+			.content_type("application/json")
+			.body(r#"{"error":"User not found or does not belong to this Tidal account"}"#),
+		Err(error) => {
+			tracing::error!(error = %error, "Failed to unlink ListenBrainz account");
+			HttpResponse::InternalServerError()
+				.content_type("application/json")
+				.body(r#"{"error":"Failed to unlink ListenBrainz account"}"#)
+		}
 	}
-
-	if let Err(error) = manager.db.unlink_listenbrainz_account(&body.username).await {
-		tracing::error!(error = %error, "Failed to unlink ListenBrainz account");
-		return HttpResponse::InternalServerError().json(serde_json::json!({
-			"error": "Failed to unlink ListenBrainz account"
-		}));
-	}
-
-	HttpResponse::Ok().json(serde_json::json!({ "success": true }))
 }
 
 async fn unlink_form(
@@ -863,25 +977,22 @@ async fn unlink_form(
 	};
 
 	let form = form.into_inner();
-	let status = if !manager
+	let status = match manager
 		.db
-		.verify_user_ownership(&form.username, &tidal_user_id)
+		.unlink_listenbrainz_account_for_owner(&form.username, &tidal_user_id)
 		.await
-		.unwrap_or(false)
 	{
-		StatusMessage::Error("User not found or does not belong to this Tidal account".into())
-	} else if manager
-		.db
-		.unlink_listenbrainz_account(&form.username)
-		.await
-		.is_ok()
-	{
-		StatusMessage::Success(format!(
+		Ok(true) => StatusMessage::Success(format!(
 			"ListenBrainz account unlinked for \"{}\"",
 			form.username
-		))
-	} else {
-		StatusMessage::Error("Failed to unlink ListenBrainz account".into())
+		)),
+		Ok(false) => {
+			StatusMessage::Error("User not found or does not belong to this Tidal account".into())
+		}
+		Err(error) => {
+			tracing::error!(error = %error, "Failed to unlink ListenBrainz account");
+			StatusMessage::Error("Failed to unlink ListenBrainz account".into())
+		}
 	};
 
 	render_user_update(&req, &session, &manager, &tidal_user_id, Some(status)).await
@@ -972,15 +1083,16 @@ mod tests {
 
 	#[test]
 	fn test_submit_listens_serialization() {
+		let np_items = [build_listen_payload(
+			None,
+			"Track One",
+			"Artist One",
+			Some("  "),
+			Some(0),
+		)];
 		let now_playing = SubmitListensRequest {
 			listen_type: "playing_now",
-			payload: vec![build_listen_payload(
-				None,
-				"Track One",
-				"Artist One",
-				Some("  "),
-				Some(0),
-			)],
+			payload: &np_items,
 		};
 		let np_json = serde_json::to_value(&now_playing).expect("serialize playing_now");
 		assert_eq!(np_json["listen_type"], "playing_now");
@@ -1000,15 +1112,16 @@ mod tests {
 			"tss"
 		);
 
+		let single_items = [build_listen_payload(
+			Some(1_700_000_000),
+			"Track Two",
+			"Artist Two",
+			Some("Album Two"),
+			Some(213),
+		)];
 		let single = SubmitListensRequest {
 			listen_type: "single",
-			payload: vec![build_listen_payload(
-				Some(1_700_000_000),
-				"Track Two",
-				"Artist Two",
-				Some("Album Two"),
-				Some(213),
-			)],
+			payload: &single_items,
 		};
 		let single_json = serde_json::to_value(&single).expect("serialize single");
 		assert_eq!(single_json["listen_type"], "single");
@@ -1022,12 +1135,13 @@ mod tests {
 			213_000
 		);
 
+		let import_items = [
+			build_listen_payload(Some(100), "T1", "A1", None, Some(10)),
+			build_listen_payload(Some(200), "T2", "A2", Some("Al2"), None),
+		];
 		let import = SubmitListensRequest {
 			listen_type: "import",
-			payload: vec![
-				build_listen_payload(Some(100), "T1", "A1", None, Some(10)),
-				build_listen_payload(Some(200), "T2", "A2", Some("Al2"), None),
-			],
+			payload: &import_items,
 		};
 		let import_json = serde_json::to_value(&import).expect("serialize import");
 		assert_eq!(import_json["listen_type"], "import");
@@ -1520,5 +1634,48 @@ mod tests {
 			}
 			other => panic!("Unexpected error variant: {other:?}"),
 		}
+	}
+
+	#[tokio::test]
+	async fn test_borrowed_deserialization_handles_escaped_strings_and_pagination() {
+		let (base_url, _handle) = spawn_mock_server(vec![
+			("204 No Content", String::new()),
+			("204 No Content", String::new()),
+			("204 No Content", String::new()),
+			("204 No Content", String::new()),
+			(
+				"200 OK",
+				r#"{
+					"payload": {
+						"listens": [
+							{"track_metadata": {"artist_name": "AC\/DC", "release_name": "Back \"In\" Black"}},
+							{"track_metadata": {"artist_name": "AC/DC", "release_name": "Back \"In\" Black"}},
+							{"track_metadata": {"artist_name": "  Bj\u00f6rk  ", "release_name": "  Homogenic  "}}
+						]
+					}
+				}"#
+				.to_string(),
+			),
+		])
+		.await;
+
+		let client = ListenBrainzClient::with_base_url(base_url);
+		let albums = client
+			.top_albums("alice", None, 2, Some(0))
+			.await
+			.expect("escaped listens fallback");
+		assert_eq!(
+			albums,
+			vec![
+				ListenBrainzAlbum {
+					artist: "AC/DC".to_string(),
+					album: r#"Back "In" Black"#.to_string(),
+				},
+				ListenBrainzAlbum {
+					artist: "Björk".to_string(),
+					album: "Homogenic".to_string(),
+				},
+			]
+		);
 	}
 }

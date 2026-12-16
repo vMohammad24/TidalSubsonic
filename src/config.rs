@@ -1,12 +1,22 @@
 use serde::Deserialize;
 use std::net::IpAddr;
 
+const DEFAULT_MAX_HTTP_WORKERS: usize = 4;
+const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
+const DEFAULT_DB_IDLE_TIMEOUT_SECS: u64 = 120;
+
 fn env_flag_enabled(value: Option<&str>) -> bool {
 	value.is_some_and(|value| {
-		matches!(
-			value.trim().to_ascii_lowercase().as_str(),
-			"1" | "true" | "yes"
-		)
+		let trimmed = value.trim();
+		trimmed == "1"
+			|| trimmed.eq_ignore_ascii_case("true")
+			|| trimmed.eq_ignore_ascii_case("yes")
+	})
+}
+
+fn default_http_workers() -> usize {
+	std::thread::available_parallelism().map_or(2, |parallelism| {
+		parallelism.get().clamp(1, DEFAULT_MAX_HTTP_WORKERS)
 	})
 }
 
@@ -15,6 +25,9 @@ pub struct AppConfig {
 	pub database_url: String,
 	pub host: String,
 	pub port: u16,
+	pub http_workers: usize,
+	pub db_max_connections: u32,
+	pub db_idle_timeout_secs: u64,
 	pub default_country_code: String,
 	pub request_timeout_secs: u64,
 	pub max_http_retries: u32,
@@ -51,6 +64,15 @@ impl AppConfig {
 				.unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/tss".into()),
 			host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into()),
 			port: parse_positive_env("PORT", 3000),
+			http_workers: parse_positive_env("HTTP_WORKERS", default_http_workers()),
+			db_max_connections: parse_positive_env(
+				"DB_MAX_CONNECTIONS",
+				DEFAULT_DB_MAX_CONNECTIONS,
+			),
+			db_idle_timeout_secs: parse_positive_env(
+				"DB_IDLE_TIMEOUT_SECS",
+				DEFAULT_DB_IDLE_TIMEOUT_SECS,
+			),
 			default_country_code: std::env::var("DEFAULT_COUNTRY_CODE")
 				.unwrap_or_else(|_| "US".into()),
 			request_timeout_secs: parse_positive_env("REQUEST_TIMEOUT_SECS", 15),
@@ -85,6 +107,9 @@ mod tests {
 		assert!(config.dash_stream_concurrency > 0);
 		assert!(config.cache_ttl_secs > 0);
 		assert!(config.prometheus_port > 0);
+		assert!(config.http_workers >= 1);
+		assert!(config.db_max_connections >= 1);
+		assert!(config.db_idle_timeout_secs >= 1);
 	}
 
 	#[test]

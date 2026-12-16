@@ -1,14 +1,16 @@
 use std::sync::OnceLock;
 
 use aes_gcm::{
-	Aes256Gcm, Key, Nonce,
-	aead::{Aead, AeadCore, KeyInit, OsRng},
+	Aes256Gcm, Key, Nonce, Tag,
+	aead::{AeadCore, AeadInPlace, KeyInit, OsRng},
 };
 use base64::Engine;
 use thiserror::Error;
 
 pub const ENCRYPTION_KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const STACK_BUF_LEN: usize = 2048;
 
 #[derive(Error, Debug)]
 pub enum CryptoError {
@@ -45,41 +47,139 @@ impl CryptoCipher {
 
 	pub fn encrypt(&self, plaintext: &str) -> Result<String, CryptoError> {
 		let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+		let plain_bytes = plaintext.as_bytes();
+		let data_end = NONCE_LEN + plain_bytes.len();
+		let total_len = data_end + TAG_LEN;
 
-		let ciphertext = self
-			.cipher
-			.encrypt(&nonce, plaintext.as_bytes())
-			.map_err(|e| CryptoError::EncryptionFailed(e.to_string()))?;
+		if total_len <= STACK_BUF_LEN {
+			let mut buf = [0u8; STACK_BUF_LEN];
+			buf[..NONCE_LEN].copy_from_slice(&nonce);
+			buf[NONCE_LEN..data_end].copy_from_slice(plain_bytes);
+			let tag = self
+				.cipher
+				.encrypt_in_place_detached(&nonce, b"", &mut buf[NONCE_LEN..data_end])
+				.map_err(|e| CryptoError::EncryptionFailed(e.to_string()))?;
+			buf[data_end..total_len].copy_from_slice(&tag);
+			return Ok(base64::engine::general_purpose::STANDARD.encode(&buf[..total_len]));
+		}
 
-		let mut combined = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+		let mut combined = Vec::with_capacity(total_len);
 		combined.extend_from_slice(&nonce);
-		combined.extend_from_slice(&ciphertext);
+		combined.extend_from_slice(plain_bytes);
+		let tag = self
+			.cipher
+			.encrypt_in_place_detached(&nonce, b"", &mut combined[NONCE_LEN..data_end])
+			.map_err(|e| CryptoError::EncryptionFailed(e.to_string()))?;
+		combined.extend_from_slice(&tag);
 
-		Ok(base64::engine::general_purpose::STANDARD.encode(combined))
+		Ok(base64::engine::general_purpose::STANDARD.encode(&combined))
 	}
 
-	pub fn decrypt(&self, encrypted_b64: &str) -> Result<String, CryptoError> {
-		let combined = base64::engine::general_purpose::STANDARD.decode(encrypted_b64)?;
-
+	fn decrypt_in_place<'a>(&self, combined: &'a mut [u8]) -> Result<&'a mut [u8], CryptoError> {
 		if combined.len() < NONCE_LEN {
 			return Err(CryptoError::InvalidLength);
 		}
+		if combined.len() < NONCE_LEN + TAG_LEN {
+			return Err(CryptoError::DecryptionFailed("aead::Error".into()));
+		}
 
-		let (nonce_bytes, ciphertext) = combined.split_at(NONCE_LEN);
-		let nonce = Nonce::from_slice(nonce_bytes);
+		let (nonce_bytes, rest) = combined.split_at_mut(NONCE_LEN);
+		let payload_len = rest.len() - TAG_LEN;
+		let (payload, tag_bytes) = rest.split_at_mut(payload_len);
 
-		let decrypted = self
-			.cipher
-			.decrypt(nonce, ciphertext)
+		self.cipher
+			.decrypt_in_place_detached(
+				Nonce::from_slice(nonce_bytes),
+				b"",
+				payload,
+				Tag::from_slice(tag_bytes),
+			)
 			.map_err(|e| CryptoError::DecryptionFailed(e.to_string()))?;
 
-		String::from_utf8(decrypted)
+		Ok(payload)
+	}
+
+	pub fn decrypt(&self, encrypted_b64: &str) -> Result<String, CryptoError> {
+		if base64::decoded_len_estimate(encrypted_b64.len()) <= STACK_BUF_LEN {
+			let mut stack_buf = [0u8; STACK_BUF_LEN];
+			match base64::engine::general_purpose::STANDARD
+				.decode_slice(encrypted_b64, &mut stack_buf)
+			{
+				Ok(decoded_len) => {
+					let payload = self.decrypt_in_place(&mut stack_buf[..decoded_len])?;
+					let result = std::str::from_utf8(payload)
+						.map(String::from)
+						.map_err(|_| CryptoError::DecryptionFailed("Invalid UTF-8".into()));
+					payload.fill(0);
+					return result;
+				}
+				Err(base64::DecodeSliceError::DecodeError(err)) => {
+					return Err(CryptoError::Base64Decode(err));
+				}
+				Err(base64::DecodeSliceError::OutputSliceTooSmall) => {}
+			}
+		}
+
+		let mut combined = base64::engine::general_purpose::STANDARD.decode(encrypted_b64)?;
+		let payload_len = self.decrypt_in_place(&mut combined)?.len();
+		combined.copy_within(NONCE_LEN..NONCE_LEN + payload_len, 0);
+		combined.truncate(payload_len);
+
+		String::from_utf8(combined)
 			.map_err(|_| CryptoError::DecryptionFailed("Invalid UTF-8".into()))
+	}
+
+	pub fn decrypt_eq(&self, encrypted_b64: &str, expected: &[u8]) -> Result<bool, CryptoError> {
+		if base64::decoded_len_estimate(encrypted_b64.len()) <= STACK_BUF_LEN {
+			let mut stack_buf = [0u8; STACK_BUF_LEN];
+			match base64::engine::general_purpose::STANDARD
+				.decode_slice(encrypted_b64, &mut stack_buf)
+			{
+				Ok(decoded_len) => {
+					let payload = self.decrypt_in_place(&mut stack_buf[..decoded_len])?;
+					let matched = crate::util::constant_time_eq(payload, expected);
+					payload.fill(0);
+					return Ok(matched);
+				}
+				Err(base64::DecodeSliceError::DecodeError(err)) => {
+					return Err(CryptoError::Base64Decode(err));
+				}
+				Err(base64::DecodeSliceError::OutputSliceTooSmall) => {}
+			}
+		}
+
+		let mut combined = base64::engine::general_purpose::STANDARD.decode(encrypted_b64)?;
+		let payload = self.decrypt_in_place(&mut combined)?;
+		let matched = crate::util::constant_time_eq(payload, expected);
+		payload.fill(0);
+		Ok(matched)
 	}
 }
 
 pub fn validate_key(key_b64: &str) -> Result<[u8; ENCRYPTION_KEY_LEN], CryptoError> {
-	let key_bytes = base64::engine::general_purpose::STANDARD.decode(key_b64.trim())?;
+	let trimmed = key_b64.trim();
+	if base64::decoded_len_estimate(trimmed.len()) <= 64 {
+		let mut stack_buf = [0u8; 64];
+		match base64::engine::general_purpose::STANDARD.decode_slice(trimmed, &mut stack_buf) {
+			Ok(actual) => {
+				if actual == ENCRYPTION_KEY_LEN {
+					let mut key = [0u8; ENCRYPTION_KEY_LEN];
+					key.copy_from_slice(&stack_buf[..ENCRYPTION_KEY_LEN]);
+					return Ok(key);
+				}
+				return Err(CryptoError::InvalidKeyLength {
+					expected: ENCRYPTION_KEY_LEN,
+					actual,
+				});
+			}
+			Err(base64::DecodeSliceError::DecodeError(err)) => {
+				return Err(CryptoError::Base64Decode(err));
+			}
+			Err(base64::DecodeSliceError::OutputSliceTooSmall) => {}
+		}
+	}
+
+	let key_bytes = base64::engine::general_purpose::STANDARD.decode(trimmed)?;
 	let actual = key_bytes.len();
 	key_bytes
 		.try_into()
@@ -119,6 +219,10 @@ pub fn encrypt_string(plain_password: &str) -> Result<String, CryptoError> {
 
 pub fn decrypt_string(encrypted_b64: &str) -> Result<String, CryptoError> {
 	global_cipher()?.decrypt(encrypted_b64)
+}
+
+pub fn decrypt_and_compare(encrypted_b64: &str, expected: &[u8]) -> Result<bool, CryptoError> {
+	global_cipher()?.decrypt_eq(encrypted_b64, expected)
 }
 
 #[cfg(test)]
@@ -231,5 +335,33 @@ mod tests {
 				actual: 0
 			})
 		));
+	}
+
+	#[test]
+	fn test_encrypt_decrypt_large_payload_heap_fallback() {
+		let cipher = test_cipher();
+		let large_secret = "x".repeat(STACK_BUF_LEN + 1024);
+		let encrypted = cipher.encrypt(&large_secret).expect("encrypt large");
+		let decrypted = cipher.decrypt(&encrypted).expect("decrypt large");
+		assert_eq!(decrypted, large_secret);
+		assert!(
+			cipher
+				.decrypt_eq(&encrypted, large_secret.as_bytes())
+				.expect("decrypt_eq large")
+		);
+		assert!(
+			!cipher
+				.decrypt_eq(&encrypted, b"wrong")
+				.expect("decrypt_eq mismatch large")
+		);
+	}
+
+	#[test]
+	fn test_decrypt_eq_stack_fast_path() {
+		let cipher = test_cipher();
+		let encrypted = cipher.encrypt("p@ssword!").expect("encrypt");
+		assert!(cipher.decrypt_eq(&encrypted, b"p@ssword!").unwrap());
+		assert!(!cipher.decrypt_eq(&encrypted, b"p@ssword?").unwrap());
+		assert!(!cipher.decrypt_eq(&encrypted, b"short").unwrap());
 	}
 }

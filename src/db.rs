@@ -1,6 +1,19 @@
 use chrono::{DateTime, Utc};
-use sqlx::{Pool, Postgres, postgres::PgPoolOptions};
+use sqlx::{
+	Pool, Postgres,
+	postgres::{PgConnectOptions, PgPoolOptions},
+};
+use std::str::FromStr;
+use std::time::Duration;
 use uuid::Uuid;
+
+#[allow(dead_code)]
+const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
+#[allow(dead_code)]
+const DEFAULT_DB_IDLE_TIMEOUT_SECS: u64 = 120;
+const POOL_ACQUIRE_TIMEOUT_SECS: u64 = 10;
+const POOL_MAX_LIFETIME_SECS: u64 = 1800;
+const STATEMENT_CACHE_CAPACITY: usize = 64;
 
 #[derive(
 	Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize, sqlx::Type,
@@ -105,10 +118,30 @@ pub struct UserExportData {
 }
 
 impl DbManager {
+	#[allow(dead_code)]
 	pub async fn new(database_url: &str) -> Result<Self, sqlx::Error> {
+		Self::new_with_options(
+			database_url,
+			DEFAULT_DB_MAX_CONNECTIONS,
+			DEFAULT_DB_IDLE_TIMEOUT_SECS,
+		)
+		.await
+	}
+
+	pub async fn new_with_options(
+		database_url: &str,
+		max_connections: u32,
+		idle_timeout_secs: u64,
+	) -> Result<Self, sqlx::Error> {
+		let connect_options = PgConnectOptions::from_str(database_url)?
+			.statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
 		let pool = PgPoolOptions::new()
-			.max_connections(25)
-			.connect(database_url)
+			.max_connections(max_connections.max(1))
+			.min_connections(0)
+			.acquire_timeout(Duration::from_secs(POOL_ACQUIRE_TIMEOUT_SECS))
+			.idle_timeout(Some(Duration::from_secs(idle_timeout_secs.max(1))))
+			.max_lifetime(Some(Duration::from_secs(POOL_MAX_LIFETIME_SECS)))
+			.connect_with(connect_options)
 			.await?;
 		Ok(Self { pool })
 	}
@@ -197,6 +230,7 @@ impl DbManager {
 		Ok(())
 	}
 
+	#[allow(dead_code)]
 	pub async fn delete_user(&self, username: &str) -> Result<(), sqlx::Error> {
 		sqlx::query!("DELETE FROM subsonic_users WHERE username = $1", username)
 			.execute(&self.pool)
@@ -204,20 +238,33 @@ impl DbManager {
 		Ok(())
 	}
 
+	pub async fn delete_user_for_owner(
+		&self,
+		username: &str,
+		tidal_user_id: &str,
+	) -> Result<bool, sqlx::Error> {
+		let result =
+			sqlx::query("DELETE FROM subsonic_users WHERE username = $1 AND tidal_user_id = $2")
+				.bind(username)
+				.bind(tidal_user_id)
+				.execute(&self.pool)
+				.await?;
+		Ok(result.rows_affected() > 0)
+	}
+
 	pub async fn list_users_for_tidal_account(
 		&self,
 		tidal_user_id: &str,
 	) -> Result<Vec<String>, sqlx::Error> {
-		let rows = sqlx::query!(
+		sqlx::query_scalar!(
 			"SELECT username FROM subsonic_users WHERE tidal_user_id = $1",
 			tidal_user_id
 		)
 		.fetch_all(&self.pool)
-		.await?;
-
-		Ok(rows.into_iter().map(|r| r.username).collect())
+		.await
 	}
 
+	#[allow(dead_code)]
 	pub async fn update_user_feature_flags(
 		&self,
 		username: &str,
@@ -232,6 +279,31 @@ impl DbManager {
 			use_event_batch,
 			username
 		)
+		.execute(&self.pool)
+		.await?;
+		Ok(result.rows_affected() > 0)
+	}
+
+	pub async fn update_user_feature_flags_for_owner(
+		&self,
+		username: &str,
+		tidal_user_id: &str,
+		use_playlists: Option<bool>,
+		use_favorites: Option<bool>,
+		use_event_batch: Option<bool>,
+	) -> Result<bool, sqlx::Error> {
+		let result = sqlx::query(
+			"UPDATE subsonic_users \
+			 SET use_playlists = COALESCE($1, use_playlists), \
+			     use_favorites = COALESCE($2, use_favorites), \
+			     use_event_batch = COALESCE($3, use_event_batch) \
+			 WHERE username = $4 AND tidal_user_id = $5",
+		)
+		.bind(use_playlists)
+		.bind(use_favorites)
+		.bind(use_event_batch)
+		.bind(username)
+		.bind(tidal_user_id)
 		.execute(&self.pool)
 		.await?;
 		Ok(result.rows_affected() > 0)
@@ -270,8 +342,13 @@ impl DbManager {
 		subsonic_username: &str,
 		tidal_user_id: &str,
 	) -> Result<bool, sqlx::Error> {
-		let details = self.get_user_details(subsonic_username).await?;
-		Ok(details.is_some_and(|(owner_id, _, _, _, _)| owner_id == tidal_user_id))
+		sqlx::query_scalar(
+			"SELECT EXISTS(SELECT 1 FROM subsonic_users WHERE username = $1 AND tidal_user_id = $2)",
+		)
+		.bind(subsonic_username)
+		.bind(tidal_user_id)
+		.fetch_one(&self.pool)
+		.await
 	}
 
 	pub async fn link_listenbrainz_account(
@@ -332,6 +409,26 @@ impl DbManager {
 		Ok(())
 	}
 
+	pub async fn unlink_listenbrainz_account_for_owner(
+		&self,
+		subsonic_username: &str,
+		tidal_user_id: &str,
+	) -> Result<bool, sqlx::Error> {
+		sqlx::query_scalar(
+			"WITH owned AS ( \
+				SELECT username FROM subsonic_users WHERE username = $1 AND tidal_user_id = $2 \
+			 ), deleted AS ( \
+				DELETE FROM user_listenbrainz_links \
+				WHERE subsonic_username IN (SELECT username FROM owned) \
+			 ) \
+			 SELECT EXISTS(SELECT 1 FROM owned)",
+		)
+		.bind(subsonic_username)
+		.bind(tidal_user_id)
+		.fetch_one(&self.pool)
+		.await
+	}
+
 	pub async fn record_scrobble(
 		&self,
 		username: &str,
@@ -346,6 +443,38 @@ impl DbManager {
 			played_at,
 			submission,
 		)
+		.execute(&self.pool)
+		.await?;
+		Ok(())
+	}
+
+	/// Batch-insert scrobbles in a single roundtrip using `UNNEST` (ready for Phase 2 Subsonic callers).
+	#[allow(dead_code)]
+	pub async fn record_scrobbles_batch(
+		&self,
+		username: &str,
+		entries: &[(&str, DateTime<Utc>, bool)],
+	) -> Result<(), sqlx::Error> {
+		if entries.is_empty() {
+			return Ok(());
+		}
+		let mut track_ids = Vec::with_capacity(entries.len());
+		let mut played_ats = Vec::with_capacity(entries.len());
+		let mut submissions = Vec::with_capacity(entries.len());
+		for &(track_id, played_at, submission) in entries {
+			track_ids.push(track_id);
+			played_ats.push(played_at);
+			submissions.push(submission);
+		}
+		sqlx::query(
+			"INSERT INTO scrobbles (username, track_id, played_at, submission) \
+			 SELECT $1, u.track_id, u.played_at, u.submission \
+			 FROM UNNEST($2::TEXT[], $3::TIMESTAMPTZ[], $4::BOOL[]) AS u(track_id, played_at, submission)",
+		)
+		.bind(username)
+		.bind(&track_ids)
+		.bind(&played_ats)
+		.bind(&submissions)
 		.execute(&self.pool)
 		.await?;
 		Ok(())
@@ -625,10 +754,21 @@ impl DbManager {
 		username: &str,
 		track_ids: &[String],
 	) -> Result<bool, sqlx::Error> {
+		if track_ids.is_empty() {
+			return sqlx::query_scalar(
+				"SELECT EXISTS(SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2)",
+			)
+			.bind(playlist_id)
+			.bind(username)
+			.fetch_one(&self.pool)
+			.await;
+		}
+
 		let mut tx = self.pool.begin().await?;
 
 		let owned: Option<i32> = sqlx::query_scalar(
-			"SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2 FOR UPDATE",
+			"UPDATE local_playlists SET updated_at = NOW() \
+			 WHERE id = $1 AND username = $2 RETURNING 1",
 		)
 		.bind(playlist_id)
 		.bind(username)
@@ -639,40 +779,15 @@ impl DbManager {
 			return Ok(false);
 		}
 
-		if track_ids.is_empty() {
-			tx.commit().await?;
-			return Ok(true);
-		}
-
-		let max_pos: i32 = sqlx::query_scalar::<_, Option<i32>>(
-			"SELECT MAX(position) FROM local_playlist_tracks WHERE playlist_id = $1",
-		)
-		.bind(playlist_id)
-		.fetch_one(&mut *tx)
-		.await?
-		.unwrap_or(-1);
-
-		let mut next_pos = max_pos + 1;
-		for chunk in track_ids.chunks(5000) {
-			let mut builder = sqlx::QueryBuilder::new(
-				"INSERT INTO local_playlist_tracks (playlist_id, track_id, position) ",
-			);
-
-			builder.push_values(chunk.iter(), |mut b, track_id| {
-				b.push_bind(playlist_id)
-					.push_bind(track_id)
-					.push_bind(next_pos);
-				next_pos += 1;
-			});
-
-			builder.build().execute(&mut *tx).await?;
-		}
-
 		sqlx::query(
-			"UPDATE local_playlists SET updated_at = NOW() WHERE id = $1 AND username = $2",
+			"INSERT INTO local_playlist_tracks (playlist_id, track_id, position) \
+			 SELECT $1, u.track_id, \
+			        COALESCE((SELECT MAX(position) + 1 FROM local_playlist_tracks WHERE playlist_id = $1), 0) \
+			        + (u.ord - 1)::INT \
+			 FROM UNNEST($2::TEXT[]) WITH ORDINALITY AS u(track_id, ord)",
 		)
 		.bind(playlist_id)
-		.bind(username)
+		.bind(track_ids)
 		.execute(&mut *tx)
 		.await?;
 
@@ -689,7 +804,8 @@ impl DbManager {
 		let mut tx = self.pool.begin().await?;
 
 		let owned: Option<i32> = sqlx::query_scalar(
-			"SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2 FOR UPDATE",
+			"UPDATE local_playlists SET updated_at = NOW() \
+			 WHERE id = $1 AND username = $2 RETURNING 1",
 		)
 		.bind(playlist_id)
 		.bind(username)
@@ -705,29 +821,17 @@ impl DbManager {
 			.execute(&mut *tx)
 			.await?;
 
-		let mut next_pos: i32 = 0;
-		for chunk in track_ids.chunks(5000) {
-			let mut builder = sqlx::QueryBuilder::new(
-				"INSERT INTO local_playlist_tracks (playlist_id, track_id, position) ",
-			);
-
-			builder.push_values(chunk.iter(), |mut b, track_id| {
-				b.push_bind(playlist_id)
-					.push_bind(track_id)
-					.push_bind(next_pos);
-				next_pos += 1;
-			});
-
-			builder.build().execute(&mut *tx).await?;
+		if !track_ids.is_empty() {
+			sqlx::query(
+				"INSERT INTO local_playlist_tracks (playlist_id, track_id, position) \
+				 SELECT $1, u.track_id, (u.ord - 1)::INT \
+				 FROM UNNEST($2::TEXT[]) WITH ORDINALITY AS u(track_id, ord)",
+			)
+			.bind(playlist_id)
+			.bind(track_ids)
+			.execute(&mut *tx)
+			.await?;
 		}
-
-		sqlx::query(
-			"UPDATE local_playlists SET updated_at = NOW() WHERE id = $1 AND username = $2",
-		)
-		.bind(playlist_id)
-		.bind(username)
-		.execute(&mut *tx)
-		.await?;
 
 		tx.commit().await?;
 		Ok(true)
@@ -739,6 +843,17 @@ impl DbManager {
 		username: &str,
 		positions: &[i32],
 	) -> Result<bool, sqlx::Error> {
+		let sorted_positions = normalize_removal_positions_desc(positions);
+		if sorted_positions.is_empty() {
+			return sqlx::query_scalar(
+				"SELECT EXISTS(SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2)",
+			)
+			.bind(playlist_id)
+			.bind(username)
+			.fetch_one(&self.pool)
+			.await;
+		}
+
 		let mut tx = self.pool.begin().await?;
 
 		let owned: Option<i32> = sqlx::query_scalar(
@@ -751,12 +866,6 @@ impl DbManager {
 
 		if owned.is_none() {
 			return Ok(false);
-		}
-
-		let sorted_positions = normalize_removal_positions_desc(positions);
-		if sorted_positions.is_empty() {
-			tx.commit().await?;
-			return Ok(true);
 		}
 
 		let deleted = sqlx::query(
@@ -804,6 +913,59 @@ impl DbManager {
 
 		tx.commit().await?;
 		Ok(true)
+	}
+
+	/// Fetch local playlist metadata and ordered track IDs in a single roundtrip (ready for Phase 2).
+	#[allow(dead_code)]
+	pub async fn get_local_playlist_with_tracks(
+		&self,
+		playlist_id: Uuid,
+		username: &str,
+	) -> Result<Option<(LocalPlaylistWithCount, Vec<String>)>, sqlx::Error> {
+		#[derive(sqlx::FromRow)]
+		struct PlaylistWithTracksRow {
+			id: Uuid,
+			username: String,
+			name: String,
+			comment: Option<String>,
+			created_at: DateTime<Utc>,
+			updated_at: DateTime<Utc>,
+			song_count: i64,
+			duration: i64,
+			track_ids: Vec<String>,
+		}
+
+		let row = sqlx::query_as::<_, PlaylistWithTracksRow>(
+			"SELECT \
+				p.id, p.username, p.name, p.comment, p.created_at, p.updated_at, \
+				COUNT(t.track_id) AS song_count, \
+				0::bigint AS duration, \
+				COALESCE(ARRAY_AGG(t.track_id ORDER BY t.position) FILTER (WHERE t.track_id IS NOT NULL), ARRAY[]::TEXT[]) AS track_ids \
+			 FROM local_playlists p \
+			 LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id \
+			 WHERE p.id = $1 AND p.username = $2 \
+			 GROUP BY p.id",
+		)
+		.bind(playlist_id)
+		.bind(username)
+		.fetch_optional(&self.pool)
+		.await?;
+
+		Ok(row.map(|r| {
+			(
+				LocalPlaylistWithCount {
+					id: r.id,
+					username: r.username,
+					name: r.name,
+					comment: r.comment,
+					created_at: r.created_at,
+					updated_at: r.updated_at,
+					song_count: r.song_count,
+					duration: r.duration,
+				},
+				r.track_ids,
+			)
+		}))
 	}
 
 	pub async fn get_local_playlist_tracks(
@@ -914,51 +1076,165 @@ impl DbManager {
 		Ok(())
 	}
 
+	/// Batch-star local tracks in a single DB roundtrip (ready for Phase 2 Subsonic callers).
+	#[allow(dead_code)]
+	pub async fn star_tracks_local_batch(
+		&self,
+		username: &str,
+		track_ids: &[&str],
+	) -> Result<(), sqlx::Error> {
+		if track_ids.is_empty() {
+			return Ok(());
+		}
+		sqlx::query(
+			"INSERT INTO local_favorite_tracks (username, track_id) \
+			 SELECT $1, UNNEST($2::TEXT[]) ON CONFLICT DO NOTHING",
+		)
+		.bind(username)
+		.bind(track_ids)
+		.execute(&self.pool)
+		.await?;
+		Ok(())
+	}
+
+	/// Batch-unstar local tracks in a single DB roundtrip (ready for Phase 2 Subsonic callers).
+	#[allow(dead_code)]
+	pub async fn unstar_tracks_local_batch(
+		&self,
+		username: &str,
+		track_ids: &[&str],
+	) -> Result<(), sqlx::Error> {
+		if track_ids.is_empty() {
+			return Ok(());
+		}
+		sqlx::query("DELETE FROM local_favorite_tracks WHERE username = $1 AND track_id = ANY($2)")
+			.bind(username)
+			.bind(track_ids)
+			.execute(&self.pool)
+			.await?;
+		Ok(())
+	}
+
+	/// Batch-star local albums in a single DB roundtrip (ready for Phase 2 Subsonic callers).
+	#[allow(dead_code)]
+	pub async fn star_albums_local_batch(
+		&self,
+		username: &str,
+		album_ids: &[&str],
+	) -> Result<(), sqlx::Error> {
+		if album_ids.is_empty() {
+			return Ok(());
+		}
+		sqlx::query(
+			"INSERT INTO local_favorite_albums (username, album_id) \
+			 SELECT $1, UNNEST($2::TEXT[]) ON CONFLICT DO NOTHING",
+		)
+		.bind(username)
+		.bind(album_ids)
+		.execute(&self.pool)
+		.await?;
+		Ok(())
+	}
+
+	/// Batch-unstar local albums in a single DB roundtrip (ready for Phase 2 Subsonic callers).
+	#[allow(dead_code)]
+	pub async fn unstar_albums_local_batch(
+		&self,
+		username: &str,
+		album_ids: &[&str],
+	) -> Result<(), sqlx::Error> {
+		if album_ids.is_empty() {
+			return Ok(());
+		}
+		sqlx::query("DELETE FROM local_favorite_albums WHERE username = $1 AND album_id = ANY($2)")
+			.bind(username)
+			.bind(album_ids)
+			.execute(&self.pool)
+			.await?;
+		Ok(())
+	}
+
+	/// Batch-star local artists in a single DB roundtrip (ready for Phase 2 Subsonic callers).
+	#[allow(dead_code)]
+	pub async fn star_artists_local_batch(
+		&self,
+		username: &str,
+		artist_ids: &[&str],
+	) -> Result<(), sqlx::Error> {
+		if artist_ids.is_empty() {
+			return Ok(());
+		}
+		sqlx::query(
+			"INSERT INTO local_favorite_artists (username, artist_id) \
+			 SELECT $1, UNNEST($2::TEXT[]) ON CONFLICT DO NOTHING",
+		)
+		.bind(username)
+		.bind(artist_ids)
+		.execute(&self.pool)
+		.await?;
+		Ok(())
+	}
+
+	/// Batch-unstar local artists in a single DB roundtrip (ready for Phase 2 Subsonic callers).
+	#[allow(dead_code)]
+	pub async fn unstar_artists_local_batch(
+		&self,
+		username: &str,
+		artist_ids: &[&str],
+	) -> Result<(), sqlx::Error> {
+		if artist_ids.is_empty() {
+			return Ok(());
+		}
+		sqlx::query(
+			"DELETE FROM local_favorite_artists WHERE username = $1 AND artist_id = ANY($2)",
+		)
+		.bind(username)
+		.bind(artist_ids)
+		.execute(&self.pool)
+		.await?;
+		Ok(())
+	}
+
 	pub async fn get_local_favorite_tracks(
 		&self,
 		username: &str,
 	) -> Result<Vec<String>, sqlx::Error> {
-		let rows = sqlx::query!(
+		sqlx::query_scalar!(
 			"SELECT track_id FROM local_favorite_tracks WHERE username = $1 ORDER BY created_at DESC",
 			username
 		)
 		.fetch_all(&self.pool)
-		.await?;
-		Ok(rows.into_iter().map(|r| r.track_id).collect())
+		.await
 	}
 
 	pub async fn get_local_favorite_albums(
 		&self,
 		username: &str,
 	) -> Result<Vec<String>, sqlx::Error> {
-		let rows = sqlx::query!(
+		sqlx::query_scalar!(
 			"SELECT album_id FROM local_favorite_albums WHERE username = $1 ORDER BY created_at DESC",
 			username
 		)
 		.fetch_all(&self.pool)
-		.await?;
-		Ok(rows.into_iter().map(|r| r.album_id).collect())
+		.await
 	}
 
 	pub async fn get_local_favorite_artists(
 		&self,
 		username: &str,
 	) -> Result<Vec<String>, sqlx::Error> {
-		let rows = sqlx::query!(
+		sqlx::query_scalar!(
 			"SELECT artist_id FROM local_favorite_artists WHERE username = $1 ORDER BY created_at DESC",
 			username
 		)
 		.fetch_all(&self.pool)
-		.await?;
-		Ok(rows.into_iter().map(|r| r.artist_id).collect())
+		.await
 	}
 
 	pub async fn get_all_local_favorites_map(
 		&self,
 		username: &str,
 	) -> Result<std::collections::HashMap<i64, String>, sqlx::Error> {
-		let mut favorites = std::collections::HashMap::new();
-
 		#[derive(sqlx::FromRow)]
 		struct FavoriteRow {
 			item_id: String,
@@ -978,6 +1254,7 @@ impl DbManager {
 		.fetch_all(&self.pool)
 		.await?;
 
+		let mut favorites = std::collections::HashMap::with_capacity(rows.len());
 		for row in rows {
 			if let Ok(id) = row.item_id.parse::<i64>() {
 				favorites.insert(id, row.created_at.to_rfc3339());
@@ -1796,5 +2073,207 @@ mod tests {
 			.await
 			.expect("Get tracks");
 		assert_eq!(tracks.len(), 5);
+	}
+
+	#[sqlx::test]
+	async fn test_db_owner_scoped_user_mutations_and_lb_unlink(pool: sqlx::PgPool) {
+		let db = DbManager { pool };
+		let (alice, alice_tidal) = setup_test_user(&db).await;
+		let (_bob, bob_tidal) = setup_test_user(&db).await;
+
+		assert!(
+			db.verify_user_ownership(&alice, &alice_tidal)
+				.await
+				.expect("verify own")
+		);
+		assert!(
+			!db.verify_user_ownership(&alice, &bob_tidal)
+				.await
+				.expect("verify non-own")
+		);
+
+		assert!(
+			!db.update_user_feature_flags_for_owner(&alice, &bob_tidal, Some(false), None, None)
+				.await
+				.expect("update non-own")
+		);
+		assert!(
+			db.update_user_feature_flags_for_owner(
+				&alice,
+				&alice_tidal,
+				Some(false),
+				None,
+				Some(true)
+			)
+			.await
+			.expect("update own partial")
+		);
+		let (_, _, use_pl, use_fav, use_eb) = db
+			.get_user_details(&alice)
+			.await
+			.expect("fetch details")
+			.expect("user exists");
+		assert!(!use_pl);
+		assert!(use_fav);
+		assert!(use_eb);
+
+		db.link_listenbrainz_account(&alice, "tok", "lb_alice")
+			.await
+			.expect("link lb");
+		assert!(
+			!db.unlink_listenbrainz_account_for_owner(&alice, &bob_tidal)
+				.await
+				.expect("unlink non-own")
+		);
+		assert!(
+			db.get_listenbrainz_details(&alice)
+				.await
+				.expect("still linked")
+				.is_some()
+		);
+		assert!(
+			db.unlink_listenbrainz_account_for_owner(&alice, &alice_tidal)
+				.await
+				.expect("unlink own")
+		);
+		assert!(
+			db.get_listenbrainz_details(&alice)
+				.await
+				.expect("unlinked")
+				.is_none()
+		);
+		// Idempotent when already unlinked for owned user
+		assert!(
+			db.unlink_listenbrainz_account_for_owner(&alice, &alice_tidal)
+				.await
+				.expect("unlink own idempotent")
+		);
+
+		assert!(
+			!db.delete_user_for_owner(&alice, &bob_tidal)
+				.await
+				.expect("delete non-own")
+		);
+		assert!(
+			db.delete_user_for_owner(&alice, &alice_tidal)
+				.await
+				.expect("delete own")
+		);
+		assert!(
+			db.get_user_details(&alice)
+				.await
+				.expect("deleted")
+				.is_none()
+		);
+	}
+
+	#[sqlx::test]
+	async fn test_db_batch_favorites_scrobbles_and_playlist_with_tracks(pool: sqlx::PgPool) {
+		let db = DbManager { pool };
+		let (username, _) = setup_test_user(&db).await;
+		let (other_user, _) = setup_test_user(&db).await;
+
+		db.star_tracks_local_batch(&username, &["101", "102", "101"])
+			.await
+			.expect("batch star tracks");
+		db.star_albums_local_batch(&username, &["201", "202"])
+			.await
+			.expect("batch star albums");
+		db.star_artists_local_batch(&username, &["301"])
+			.await
+			.expect("batch star artists");
+
+		assert_eq!(
+			db.get_local_favorite_tracks(&username).await.unwrap().len(),
+			2
+		);
+		assert_eq!(
+			db.get_local_favorite_albums(&username).await.unwrap().len(),
+			2
+		);
+		assert_eq!(
+			db.get_local_favorite_artists(&username)
+				.await
+				.unwrap()
+				.len(),
+			1
+		);
+
+		db.unstar_tracks_local_batch(&username, &["101"])
+			.await
+			.expect("batch unstar tracks");
+		db.unstar_albums_local_batch(&username, &["201", "202"])
+			.await
+			.expect("batch unstar albums");
+		db.unstar_artists_local_batch(&username, &["301"])
+			.await
+			.expect("batch unstar artists");
+		assert_eq!(
+			db.get_local_favorite_tracks(&username).await.unwrap(),
+			vec!["102"]
+		);
+		assert!(
+			db.get_local_favorite_albums(&username)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		assert!(
+			db.get_local_favorite_artists(&username)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+
+		let now = DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros())
+			.expect("timestamp");
+		db.record_scrobbles_batch(
+			&username,
+			&[
+				("t1", now - chrono::Duration::minutes(2), true),
+				("t2", now - chrono::Duration::minutes(1), true),
+				("t1", now, true),
+			],
+		)
+		.await
+		.expect("batch scrobbles");
+		let frequent = db
+			.list_frequent_scrobbles(&username, 5)
+			.await
+			.expect("frequent");
+		assert_eq!(frequent.len(), 2);
+		assert_eq!(frequent[0].track_id, "t1");
+
+		let pl = db
+			.create_local_playlist(&username, "Combined", None)
+			.await
+			.expect("create playlist");
+		let (empty_pl, empty_tracks) = db
+			.get_local_playlist_with_tracks(pl.id, &username)
+			.await
+			.expect("get empty")
+			.expect("exists");
+		assert_eq!(empty_pl.song_count, 0);
+		assert!(empty_tracks.is_empty());
+		assert!(
+			db.get_local_playlist_with_tracks(pl.id, &other_user)
+				.await
+				.expect("other user")
+				.is_none()
+		);
+
+		let added = vec!["10".to_string(), "20".to_string(), "30".to_string()];
+		assert!(
+			db.add_tracks_to_local_playlist(pl.id, &username, &added)
+				.await
+				.expect("add batch")
+		);
+		let (filled_pl, filled_tracks) = db
+			.get_local_playlist_with_tracks(pl.id, &username)
+			.await
+			.expect("get filled")
+			.expect("exists");
+		assert_eq!(filled_pl.song_count, 3);
+		assert_eq!(filled_tracks, added);
 	}
 }

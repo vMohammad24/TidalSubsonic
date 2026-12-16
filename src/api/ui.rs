@@ -126,13 +126,23 @@ pub struct UsersListTemplate {
 	pub users: Vec<UserInfo>,
 }
 
-fn escape_html(input: &str) -> String {
-	input
-		.replace('&', "&amp;")
-		.replace('<', "&lt;")
-		.replace('>', "&gt;")
-		.replace('"', "&quot;")
-		.replace('\'', "&#39;")
+fn write_escaped_html(out: &mut String, input: &str) {
+	out.reserve(input.len());
+	let mut last = 0;
+	for (idx, ch) in input.char_indices() {
+		let escaped = match ch {
+			'&' => "&amp;",
+			'<' => "&lt;",
+			'>' => "&gt;",
+			'"' => "&quot;",
+			'\'' => "&#39;",
+			_ => continue,
+		};
+		out.push_str(&input[last..idx]);
+		out.push_str(escaped);
+		last = idx + ch.len_utf8();
+	}
+	out.push_str(&input[last..]);
 }
 
 pub(crate) async fn render_user_update(
@@ -151,22 +161,26 @@ pub(crate) async fn render_user_update(
 		let users = get_users_info(tidal_user_id, &manager.db).await;
 		let template = UsersListTemplate { users };
 		match template.render() {
-			Ok(html) => {
-				let mut response_body = html;
-				if let Some(s) = status {
-					let oob_notification = match s {
-						StatusMessage::Success(m) => format!(
-							r#"<div id="notification" hx-swap-oob="true" class="notification success">{}</div>"#,
-							escape_html(&m)
-						),
-						StatusMessage::Error(m) => format!(
-							r#"<div id="notification" hx-swap-oob="true" class="notification error">Error: {}</div>"#,
-							escape_html(&m)
-						),
-					};
-					response_body.push_str(&oob_notification);
-				} else {
-					response_body.push_str(r#"<div id="notification" hx-swap-oob="true"></div>"#);
+			Ok(mut response_body) => {
+				match status {
+					Some(StatusMessage::Success(m)) => {
+						response_body.push_str(
+							r#"<div id="notification" hx-swap-oob="true" class="notification success">"#,
+						);
+						write_escaped_html(&mut response_body, &m);
+						response_body.push_str("</div>");
+					}
+					Some(StatusMessage::Error(m)) => {
+						response_body.push_str(
+							r#"<div id="notification" hx-swap-oob="true" class="notification error">Error: "#,
+						);
+						write_escaped_html(&mut response_body, &m);
+						response_body.push_str("</div>");
+					}
+					None => {
+						response_body
+							.push_str(r#"<div id="notification" hx-swap-oob="true"></div>"#);
+					}
 				}
 
 				HttpResponse::build(status_code)
@@ -210,11 +224,10 @@ pub async fn home(
 	let q = query.into_inner();
 	let status_message = resolve_home_status(&q, get_flash(&session));
 
-	let server_url = format!(
-		"{}://{}",
-		req.connection_info().scheme(),
-		req.connection_info().host()
-	);
+	let server_url = {
+		let conn_info = req.connection_info();
+		format!("{}://{}", conn_info.scheme(), conn_info.host())
+	};
 
 	let mut users = Vec::new();
 	if let Some(ref uid) = tidal_user_id {
@@ -303,18 +316,21 @@ async fn delete_user_form(
 		return HttpResponse::Unauthorized().finish();
 	};
 
-	let user_data = manager.db.get_user_details(&form.username).await;
-	let status = match user_data {
-		Ok(Some((user_tidal_id, _, _, _, _))) if user_tidal_id == tidal_user_id => {
-			if manager.db.delete_user(&form.username).await.is_ok() {
-				crate::api::subsonic::middleware::invalidate_subsonic_user_cache(&form.username);
-				manager.invalidate_subsonic_user(&form.username).await;
-				Some(StatusMessage::Success("User deleted successfully".into()))
-			} else {
-				Some(StatusMessage::Error("Failed to delete user".into()))
-			}
+	let status = match manager
+		.db
+		.delete_user_for_owner(&form.username, &tidal_user_id)
+		.await
+	{
+		Ok(true) => {
+			crate::api::subsonic::middleware::invalidate_subsonic_user_cache(&form.username);
+			manager.invalidate_subsonic_user(&form.username).await;
+			Some(StatusMessage::Success("User deleted successfully".into()))
 		}
-		_ => Some(StatusMessage::Error("User not found".into())),
+		Ok(false) => Some(StatusMessage::Error("User not found".into())),
+		Err(error) => {
+			tracing::error!(%error, username = %form.username, "Failed to delete user");
+			Some(StatusMessage::Error("Failed to delete user".into()))
+		}
 	};
 
 	render_user_update(&req, &session, &manager, &tidal_user_id, status).await
@@ -330,34 +346,33 @@ async fn update_features_form(
 		return HttpResponse::Unauthorized().finish();
 	};
 
-	let user_data = manager.db.get_user_details(&form.username).await;
-	let status = match user_data {
-		Ok(Some((user_tidal_id, _, _, _, _))) if user_tidal_id == tidal_user_id => {
-			let use_playlists = form.use_playlists.as_deref() == Some("true");
-			let use_favorites = form.use_favorites.as_deref() == Some("true");
-			let use_event_batch = form.use_event_batch.as_deref() == Some("true");
+	let use_playlists = form.use_playlists.as_deref() == Some("true");
+	let use_favorites = form.use_favorites.as_deref() == Some("true");
+	let use_event_batch = form.use_event_batch.as_deref() == Some("true");
 
-			if manager
-				.db
-				.update_user_feature_flags(
-					&form.username,
-					use_playlists,
-					use_favorites,
-					use_event_batch,
-				)
-				.await
-				.unwrap_or(false)
-			{
-				crate::api::subsonic::middleware::invalidate_subsonic_user_cache(&form.username);
-				Some(StatusMessage::Success(format!(
-					"Features updated for \"{}\"",
-					form.username
-				)))
-			} else {
-				Some(StatusMessage::Error("Failed to update features".into()))
-			}
+	let status = match manager
+		.db
+		.update_user_feature_flags_for_owner(
+			&form.username,
+			&tidal_user_id,
+			Some(use_playlists),
+			Some(use_favorites),
+			Some(use_event_batch),
+		)
+		.await
+	{
+		Ok(true) => {
+			crate::api::subsonic::middleware::invalidate_subsonic_user_cache(&form.username);
+			Some(StatusMessage::Success(format!(
+				"Features updated for \"{}\"",
+				form.username
+			)))
 		}
-		_ => Some(StatusMessage::Error("User not found".into())),
+		Ok(false) => Some(StatusMessage::Error("User not found".into())),
+		Err(error) => {
+			tracing::error!(%error, username = %form.username, "Failed to update features");
+			Some(StatusMessage::Error("Failed to update features".into()))
+		}
 	};
 
 	render_user_update(&req, &session, &manager, &tidal_user_id, status).await
@@ -445,5 +460,19 @@ mod tests {
 				.to_string(),
 		));
 		assert_eq!(resolve_home_status(&cooldown, flash.clone()), flash);
+	}
+
+	#[test]
+	fn write_escaped_html_escapes_special_characters_single_pass() {
+		let mut out = String::new();
+		write_escaped_html(&mut out, r#"<script>"a" & 'b'</script>"#);
+		assert_eq!(
+			out,
+			"&lt;script&gt;&quot;a&quot; &amp; &#39;b&#39;&lt;/script&gt;"
+		);
+
+		let mut clean = String::from("prefix:");
+		write_escaped_html(&mut clean, "plain text 123");
+		assert_eq!(clean, "prefix:plain text 123");
 	}
 }

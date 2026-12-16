@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n\t\tSELECT\n\t\t\tu.username as \"username!\",\n\t\t\tu.use_playlists as \"use_playlists!\",\n\t\t\tu.use_favorites as \"use_favorites!\",\n\t\t\tu.use_event_batch as \"use_event_batch!\",\n\t\t\tl.listenbrainz_username,\n\t\t\tCOALESCE(s.scrobble_count, 0) as \"scrobbles!\"\n\t\tFROM subsonic_users u\n\t\tLEFT JOIN user_listenbrainz_links l ON u.username = l.subsonic_username\n\t\tLEFT JOIN (\n\t\t\tSELECT username, COUNT(*) as scrobble_count\n\t\t\tFROM scrobbles\n\t\t\tWHERE submission = true\n\t\t\tGROUP BY username\n\t\t) s ON u.username = s.username\n\t\tWHERE u.tidal_user_id = $1\n\t\t",
+  "query": "\n\t\tSELECT\n\t\t\tu.username as \"username!\",\n\t\t\tu.use_playlists as \"use_playlists!\",\n\t\t\tu.use_favorites as \"use_favorites!\",\n\t\t\tu.use_event_batch as \"use_event_batch!\",\n\t\t\tl.listenbrainz_username,\n\t\t\t(\n\t\t\t\tSELECT COUNT(*)\n\t\t\t\tFROM scrobbles s\n\t\t\t\tWHERE s.username = u.username AND s.submission = true\n\t\t\t) as \"scrobbles!\"\n\t\tFROM subsonic_users u\n\t\tLEFT JOIN user_listenbrainz_links l ON u.username = l.subsonic_username\n\t\tWHERE u.tidal_user_id = $1\n\t\t",
   "describe": {
     "columns": [
       {
@@ -79,5 +79,5 @@
       null
     ]
   },
-  "hash": "cfca9bac956f3a172846916c605e0eb9e34b56d046c4fc97a445575620877c79"
+  "hash": "85626b85701ea83a986a21492a8dd559180297dcbc576670e28d617a1e39139b"
 }

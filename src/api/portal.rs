@@ -7,17 +7,15 @@ use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use askama::Template;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::api::listenbrainz::{LISTENBRAINZ_CLIENT, ListenBrainzError};
 use crate::db::{BlockedEntity, BlockedEntityKind, DbManager};
 use crate::tidal::api::TidalApi;
 use crate::tidal::manager::TidalClientManager;
 use crate::tidal::models::entities::{Album, Artist, Track};
-use crate::util::rate_limit::{RateLimiter, client_peer_key};
-use crate::util::session::is_secure_request;
-use crate::util::{constant_time_eq, crypto};
+use crate::util::crypto;
+use crate::util::rate_limit::{RateLimiter, client_peer_key_buf};
+use crate::util::session::{SessionTokenHash, generate_session_token, is_secure_request};
 
 const SESSION_COOKIE: &str = "tss_portal_session";
 static LOGIN_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(5, 5 * 60));
@@ -142,50 +140,50 @@ impl PortalItem {
 	fn album(api: &TidalApi, album: Album) -> Self {
 		let artist_name = album
 			.artist
-			.as_ref()
-			.map(|artist| artist.name.as_str())
+			.map(|artist| artist.name)
 			.filter(|name| !name.is_empty())
 			.or_else(|| {
-				album
-					.artists
-					.as_deref()
-					.and_then(|artists| artists.first())
-					.map(|artist| artist.name.as_str())
+				album.artists.and_then(|mut artists| {
+					if artists.is_empty() {
+						None
+					} else {
+						Some(artists.swap_remove(0).name)
+					}
+				})
 			})
-			.unwrap_or_default()
-			.to_string();
+			.unwrap_or_default();
+		let img = image_url(api, album.cover.as_deref());
 		Self {
 			kind: BlockedEntityKind::Album,
 			id: album.id,
 			title: album.title,
 			subtitle: artist_name,
-			image_url: image_url(api, album.cover.as_deref()),
+			image_url: img,
 			blocked: false,
 		}
 	}
 
-	fn track(api: &TidalApi, track: Track) -> Self {
+	fn track(api: &TidalApi, mut track: Track) -> Self {
 		let artist_name = if !track.artist.name.is_empty() {
-			track.artist.name.as_str()
+			std::mem::take(&mut track.artist.name)
+		} else if !track.artists.is_empty() {
+			track.artists.swap_remove(0).name
 		} else {
-			track
-				.artists
-				.first()
-				.map(|artist| artist.name.as_str())
-				.unwrap_or_default()
+			String::new()
 		};
 		let subtitle = match (artist_name.is_empty(), track.album.title.is_empty()) {
 			(false, false) => format!("{artist_name} · {}", track.album.title),
-			(false, true) => artist_name.to_string(),
-			(true, false) => track.album.title.clone(),
+			(false, true) => artist_name,
+			(true, false) => track.album.title,
 			(true, true) => String::new(),
 		};
+		let img = image_url(api, track.album.cover.as_deref());
 		Self {
 			kind: BlockedEntityKind::Track,
 			id: track.id,
 			title: track.title,
 			subtitle,
-			image_url: image_url(api, track.album.cover.as_deref()),
+			image_url: img,
 			blocked: false,
 		}
 	}
@@ -219,25 +217,34 @@ impl SearchResults {
 	}
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RecentEntityRef {
+	id: i64,
+	blocked: bool,
+}
+
 #[derive(Debug, Clone)]
 struct RecentItem {
 	track: PortalItem,
-	album: PortalItem,
-	artist: PortalItem,
+	album: RecentEntityRef,
+	artist: RecentEntityRef,
 	played_at: DateTime<Utc>,
 }
 
 impl RecentItem {
 	fn new(api: &TidalApi, track: Track, played_at: DateTime<Utc>) -> Self {
-		let mut album = PortalItem::album(api, track.album.clone());
-		if album.subtitle.is_empty() {
-			album.subtitle.clone_from(&track.artist.name);
-		}
-		let artist = PortalItem::artist(api, track.artist.clone());
+		let album_id = track.album.id;
+		let artist_id = track.artist.id;
 		Self {
 			track: PortalItem::track(api, track),
-			album,
-			artist,
+			album: RecentEntityRef {
+				id: album_id,
+				blocked: false,
+			},
+			artist: RecentEntityRef {
+				id: artist_id,
+				blocked: false,
+			},
 			played_at,
 		}
 	}
@@ -245,11 +252,11 @@ impl RecentItem {
 
 #[derive(Template)]
 #[template(path = "portal.html")]
-struct PortalTemplate {
+struct PortalTemplate<'a> {
 	username: String,
 	listenbrainz_username: Option<String>,
 	listenbrainz_scrobble_enabled: bool,
-	query: String,
+	query: &'a str,
 	notice: Option<&'static str>,
 	error: Option<&'static str>,
 	results: SearchResults,
@@ -310,12 +317,17 @@ fn redirect(location: &str) -> HttpResponse {
 		.finish()
 }
 
-fn client_key(req: &HttpRequest, username: &str) -> String {
-	format!(
-		"{}\0{}",
-		client_peer_key(req),
-		username.trim().to_lowercase()
-	)
+fn build_client_key(peer_key: &str, username: &str) -> String {
+	let trimmed = username.trim();
+	let mut key = String::with_capacity(peer_key.len() + 1 + trimmed.len());
+	key.push_str(peer_key);
+	key.push('\0');
+	for ch in trimmed.chars() {
+		for lower in ch.to_lowercase() {
+			key.push(lower);
+		}
+	}
+	key
 }
 
 fn session_cookie(value: String, secure: bool) -> Cookie<'static> {
@@ -338,7 +350,8 @@ async fn portal_user(req: &HttpRequest, db: &DbManager) -> Result<Option<String>
 	let Some(cookie) = req.cookie(SESSION_COOKIE) else {
 		return Ok(None);
 	};
-	db.get_portal_session(&session_hash(cookie.value())).await
+	let token_hash = SessionTokenHash::from_token(cookie.value());
+	db.get_portal_session(token_hash.as_str()).await
 }
 
 async fn authenticated_portal_user(
@@ -353,10 +366,6 @@ async fn authenticated_portal_user(
 			Err(HttpResponse::InternalServerError().finish())
 		}
 	}
-}
-
-fn session_hash(token: &str) -> String {
-	hex::encode(Sha256::digest(token.as_bytes()))
 }
 
 async fn login_page(req: HttpRequest, db: web::Data<DbManager>) -> impl Responder {
@@ -376,32 +385,37 @@ async fn login(
 	db: web::Data<DbManager>,
 ) -> impl Responder {
 	let username = form.username.trim();
-	let peer_key = client_peer_key(&req);
-	let key = client_key(&req, username);
-	if username.is_empty()
-		|| form.password.is_empty()
-		|| !LOGIN_IP_LIMITER.check_and_increment(&peer_key)
-		|| !LOGIN_LIMITER.check_and_increment(&key)
-	{
+	if username.is_empty() || form.password.is_empty() {
+		return render(&PortalLoginTemplate { error: true });
+	}
+	let peer_key = client_peer_key_buf(&req);
+	if !LOGIN_IP_LIMITER.check_and_increment(peer_key.as_str()) {
+		return render(&PortalLoginTemplate { error: true });
+	}
+	let key = build_client_key(peer_key.as_str(), username);
+	if !LOGIN_LIMITER.check_and_increment(&key) {
 		return render(&PortalLoginTemplate { error: true });
 	}
 
 	let authenticated = match db.get_user_details(username).await {
-		Ok(Some((_, encrypted_password, _, _, _))) => crypto::decrypt_string(&encrypted_password)
-			.is_ok_and(|password| constant_time_eq(password.as_bytes(), form.password.as_bytes())),
+		Ok(Some((_, encrypted_password, _, _, _))) => {
+			crypto::decrypt_and_compare(&encrypted_password, form.password.as_bytes())
+				.unwrap_or(false)
+		}
 		_ => false,
 	};
 	if !authenticated {
 		return render(&PortalLoginTemplate { error: true });
 	}
 
-	let session_token = format!("{}{}", Uuid::new_v4(), Uuid::new_v4());
+	let session_token = generate_session_token();
+	let token_hash = SessionTokenHash::from_token(&session_token);
 	let expires_at = Utc::now() + chrono::Duration::days(30);
 	if let Err(error) = db.delete_expired_portal_sessions().await {
 		tracing::warn!(%error, "Failed to prune expired portal sessions");
 	}
 	if let Err(error) = db
-		.save_portal_session(&session_hash(&session_token), username, expires_at)
+		.save_portal_session(token_hash.as_str(), username, expires_at)
 		.await
 	{
 		tracing::error!(%error, "Failed to create portal session");
@@ -417,12 +431,11 @@ async fn login(
 }
 
 async fn logout(req: HttpRequest, db: web::Data<DbManager>) -> impl Responder {
-	if let Some(cookie) = req.cookie(SESSION_COOKIE)
-		&& let Err(error) = db
-			.delete_portal_session(&session_hash(cookie.value()))
-			.await
-	{
-		tracing::warn!(%error, "Failed to delete portal session");
+	if let Some(cookie) = req.cookie(SESSION_COOKIE) {
+		let token_hash = SessionTokenHash::from_token(cookie.value());
+		if let Err(error) = db.delete_portal_session(token_hash.as_str()).await {
+			tracing::warn!(%error, "Failed to delete portal session");
+		}
 	}
 	let secure = is_secure_request(&req);
 	HttpResponse::SeeOther()
@@ -455,10 +468,35 @@ async fn dashboard(
 		}
 	};
 	let api = TidalApi::new(session, true);
-	let mut results = SearchResults::default();
 	let search_query = query.q.trim();
-	if !search_query.is_empty() {
-		match api.search(search_query, 12, 0).await {
+
+	let search_fut = async {
+		if search_query.is_empty() {
+			None
+		} else {
+			Some(api.search(search_query, 12, 0).await)
+		}
+	};
+	let db_fut = async {
+		tokio::try_join!(
+			db.list_recent_scrobbles(&username, 12),
+			db.list_blocked_entities(&username),
+			db.get_listenbrainz_details(&username),
+		)
+	};
+	let (search_res, db_res) = tokio::join!(search_fut, db_fut);
+
+	let (recent_rows, blocked, lb_details) = match db_res {
+		Ok(data) => data,
+		Err(error) => {
+			tracing::error!(%error, %username, "Failed to load portal data");
+			return HttpResponse::InternalServerError().finish();
+		}
+	};
+
+	let mut results = SearchResults::default();
+	if let Some(res) = search_res {
+		match res {
 			Ok(search) => {
 				results.artists = search
 					.artists
@@ -483,39 +521,23 @@ async fn dashboard(
 		}
 	}
 
-	let (recent_rows, blocked, lb_details) = match tokio::try_join!(
-		db.list_recent_scrobbles(&username, 12),
-		db.list_blocked_entities(&username),
-		db.get_listenbrainz_details(&username),
-	) {
-		Ok(data) => data,
-		Err(error) => {
-			tracing::error!(%error, %username, "Failed to load portal data");
-			return HttpResponse::InternalServerError().finish();
-		}
-	};
 	let (listenbrainz_username, listenbrainz_scrobble_enabled) = match lb_details {
 		Some(link) => (Some(link.listenbrainz_username), link.scrobble_enabled),
 		None => (None, false),
 	};
-	let blocked_set: HashSet<(BlockedEntityKind, i64)> = blocked
-		.iter()
-		.filter_map(|entity| {
-			entity
-				.entity_id
-				.parse::<i64>()
-				.ok()
-				.map(|id| (entity.entity_kind, id))
-		})
-		.collect();
+	let mut blocked_set = HashSet::with_capacity(blocked.len());
+	for entity in &blocked {
+		if let Ok(id) = entity.entity_id.parse::<i64>() {
+			blocked_set.insert((entity.entity_kind, id));
+		}
+	}
 
 	results.mark_blocked(&blocked_set);
 
 	let recent_ids = recent_rows
 		.into_iter()
-		.filter_map(|row| row.track_id.parse().ok().map(|id| (id, row.played_at)))
-		.collect();
-	let mut recent = crate::util::fetch_concurrently(recent_ids, 12, |(id, played_at)| {
+		.filter_map(|row| row.track_id.parse().ok().map(|id| (id, row.played_at)));
+	let mut recent = crate::util::fetch_concurrently_iter(recent_ids, 12, |(id, played_at)| {
 		let api = &api;
 		async move {
 			api.get_track(id)
@@ -527,8 +549,8 @@ async fn dashboard(
 	.await;
 	for item in &mut recent {
 		item.track.blocked = blocked_set.contains(&(item.track.kind, item.track.id));
-		item.album.blocked = blocked_set.contains(&(item.album.kind, item.album.id));
-		item.artist.blocked = blocked_set.contains(&(item.artist.kind, item.artist.id));
+		item.album.blocked = blocked_set.contains(&(BlockedEntityKind::Album, item.album.id));
+		item.artist.blocked = blocked_set.contains(&(BlockedEntityKind::Artist, item.artist.id));
 	}
 
 	let notice = query
@@ -546,7 +568,7 @@ async fn dashboard(
 		username,
 		listenbrainz_username,
 		listenbrainz_scrobble_enabled,
-		query: search_query.to_string(),
+		query: search_query,
 		notice,
 		error,
 		results,
@@ -717,12 +739,11 @@ async fn toggle_listenbrainz_scrobbling(
 		.await
 	{
 		Ok(true) => {
-			let notice = if enabled {
-				"listenbrainz_scrobbling_enabled"
+			if enabled {
+				redirect("/portal?notice=listenbrainz_scrobbling_enabled")
 			} else {
-				"listenbrainz_scrobbling_disabled"
-			};
-			redirect(&format!("/portal?notice={notice}"))
+				redirect("/portal?notice=listenbrainz_scrobbling_disabled")
+			}
 		}
 		Ok(false) => redirect("/portal?error=listenbrainz_scrobble_toggle_failed"),
 		Err(error) => {
@@ -753,6 +774,7 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::util::constant_time_eq;
 
 	#[test]
 	fn portal_session_cookie_is_host_only_and_respects_secure_flag() {

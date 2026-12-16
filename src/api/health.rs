@@ -1,18 +1,18 @@
 use crate::db::DbManager;
 use actix_web::{HttpResponse, Responder, web};
-use serde_json::json;
+
+const HEALTHY_JSON: &str = r#"{"status":"healthy","database":"up"}"#;
+const UNHEALTHY_JSON: &str = r#"{"status":"unhealthy","database":"down"}"#;
 
 fn health_response(db_ok: bool) -> HttpResponse {
 	if db_ok {
-		HttpResponse::Ok().json(json!({
-			"status": "healthy",
-			"database": "up"
-		}))
+		HttpResponse::Ok()
+			.content_type("application/json")
+			.body(HEALTHY_JSON)
 	} else {
-		HttpResponse::ServiceUnavailable().json(json!({
-			"status": "unhealthy",
-			"database": "down"
-		}))
+		HttpResponse::ServiceUnavailable()
+			.content_type("application/json")
+			.body(UNHEALTHY_JSON)
 	}
 }
 
@@ -30,6 +30,7 @@ pub async fn health_check(db: web::Data<DbManager>) -> impl Responder {
 mod tests {
 	use super::*;
 	use actix_web::{body::to_bytes, http::StatusCode, test};
+	use serde_json::json;
 	use sqlx::postgres::PgPoolOptions;
 	use std::time::Duration;
 

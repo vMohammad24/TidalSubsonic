@@ -1,10 +1,13 @@
 use actix_web::{HttpRequest, HttpResponse, web};
-use prometheus::{Encoder, TextEncoder};
 use prometheus::{
-	HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+	Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+	Registry, TextEncoder,
 };
+use std::sync::{Arc, OnceLock};
 use tss_tidal::observability::TidalObserver;
 use tss_tidal::session::Session;
+
+const PROMETHEUS_RENDER_CAPACITY: usize = 16 * 1024;
 
 macro_rules! register_metrics {
 	($registry:expr; $($metric:expr),+ $(,)?) => {
@@ -14,10 +17,8 @@ macro_rules! register_metrics {
 	};
 }
 
-#[derive(Clone)]
-pub struct Metrics {
-	pub registry: Registry,
-	enabled: bool,
+struct MetricsInner {
+	registry: Registry,
 	subsonic_auth_attempts: IntCounterVec,
 	cache_accesses: IntCounterVec,
 	tidal_clients_loaded: IntGauge,
@@ -32,10 +33,25 @@ pub struct Metrics {
 	playback_startup_duration: HistogramVec,
 	cache_entries: IntGaugeVec,
 	cache_evictions: IntCounterVec,
+	// Lazily-resolved hot-path metric handles (lock-free after first hit, identical label cardinality)
+	hot_auth_success: OnceLock<IntCounter>,
+	hot_playback_bytes_proxied: OnceLock<IntCounter>,
+	hot_playback_bytes_dash: OnceLock<IntCounter>,
+	hot_cache_subsonic_details_hit: OnceLock<IntCounter>,
+	hot_cache_subsonic_details_miss: OnceLock<IntCounter>,
+	hot_cache_entries_subsonic_details: OnceLock<IntGauge>,
+	hot_cache_subsonic_user_hit: OnceLock<IntCounter>,
+	hot_cache_subsonic_user_miss: OnceLock<IntCounter>,
+	hot_cache_entries_subsonic_user: OnceLock<IntGauge>,
+	hot_cache_tidal_user_hit: OnceLock<IntCounter>,
+	hot_cache_tidal_user_miss: OnceLock<IntCounter>,
+	hot_cache_entries_tidal_user: OnceLock<IntGauge>,
+	hot_tidal_in_flight_v1: OnceLock<IntGauge>,
+	hot_tidal_in_flight_v2: OnceLock<IntGauge>,
 }
 
-impl Metrics {
-	pub fn new(enabled: bool) -> Result<Self, prometheus::Error> {
+impl MetricsInner {
+	fn new() -> Result<Self, prometheus::Error> {
 		let registry = Registry::new();
 		let subsonic_auth_attempts = IntCounterVec::new(
 			Opts::new(
@@ -144,18 +160,15 @@ impl Metrics {
 			cache_evictions,
 		);
 		#[cfg(target_os = "linux")]
-		if enabled {
-			registry.register(Box::new(
-				prometheus::process_collector::ProcessCollector::new(
-					std::process::id() as prometheus::process_collector::pid_t,
-					"",
-				),
-			))?;
-		}
+		registry.register(Box::new(
+			prometheus::process_collector::ProcessCollector::new(
+				std::process::id() as prometheus::process_collector::pid_t,
+				"",
+			),
+		))?;
 
 		Ok(Self {
 			registry,
-			enabled,
 			subsonic_auth_attempts,
 			cache_accesses,
 			tidal_clients_loaded,
@@ -170,97 +183,291 @@ impl Metrics {
 			playback_startup_duration,
 			cache_entries,
 			cache_evictions,
+			hot_auth_success: OnceLock::new(),
+			hot_playback_bytes_proxied: OnceLock::new(),
+			hot_playback_bytes_dash: OnceLock::new(),
+			hot_cache_subsonic_details_hit: OnceLock::new(),
+			hot_cache_subsonic_details_miss: OnceLock::new(),
+			hot_cache_entries_subsonic_details: OnceLock::new(),
+			hot_cache_subsonic_user_hit: OnceLock::new(),
+			hot_cache_subsonic_user_miss: OnceLock::new(),
+			hot_cache_entries_subsonic_user: OnceLock::new(),
+			hot_cache_tidal_user_hit: OnceLock::new(),
+			hot_cache_tidal_user_miss: OnceLock::new(),
+			hot_cache_entries_tidal_user: OnceLock::new(),
+			hot_tidal_in_flight_v1: OnceLock::new(),
+			hot_tidal_in_flight_v2: OnceLock::new(),
 		})
 	}
 
+	fn set_cache_entries(&self, cache: &'static str, entries: u64) {
+		let val = entries as i64;
+		match cache {
+			"subsonic_user_details" => self
+				.hot_cache_entries_subsonic_details
+				.get_or_init(|| self.cache_entries.with_label_values(&[cache]))
+				.set(val),
+			"subsonic_user" => self
+				.hot_cache_entries_subsonic_user
+				.get_or_init(|| self.cache_entries.with_label_values(&[cache]))
+				.set(val),
+			"tidal_user" => self
+				.hot_cache_entries_tidal_user
+				.get_or_init(|| self.cache_entries.with_label_values(&[cache]))
+				.set(val),
+			_ => self.cache_entries.with_label_values(&[cache]).set(val),
+		}
+	}
+
+	fn record_cache_access(&self, cache: &'static str, result: &'static str, entries: u64) {
+		match (cache, result) {
+			("subsonic_user_details", "hit") => self
+				.hot_cache_subsonic_details_hit
+				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
+				.inc(),
+			("subsonic_user_details", "miss") => self
+				.hot_cache_subsonic_details_miss
+				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
+				.inc(),
+			("subsonic_user", "hit") => self
+				.hot_cache_subsonic_user_hit
+				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
+				.inc(),
+			("subsonic_user", "miss") => self
+				.hot_cache_subsonic_user_miss
+				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
+				.inc(),
+			("tidal_user", "hit") => self
+				.hot_cache_tidal_user_hit
+				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
+				.inc(),
+			("tidal_user", "miss") => self
+				.hot_cache_tidal_user_miss
+				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
+				.inc(),
+			_ => self
+				.cache_accesses
+				.with_label_values(&[cache, result])
+				.inc(),
+		}
+		self.set_cache_entries(cache, entries);
+	}
+
+	fn inc_in_flight(&self, api_version: &'static str) {
+		match api_version {
+			"v1" => self
+				.hot_tidal_in_flight_v1
+				.get_or_init(|| self.tidal_requests_in_flight.with_label_values(&["v1"]))
+				.inc(),
+			"v2" => self
+				.hot_tidal_in_flight_v2
+				.get_or_init(|| self.tidal_requests_in_flight.with_label_values(&["v2"]))
+				.inc(),
+			_ => self
+				.tidal_requests_in_flight
+				.with_label_values(&[api_version])
+				.inc(),
+		}
+	}
+
+	fn dec_in_flight(&self, api_version: &'static str) {
+		match api_version {
+			"v1" => self
+				.hot_tidal_in_flight_v1
+				.get_or_init(|| self.tidal_requests_in_flight.with_label_values(&["v1"]))
+				.dec(),
+			"v2" => self
+				.hot_tidal_in_flight_v2
+				.get_or_init(|| self.tidal_requests_in_flight.with_label_values(&["v2"]))
+				.dec(),
+			_ => self
+				.tidal_requests_in_flight
+				.with_label_values(&[api_version])
+				.dec(),
+		}
+	}
+}
+
+impl TidalObserver for MetricsInner {
+	fn request_started(&self, api_version: &'static str, _method: &'static str) {
+		self.inc_in_flight(api_version);
+	}
+
+	fn request_finished(
+		&self,
+		api_version: &'static str,
+		method: &'static str,
+		outcome: &'static str,
+		duration_seconds: f64,
+	) {
+		self.dec_in_flight(api_version);
+		self.tidal_requests
+			.with_label_values(&[api_version, method, outcome])
+			.inc();
+		self.tidal_request_duration
+			.with_label_values(&[api_version, method])
+			.observe(duration_seconds);
+		if outcome != "success" {
+			self.tidal_errors
+				.with_label_values(&[api_version, outcome])
+				.inc();
+		}
+	}
+
+	fn auth_refresh_finished(&self, outcome: &'static str) {
+		self.tidal_auth_refreshes
+			.with_label_values(&[outcome])
+			.inc();
+	}
+
+	fn cache_access(&self, cache: &'static str, result: &'static str, entries: u64) {
+		if matches!(result, "hit" | "miss") {
+			self.record_cache_access(cache, result, entries);
+		} else {
+			self.set_cache_entries(cache, entries);
+		}
+	}
+}
+
+#[derive(Clone)]
+pub struct Metrics {
+	inner: Option<Arc<MetricsInner>>,
+}
+
+impl Metrics {
+	pub fn new(enabled: bool) -> Result<Self, prometheus::Error> {
+		let inner = if enabled {
+			Some(Arc::new(MetricsInner::new()?))
+		} else {
+			None
+		};
+		Ok(Self { inner })
+	}
+
+	pub fn registry(&self) -> Option<&Registry> {
+		self.inner.as_ref().map(|inner| &inner.registry)
+	}
+
 	pub fn start_playback_stream(&self) -> ActivePlaybackStream {
-		let gauge = self.enabled.then(|| {
-			self.playback_active_streams.inc();
-			self.playback_active_streams.clone()
+		let gauge = self.inner.as_ref().map(|inner| {
+			inner.playback_active_streams.inc();
+			inner.playback_active_streams.clone()
 		});
 		ActivePlaybackStream { gauge }
 	}
 
 	pub fn observe_tidal_session(&self, session: Session) -> Session {
-		if self.enabled {
-			session.with_observer(std::sync::Arc::new(self.clone()))
+		if let Some(inner) = &self.inner {
+			let observer: Arc<dyn TidalObserver> = Arc::<MetricsInner>::clone(inner);
+			session.with_observer(observer)
 		} else {
 			session
 		}
 	}
 
 	pub fn record_auth_attempt(&self, outcome: &'static str) {
-		if !self.enabled {
+		let Some(inner) = &self.inner else {
 			return;
+		};
+		if outcome == "success" {
+			inner
+				.hot_auth_success
+				.get_or_init(|| inner.subsonic_auth_attempts.with_label_values(&["success"]))
+				.inc();
+		} else {
+			inner
+				.subsonic_auth_attempts
+				.with_label_values(&[outcome])
+				.inc();
 		}
-		self.subsonic_auth_attempts
-			.with_label_values(&[outcome])
-			.inc();
 	}
 
 	pub fn record_playback_outcome(&self, outcome: &'static str) {
-		if !self.enabled {
+		let Some(inner) = &self.inner else {
 			return;
-		}
-		self.playback_requests.with_label_values(&[outcome]).inc();
+		};
+		inner.playback_requests.with_label_values(&[outcome]).inc();
 	}
 
 	pub fn record_playback_started(&self, delivery: &'static str, started_at: std::time::Instant) {
-		if !self.enabled {
+		let Some(inner) = &self.inner else {
 			return;
-		}
-		self.record_playback_outcome(delivery);
-		self.playback_startup_duration
+		};
+		inner.playback_requests.with_label_values(&[delivery]).inc();
+		inner
+			.playback_startup_duration
 			.with_label_values(&[delivery])
 			.observe(started_at.elapsed().as_secs_f64());
 	}
 
 	pub fn record_playback_bytes(&self, delivery: &'static str, bytes: usize) {
-		if !self.enabled {
+		let Some(inner) = &self.inner else {
 			return;
+		};
+		let count = bytes as u64;
+		match delivery {
+			"proxied" => inner
+				.hot_playback_bytes_proxied
+				.get_or_init(|| inner.playback_bytes.with_label_values(&["proxied"]))
+				.inc_by(count),
+			"dash" => inner
+				.hot_playback_bytes_dash
+				.get_or_init(|| inner.playback_bytes.with_label_values(&["dash"]))
+				.inc_by(count),
+			_ => inner
+				.playback_bytes
+				.with_label_values(&[delivery])
+				.inc_by(count),
 		}
-		self.playback_bytes
-			.with_label_values(&[delivery])
-			.inc_by(bytes as u64);
 	}
 
 	pub fn record_cache_access(&self, cache: &'static str, result: &'static str, entries: u64) {
-		if !self.enabled {
+		let Some(inner) = &self.inner else {
 			return;
-		}
-		self.cache_accesses
-			.with_label_values(&[cache, result])
-			.inc();
-		self.set_cache_entries(cache, entries);
+		};
+		inner.record_cache_access(cache, result, entries);
 	}
 
 	pub fn set_cache_entries(&self, cache: &'static str, entries: u64) {
-		if !self.enabled {
+		let Some(inner) = &self.inner else {
 			return;
-		}
-		self.cache_entries
-			.with_label_values(&[cache])
-			.set(entries as i64);
+		};
+		inner.set_cache_entries(cache, entries);
 	}
 
 	pub fn record_cache_eviction(&self, cache: &'static str, cause: &'static str) {
-		if !self.enabled {
+		let Some(inner) = &self.inner else {
 			return;
-		}
-		self.cache_evictions
+		};
+		inner
+			.cache_evictions
 			.with_label_values(&[cache, cause])
 			.inc();
 		if cause != "replaced" {
-			self.cache_entries.with_label_values(&[cache]).dec();
+			match cache {
+				"subsonic_user_details" => inner
+					.hot_cache_entries_subsonic_details
+					.get_or_init(|| inner.cache_entries.with_label_values(&[cache]))
+					.dec(),
+				"subsonic_user" => inner
+					.hot_cache_entries_subsonic_user
+					.get_or_init(|| inner.cache_entries.with_label_values(&[cache]))
+					.dec(),
+				"tidal_user" => inner
+					.hot_cache_entries_tidal_user
+					.get_or_init(|| inner.cache_entries.with_label_values(&[cache]))
+					.dec(),
+				_ => inner.cache_entries.with_label_values(&[cache]).dec(),
+			}
 		}
 	}
 
 	pub fn set_tidal_clients_loaded(&self, clients: usize) {
-		if !self.enabled {
+		let Some(inner) = &self.inner else {
 			return;
-		}
-		self.tidal_clients_loaded.set(clients as i64);
-		self.set_cache_entries("tidal_user", clients as u64);
+		};
+		inner.tidal_clients_loaded.set(clients as i64);
+		inner.set_cache_entries("tidal_user", clients as u64);
 	}
 }
 
@@ -277,13 +484,10 @@ impl Drop for ActivePlaybackStream {
 }
 
 impl TidalObserver for Metrics {
-	fn request_started(&self, api_version: &'static str, _method: &'static str) {
-		if !self.enabled {
-			return;
+	fn request_started(&self, api_version: &'static str, method: &'static str) {
+		if let Some(inner) = &self.inner {
+			inner.request_started(api_version, method);
 		}
-		self.tidal_requests_in_flight
-			.with_label_values(&[api_version])
-			.inc();
 	}
 
 	fn request_finished(
@@ -293,58 +497,36 @@ impl TidalObserver for Metrics {
 		outcome: &'static str,
 		duration_seconds: f64,
 	) {
-		if !self.enabled {
-			return;
-		}
-		self.tidal_requests_in_flight
-			.with_label_values(&[api_version])
-			.dec();
-		self.tidal_requests
-			.with_label_values(&[api_version, method, outcome])
-			.inc();
-		self.tidal_request_duration
-			.with_label_values(&[api_version, method])
-			.observe(duration_seconds);
-		if outcome != "success" {
-			self.tidal_errors
-				.with_label_values(&[api_version, outcome])
-				.inc();
+		if let Some(inner) = &self.inner {
+			inner.request_finished(api_version, method, outcome, duration_seconds);
 		}
 	}
 
 	fn auth_refresh_finished(&self, outcome: &'static str) {
-		if !self.enabled {
-			return;
+		if let Some(inner) = &self.inner {
+			inner.auth_refresh_finished(outcome);
 		}
-		self.tidal_auth_refreshes
-			.with_label_values(&[outcome])
-			.inc();
 	}
 
 	fn cache_access(&self, cache: &'static str, result: &'static str, entries: u64) {
-		if !self.enabled {
-			return;
-		}
-		if matches!(result, "hit" | "miss") {
-			self.record_cache_access(cache, result, entries);
-		} else {
-			self.set_cache_entries(cache, entries);
+		if let Some(inner) = &self.inner {
+			inner.cache_access(cache, result, entries);
 		}
 	}
 }
 
 pub async fn endpoint(req: HttpRequest, metrics: web::Data<Metrics>) -> HttpResponse {
-	if !metrics.enabled {
+	let Some(inner) = &metrics.inner else {
 		return HttpResponse::NotFound().finish();
-	}
+	};
 
 	let is_localhost = req.peer_addr().is_some_and(|addr| addr.ip().is_loopback());
 	if !is_localhost {
 		return HttpResponse::Forbidden().finish();
 	}
 
-	let mut body = Vec::new();
-	if let Err(error) = TextEncoder::new().encode(&metrics.registry.gather(), &mut body) {
+	let mut body = Vec::with_capacity(PROMETHEUS_RENDER_CAPACITY);
+	if let Err(error) = TextEncoder::new().encode(&inner.registry.gather(), &mut body) {
 		tracing::error!(%error, "Failed to encode Prometheus metrics");
 		return HttpResponse::InternalServerError().finish();
 	}
@@ -415,5 +597,71 @@ mod tests {
 
 		let response = test::call_service(&app, request).await;
 		assert_eq!(response.status(), StatusCode::FORBIDDEN);
+	}
+
+	#[actix_web::test]
+	async fn test_metrics_disabled_has_no_registry_and_returns_not_found() {
+		let metrics = Metrics::new(false).expect("disabled metrics");
+		assert!(metrics.registry().is_none());
+		metrics.record_auth_attempt("success");
+		metrics.record_playback_bytes("proxied", 4096);
+		metrics.record_cache_access("subsonic_user_details", "hit", 1);
+		let _stream = metrics.start_playback_stream();
+
+		let app = test::init_service(
+			App::new()
+				.app_data(web::Data::new(metrics))
+				.route("/metrics", web::get().to(endpoint)),
+		)
+		.await;
+		let request = test::TestRequest::get()
+			.uri("/metrics")
+			.peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234))
+			.to_request();
+
+		let response = test::call_service(&app, request).await;
+		assert_eq!(response.status(), StatusCode::NOT_FOUND);
+	}
+
+	#[actix_web::test]
+	async fn test_metrics_hot_path_recording_renders_expected_series() {
+		let metrics = Metrics::new(true).expect("enabled metrics");
+		assert!(metrics.registry().is_some());
+
+		metrics.record_auth_attempt("success");
+		metrics.record_auth_attempt("success");
+		metrics.record_playback_bytes("proxied", 1024);
+		metrics.record_playback_bytes("proxied", 2048);
+		metrics.record_playback_bytes("dash", 512);
+		metrics.record_cache_access("subsonic_user_details", "hit", 7);
+		metrics.record_cache_access("subsonic_user_details", "miss", 8);
+		metrics.request_started("v1", "GET");
+		metrics.request_finished("v1", "GET", "success", 0.05);
+
+		let app = test::init_service(
+			App::new()
+				.app_data(web::Data::new(metrics))
+				.route("/metrics", web::get().to(endpoint)),
+		)
+		.await;
+		let request = test::TestRequest::get()
+			.uri("/metrics")
+			.peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234))
+			.to_request();
+
+		let response = test::call_service(&app, request).await;
+		assert_eq!(response.status(), StatusCode::OK);
+		let body = test::read_body(response).await;
+		let text = std::str::from_utf8(&body).expect("utf8 metrics");
+		assert!(text.contains(r#"tss_subsonic_auth_attempts_total{outcome="success"} 2"#));
+		assert!(text.contains(r#"tss_playback_bytes_total{delivery="proxied"} 3072"#));
+		assert!(text.contains(r#"tss_playback_bytes_total{delivery="dash"} 512"#));
+		assert!(
+			text.contains(
+				r#"tss_cache_accesses_total{cache="subsonic_user_details",result="hit"} 1"#
+			)
+		);
+		assert!(text.contains(r#"tss_cache_entries{cache="subsonic_user_details"} 8"#));
+		assert!(text.contains(r#"tss_tidal_requests_in_flight{api_version="v1"} 0"#));
 	}
 }

@@ -1,7 +1,6 @@
 use actix_session::SessionMiddleware;
 use actix_session::storage::CookieSessionStore;
 use actix_web::cookie::Key;
-use actix_web::middleware::Condition;
 use actix_web::{App, HttpServer, web};
 use actix_web_prom::PrometheusMetricsBuilder;
 use dotenvy::dotenv;
@@ -18,6 +17,19 @@ mod db;
 mod metrics;
 mod tidal;
 mod util;
+
+const JSON_PAYLOAD_LIMIT: usize = 64 * 1024;
+const FORM_PAYLOAD_LIMIT: usize = 64 * 1024;
+
+fn configure_routes(cfg: &mut web::ServiceConfig) {
+	cfg.route("/health", web::get().to(api::health::health_check))
+		.configure(api::auth::config)
+		.configure(api::listenbrainz::config)
+		.configure(api::portal::config)
+		.configure(api::subsonic::config)
+		.configure(api::ui::config)
+		.configure(api::users::config);
+}
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -55,7 +67,13 @@ async fn main() -> std::io::Result<()> {
 	};
 
 	info!("Connecting to database...");
-	let db_manager = match db::DbManager::new(&app_config.database_url).await {
+	let db_manager = match db::DbManager::new_with_options(
+		&app_config.database_url,
+		app_config.db_max_connections,
+		app_config.db_idle_timeout_secs,
+	)
+	.await
+	{
 		Ok(db) => db,
 		Err(e) => {
 			tracing::error!("Failed to connect to database: {}", e);
@@ -109,15 +127,10 @@ async fn main() -> std::io::Result<()> {
 	);
 
 	let bind_addr = format!("{}:{}", app_config.host, app_config.port);
-	info!("Starting server on {}", bind_addr);
+	let http_workers = app_config.http_workers;
 	let prometheus_enabled = app_config.prometheus_enabled;
 	let prometheus_port = app_config.prometheus_port;
-	let prometheus = PrometheusMetricsBuilder::new("tss")
-		.exclude("/metrics")
-		.mask_unmatched_patterns("UNKNOWN")
-		.registry(metrics.registry.clone())
-		.build()
-		.map_err(|error| std::io::Error::other(format!("failed to initialize metrics: {error}")))?;
+	info!(workers = http_workers, "Starting server on {}", bind_addr);
 
 	let cancel_token_clone = cancel_token.clone();
 	tokio::spawn(async move {
@@ -130,38 +143,65 @@ async fn main() -> std::io::Result<()> {
 	let app_config_data = web::Data::new(app_config);
 	let tidal_manager_data = web::Data::new(tidal_manager);
 	let db_manager_data = web::Data::new(db_manager);
-	let metrics_data = web::Data::new(metrics.clone());
+	let metrics_data = web::Data::new(metrics);
+	let metrics_server_data = metrics_data.clone();
 
-	let server = HttpServer::new(move || {
-		App::new()
-			.wrap(Condition::new(prometheus_enabled, prometheus.clone()))
-			.wrap(SessionMiddleware::new(
-				CookieSessionStore::default(),
-				secret_key.clone(),
-			))
-			.app_data(app_config_data.clone())
-			.app_data(tidal_manager_data.clone())
-			.app_data(db_manager_data.clone())
-			.app_data(metrics_data.clone())
-			.route("/health", web::get().to(api::health::health_check))
-			.configure(api::auth::config)
-			.configure(api::listenbrainz::config)
-			.configure(api::portal::config)
-			.configure(api::subsonic::config)
-			.configure(api::ui::config)
-			.configure(api::users::config)
-	})
-	.shutdown_timeout(30)
-	.bind(bind_addr)?
-	.run();
+	let server = if let Some(registry) = metrics_data.registry().cloned() {
+		let prometheus = PrometheusMetricsBuilder::new("tss")
+			.exclude("/metrics")
+			.mask_unmatched_patterns("UNKNOWN")
+			.registry(registry)
+			.build()
+			.map_err(|error| {
+				std::io::Error::other(format!("failed to initialize metrics: {error}"))
+			})?;
+		HttpServer::new(move || {
+			App::new()
+				.wrap(prometheus.clone())
+				.wrap(SessionMiddleware::new(
+					CookieSessionStore::default(),
+					secret_key.clone(),
+				))
+				.app_data(web::JsonConfig::default().limit(JSON_PAYLOAD_LIMIT))
+				.app_data(web::FormConfig::default().limit(FORM_PAYLOAD_LIMIT))
+				.app_data(app_config_data.clone())
+				.app_data(tidal_manager_data.clone())
+				.app_data(db_manager_data.clone())
+				.app_data(metrics_data.clone())
+				.configure(configure_routes)
+		})
+		.workers(http_workers)
+		.shutdown_timeout(30)
+		.bind(bind_addr)?
+		.run()
+	} else {
+		HttpServer::new(move || {
+			App::new()
+				.wrap(SessionMiddleware::new(
+					CookieSessionStore::default(),
+					secret_key.clone(),
+				))
+				.app_data(web::JsonConfig::default().limit(JSON_PAYLOAD_LIMIT))
+				.app_data(web::FormConfig::default().limit(FORM_PAYLOAD_LIMIT))
+				.app_data(app_config_data.clone())
+				.app_data(tidal_manager_data.clone())
+				.app_data(db_manager_data.clone())
+				.app_data(metrics_data.clone())
+				.configure(configure_routes)
+		})
+		.workers(http_workers)
+		.shutdown_timeout(30)
+		.bind(bind_addr)?
+		.run()
+	};
 
 	let metrics_server = if prometheus_enabled {
-		let metrics_data = web::Data::new(metrics.clone());
 		let server = HttpServer::new(move || {
 			App::new()
-				.app_data(metrics_data.clone())
+				.app_data(metrics_server_data.clone())
 				.route("/metrics", web::get().to(metrics::endpoint))
 		})
+		.workers(1)
 		.shutdown_timeout(5)
 		.bind(("127.0.0.1", prometheus_port))?
 		.run();
