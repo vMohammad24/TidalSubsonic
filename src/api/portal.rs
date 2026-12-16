@@ -15,8 +15,8 @@ use crate::db::{BlockedEntity, BlockedEntityKind, DbManager};
 use crate::tidal::api::TidalApi;
 use crate::tidal::manager::TidalClientManager;
 use crate::tidal::models::entities::{Album, Artist, Track};
-use crate::util::crypto;
 use crate::util::rate_limit::{RateLimiter, client_peer_key};
+use crate::util::{constant_time_eq, crypto};
 
 const SESSION_COOKIE: &str = "tss_portal_session";
 static LOGIN_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(5, 5 * 60));
@@ -319,18 +319,6 @@ fn client_key(req: &HttpRequest, username: &str) -> String {
 
 fn is_secure_request(req: &HttpRequest) -> bool {
 	req.connection_info().scheme().eq_ignore_ascii_case("https")
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-	let len_diff = a.len() ^ b.len();
-	let max_len = a.len().max(b.len());
-	let mut diff = 0u8;
-	for i in 0..max_len {
-		let x = a.get(i).copied().unwrap_or(0);
-		let y = b.get(i).copied().unwrap_or(0);
-		diff |= std::hint::black_box(x ^ y);
-	}
-	std::hint::black_box(diff) == 0 && len_diff == 0
 }
 
 fn session_cookie(value: String, secure: bool) -> Cookie<'static> {

@@ -834,31 +834,39 @@ pub async fn get_album_list(
 					mapping::map_tidal_album_to_subsonic(&album, Some(&subsonic_ctx), None)
 				})
 				.collect();
-		} else if effective_type == "recent" {
+		} else if matches!(effective_type, "recent" | "frequent") {
 			let scrobble_limit = size
 				.saturating_add(offset as usize)
 				.saturating_mul(10)
 				.clamp(100, 1000) as i64;
-			let recent_scrobbles = match manager
-				.db
-				.list_recent_scrobbles(&subsonic_ctx.user, scrobble_limit)
-				.await
-			{
+			let scrobbles_res = if effective_type == "frequent" {
+				manager
+					.db
+					.list_frequent_scrobbles(&subsonic_ctx.user, scrobble_limit)
+					.await
+			} else {
+				manager
+					.db
+					.list_recent_scrobbles(&subsonic_ctx.user, scrobble_limit)
+					.await
+			};
+			let scrobbles = match scrobbles_res {
 				Ok(scrobbles) => scrobbles,
 				Err(error) => {
 					tracing::warn!(
 						user = %subsonic_ctx.user,
+						list_type = effective_type,
 						error = %error,
-						"Failed to load recent scrobbles for getAlbumList, falling back to cache"
+						"Failed to load scrobbles for getAlbumList, falling back to cache"
 					);
 					Vec::new()
 				}
 			};
 
 			let ctx_ref = &*subsonic_ctx;
-			let recent_album_ids = if !recent_scrobbles.is_empty() {
+			let scrobble_album_ids = if !scrobbles.is_empty() {
 				let track_album_ids =
-					crate::util::fetch_concurrently(recent_scrobbles, 25, |scrobble| async move {
+					crate::util::fetch_concurrently(scrobbles, 25, |scrobble| async move {
 						let track_id = scrobble.track_id.parse::<i64>().ok()?;
 						let track = api.get_track(track_id).await.ok()?;
 						if !ctx_ref.visibility.allows_track(&track) {
@@ -872,9 +880,11 @@ pub async fn get_album_list(
 				Vec::new()
 			};
 
-			if !recent_album_ids.is_empty() {
-				let visible_albums =
-					crate::util::fetch_concurrently(recent_album_ids, 25, |album_id| async move {
+			if !scrobble_album_ids.is_empty() {
+				let visible_albums = crate::util::fetch_concurrently(
+					scrobble_album_ids,
+					25,
+					|album_id| async move {
 						let album = api.get_album(album_id).await.ok()?;
 						if !ctx_ref.visibility.allows_album(&album) {
 							return None;
@@ -884,8 +894,9 @@ pub async fn get_album_list(
 							Some(ctx_ref),
 							None,
 						))
-					})
-					.await;
+					},
+				)
+				.await;
 				if !visible_albums.is_empty() {
 					subsonic_albums = visible_albums
 						.into_iter()

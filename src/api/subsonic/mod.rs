@@ -82,7 +82,7 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 	sub_route!(scope, "/stream", media::stream);
 	sub_route!(scope, "/download", media::download);
 	sub_route!(scope, "/getLyrics", media::get_lyrics);
-	sub_route!(scope, "/getLyricsBySongId", media::get_lyrics);
+	sub_route!(scope, "/getLyricsBySongId", media::get_lyrics_by_song_id);
 
 	// User
 	sub_route!(scope, "/getUser", user::get_user);

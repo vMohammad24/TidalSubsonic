@@ -1,4 +1,6 @@
-use crate::api::subsonic::models::SubsonicResponseWrapper;
+use crate::api::subsonic::models::{
+	LyricsLine, LyricsList, StructuredLyrics, SubsonicResponseWrapper,
+};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::metrics::Metrics;
 use crate::tidal::api::TidalApi;
@@ -207,7 +209,6 @@ fn is_lrc_metadata_line(line: &str) -> bool {
 	)
 }
 
-#[allow(dead_code)] // Wired into get_lyrics_by_song_id once LyricsList merges.
 pub fn parse_lrc_lines(subtitles: &str) -> Vec<(Option<u64>, String)> {
 	let mut lines = Vec::new();
 	let cleaned = subtitles.trim_start_matches('\u{feff}');
@@ -968,6 +969,115 @@ pub async fn get_lyrics(
 	SubsonicResponder(SubsonicResponseWrapper::ok().with_lyrics(subsonic_lyrics))
 }
 
+fn build_structured_lyrics(
+	lyrics: &crate::tidal::models::Lyrics,
+	track: Option<&Track>,
+) -> Vec<StructuredLyrics> {
+	let display_artist = track.and_then(|t| {
+		let primary = t.artist.name.trim();
+		if !primary.is_empty() {
+			Some(primary.to_string())
+		} else {
+			t.artists
+				.iter()
+				.map(|a| a.name.trim())
+				.find(|name| !name.is_empty())
+				.map(str::to_string)
+		}
+	});
+	let display_title = track
+		.map(|t| t.title.trim())
+		.filter(|title| !title.is_empty())
+		.map(str::to_string);
+
+	let subtitle_lines = parse_lrc_lines(&lyrics.subtitles);
+	if subtitle_lines.iter().any(|(start, _)| start.is_some()) {
+		let line = subtitle_lines
+			.into_iter()
+			.map(|(start, value)| LyricsLine { start, value })
+			.collect();
+		return vec![StructuredLyrics {
+			display_artist,
+			display_title,
+			lang: "und".to_string(),
+			synced: true,
+			line,
+		}];
+	}
+
+	let static_lines: Vec<LyricsLine> = if !lyrics.lyrics.trim().is_empty() {
+		lyrics
+			.lyrics
+			.trim_start_matches('\u{feff}')
+			.lines()
+			.map(str::trim)
+			.filter(|line| !line.is_empty())
+			.map(|value| LyricsLine {
+				start: None,
+				value: value.to_string(),
+			})
+			.collect()
+	} else {
+		subtitle_lines
+			.into_iter()
+			.map(|(_, value)| LyricsLine { start: None, value })
+			.collect()
+	};
+
+	if static_lines.is_empty() {
+		return Vec::new();
+	}
+
+	vec![StructuredLyrics {
+		display_artist,
+		display_title,
+		lang: "und".to_string(),
+		synced: false,
+		line: static_lines,
+	}]
+}
+
+pub async fn get_lyrics_by_song_id(
+	query: QsQuery<GetLyricsQuery>,
+	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+) -> impl Responder {
+	let api = &subsonic_ctx.tidal_api;
+
+	let (track_opt, lyrics_opt) = if let Some(id) = query
+		.id
+		.as_deref()
+		.and_then(|raw| raw.trim().parse::<i64>().ok())
+	{
+		if !subsonic_ctx.visibility.is_empty() {
+			if !subsonic_ctx.visibility.allows_track_id(id) {
+				(None, None)
+			} else {
+				match api.get_track(id).await {
+					Ok(track) if subsonic_ctx.visibility.allows_track(&track) => {
+						let lyrics = api.get_lyrics(id).await.ok();
+						(Some(track), lyrics)
+					}
+					_ => (None, None),
+				}
+			}
+		} else {
+			let (track_res, lyrics_res) = tokio::join!(api.get_track(id), api.get_lyrics(id));
+			(track_res.ok(), lyrics_res.ok())
+		}
+	} else {
+		(None, None)
+	};
+
+	let structured_lyrics = lyrics_opt
+		.as_ref()
+		.map(|lyrics| build_structured_lyrics(lyrics, track_opt.as_ref()))
+		.unwrap_or_default();
+
+	SubsonicResponder(
+		SubsonicResponseWrapper::ok().with_lyrics_list(LyricsList { structured_lyrics }),
+	)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1537,5 +1647,224 @@ mod tests {
 			"attachment; filename=\"Caf_.zip\"; filename*=UTF-8''Caf%C3%A9.zip"
 		);
 		assert!(actix_web::http::header::HeaderValue::from_str(&unicode).is_ok());
+	}
+
+	#[actix_web::test]
+	async fn test_get_lyrics_by_song_id_synced_xml_and_json() {
+		use actix_web::body::to_bytes;
+
+		let lyrics = crate::tidal::models::Lyrics {
+			track_id: 1001,
+			lyrics: "First line\nSecond line".to_string(),
+			subtitles: "[ti:Get Lucky]\n[00:12.34] First line\n[01:05.50] Second line\n"
+				.to_string(),
+			..Default::default()
+		};
+		let mut track = Track {
+			id: 1001,
+			title: "Get Lucky".to_string(),
+			..Default::default()
+		};
+		track.artist.name = "Daft Punk".to_string();
+
+		let structured_lyrics = build_structured_lyrics(&lyrics, Some(&track));
+		let wrapper =
+			SubsonicResponseWrapper::ok().with_lyrics_list(LyricsList { structured_lyrics });
+
+		let xml_req = test::TestRequest::get()
+			.uri("/rest/getLyricsBySongId?id=1001&f=xml")
+			.to_http_request();
+		let xml_resp = SubsonicResponder(wrapper).respond_to(&xml_req);
+		assert_eq!(xml_resp.status(), actix_web::http::StatusCode::OK);
+		let xml_body_bytes = to_bytes(xml_resp.into_body())
+			.await
+			.expect("read XML response body");
+		let xml_body = String::from_utf8_lossy(&xml_body_bytes).into_owned();
+		assert!(xml_body.contains(
+			"<lyricsList><structuredLyrics displayArtist=\"Daft Punk\" displayTitle=\"Get Lucky\" lang=\"und\" synced=\"true\"><line start=\"12340\">First line</line><line start=\"65500\">Second line</line></structuredLyrics></lyricsList>"
+		));
+
+		let json_wrapper = SubsonicResponseWrapper::ok().with_lyrics_list(LyricsList {
+			structured_lyrics: build_structured_lyrics(&lyrics, Some(&track)),
+		});
+		let json_req = test::TestRequest::get()
+			.uri("/rest/getLyricsBySongId?id=1001&f=json")
+			.to_http_request();
+		let json_resp = SubsonicResponder(json_wrapper).respond_to(&json_req);
+		assert_eq!(json_resp.status(), actix_web::http::StatusCode::OK);
+		let json_bytes = to_bytes(json_resp.into_body()).await.unwrap();
+		let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+		assert_eq!(
+			parsed["subsonic-response"]["lyricsList"],
+			serde_json::json!({
+				"structuredLyrics": [
+					{
+						"displayArtist": "Daft Punk",
+						"displayTitle": "Get Lucky",
+						"lang": "und",
+						"synced": true,
+						"line": [
+							{ "start": 12340, "value": "First line" },
+							{ "start": 65500, "value": "Second line" }
+						]
+					}
+				]
+			})
+		);
+	}
+
+	#[actix_web::test]
+	async fn test_get_lyrics_by_song_id_static_unsynced_xml_and_json() {
+		use crate::tidal::models::entities::Artist;
+		use actix_web::body::to_bytes;
+
+		let lyrics = crate::tidal::models::Lyrics {
+			track_id: 2002,
+			lyrics: "\u{feff}Line one\n\nLine two\r\n".to_string(),
+			subtitles: String::new(),
+			..Default::default()
+		};
+		let track = Track {
+			id: 2002,
+			title: "Static Song".to_string(),
+			artists: vec![Artist {
+				name: "Fallback Artist".to_string(),
+				..Default::default()
+			}],
+			..Default::default()
+		};
+
+		let xml_wrapper = SubsonicResponseWrapper::ok().with_lyrics_list(LyricsList {
+			structured_lyrics: build_structured_lyrics(&lyrics, Some(&track)),
+		});
+		let xml_req = test::TestRequest::get()
+			.uri("/rest/getLyricsBySongId?id=2002&f=xml")
+			.to_http_request();
+		let xml_resp = SubsonicResponder(xml_wrapper).respond_to(&xml_req);
+		assert_eq!(xml_resp.status(), actix_web::http::StatusCode::OK);
+		let xml_body_bytes = to_bytes(xml_resp.into_body())
+			.await
+			.expect("read XML response body");
+		let xml_body = String::from_utf8_lossy(&xml_body_bytes).into_owned();
+		assert!(xml_body.contains(
+			"<lyricsList><structuredLyrics displayArtist=\"Fallback Artist\" displayTitle=\"Static Song\" lang=\"und\" synced=\"false\"><line>Line one</line><line>Line two</line></structuredLyrics></lyricsList>"
+		));
+		assert!(!xml_body.contains("start="));
+
+		let json_wrapper = SubsonicResponseWrapper::ok().with_lyrics_list(LyricsList {
+			structured_lyrics: build_structured_lyrics(&lyrics, Some(&track)),
+		});
+		let json_req = test::TestRequest::get()
+			.uri("/rest/getLyricsBySongId?id=2002&f=json")
+			.to_http_request();
+		let json_resp = SubsonicResponder(json_wrapper).respond_to(&json_req);
+		assert_eq!(json_resp.status(), actix_web::http::StatusCode::OK);
+		let json_bytes = to_bytes(json_resp.into_body()).await.unwrap();
+		let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+		assert_eq!(
+			parsed["subsonic-response"]["lyricsList"],
+			serde_json::json!({
+				"structuredLyrics": [
+					{
+						"displayArtist": "Fallback Artist",
+						"displayTitle": "Static Song",
+						"lang": "und",
+						"synced": false,
+						"line": [
+							{ "value": "Line one" },
+							{ "value": "Line two" }
+						]
+					}
+				]
+			})
+		);
+	}
+
+	#[actix_web::test]
+	async fn test_get_lyrics_by_song_id_empty_and_blocked_returns_empty_list() {
+		use crate::api::subsonic::middleware::SubsonicContext;
+		use crate::api::subsonic::visibility::VisibilityPolicy;
+		use crate::tidal::session::{Session, SessionOptions};
+		use crate::util::http_client::MergedQueryString;
+		use actix_web::body::to_bytes;
+		use actix_web::{FromRequest, dev::Payload};
+		use std::sync::Arc;
+
+		// Empty lyrics produce an empty structuredLyrics list in both XML and JSON.
+		let empty = crate::tidal::models::Lyrics::default();
+		assert!(build_structured_lyrics(&empty, None).is_empty());
+
+		let session = Arc::new(Session::new(SessionOptions::default(), None));
+
+		// Blocked track ID over POST formPost (MergedQueryString) returns empty JSON list.
+		let post_req = test::TestRequest::post()
+			.uri("/rest/getLyricsBySongId")
+			.to_http_request();
+		post_req.extensions_mut().insert(SubsonicContext {
+			user: "alice".to_string(),
+			format: "json".to_string(),
+			tidal_api: TidalApi::new(Arc::clone(&session), false),
+			use_playlists: true,
+			use_favorites: true,
+			use_event_batch: false,
+			visibility: VisibilityPolicy::new([], [], [42]),
+		});
+		post_req
+			.extensions_mut()
+			.insert(MergedQueryString("id=42&f=json".to_string()));
+
+		let mut payload = Payload::None;
+		let query = QsQuery::<GetLyricsQuery>::from_request(&post_req, &mut payload)
+			.await
+			.expect("POST formPost query extraction");
+		let ctx = web::ReqData::<SubsonicContext>::from_request(&post_req, &mut payload)
+			.await
+			.expect("context extraction");
+
+		let post_resp = get_lyrics_by_song_id(query, ctx)
+			.await
+			.respond_to(&post_req);
+		assert_eq!(post_resp.status(), actix_web::http::StatusCode::OK);
+		let post_body = to_bytes(post_resp.into_body())
+			.await
+			.ok()
+			.expect("read POST response body");
+		let post_json: serde_json::Value = serde_json::from_slice(&post_body).unwrap();
+		assert_eq!(post_json["subsonic-response"]["status"], "ok");
+		assert_eq!(
+			post_json["subsonic-response"]["lyricsList"],
+			serde_json::json!({ "structuredLyrics": [] })
+		);
+
+		// Missing / invalid ID returns empty XML lyricsList.
+		let xml_req = test::TestRequest::get()
+			.uri("/rest/getLyricsBySongId?id=not-a-number&f=xml")
+			.to_http_request();
+		xml_req.extensions_mut().insert(SubsonicContext {
+			user: "alice".to_string(),
+			format: "xml".to_string(),
+			tidal_api: TidalApi::new(session, false),
+			use_playlists: true,
+			use_favorites: true,
+			use_event_batch: false,
+			visibility: VisibilityPolicy::default(),
+		});
+		let query_xml = QsQuery::<GetLyricsQuery>::from_request(&xml_req, &mut payload)
+			.await
+			.expect("XML query extraction");
+		let ctx_xml = web::ReqData::<SubsonicContext>::from_request(&xml_req, &mut payload)
+			.await
+			.expect("context extraction");
+
+		let xml_resp = get_lyrics_by_song_id(query_xml, ctx_xml)
+			.await
+			.respond_to(&xml_req);
+		assert_eq!(xml_resp.status(), actix_web::http::StatusCode::OK);
+		let xml_body_bytes = to_bytes(xml_resp.into_body())
+			.await
+			.ok()
+			.expect("read XML response body");
+		let xml_body = String::from_utf8_lossy(&xml_body_bytes).into_owned();
+		assert!(xml_body.contains("<lyricsList/>"));
 	}
 }

@@ -227,6 +227,9 @@ async fn update_features(
 		.update_user_feature_flags(username, use_playlists, use_favorites, use_event_batch)
 		.await
 		.unwrap_or(false);
+	if success {
+		crate::api::subsonic::middleware::invalidate_subsonic_user_cache(username);
+	}
 	HttpResponse::Ok().json(serde_json::json!({ "success": success }))
 }
 
@@ -257,6 +260,10 @@ async fn delete_user(
 	}
 
 	let success = manager.db.delete_user(username).await.is_ok();
+	if success {
+		crate::api::subsonic::middleware::invalidate_subsonic_user_cache(username);
+		manager.invalidate_subsonic_user(username).await;
+	}
 	HttpResponse::Ok().json(serde_json::json!({ "success": success }))
 }
 

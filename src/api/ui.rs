@@ -307,6 +307,8 @@ async fn delete_user_form(
 	let status = match user_data {
 		Ok(Some((user_tidal_id, _, _, _, _))) if user_tidal_id == tidal_user_id => {
 			if manager.db.delete_user(&form.username).await.is_ok() {
+				crate::api::subsonic::middleware::invalidate_subsonic_user_cache(&form.username);
+				manager.invalidate_subsonic_user(&form.username).await;
 				Some(StatusMessage::Success("User deleted successfully".into()))
 			} else {
 				Some(StatusMessage::Error("Failed to delete user".into()))
@@ -346,6 +348,7 @@ async fn update_features_form(
 				.await
 				.unwrap_or(false)
 			{
+				crate::api::subsonic::middleware::invalidate_subsonic_user_cache(&form.username);
 				Some(StatusMessage::Success(format!(
 					"Features updated for \"{}\"",
 					form.username

@@ -366,8 +366,6 @@ impl DbManager {
 		.await
 	}
 
-	// Consumed by Subsonic getAlbumList?type=frequent fallback once wired during integration.
-	#[allow(dead_code)]
 	pub async fn list_frequent_scrobbles(
 		&self,
 		username: &str,

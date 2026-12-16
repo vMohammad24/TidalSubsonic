@@ -788,7 +788,6 @@ impl SubsonicResponseWrapper {
 		self
 	}
 
-	#[allow(dead_code)] // Called by get_lyrics_by_song_id after cross-branch integration
 	pub fn with_lyrics_list(mut self, lyrics_list: LyricsList) -> Self {
 		self.response.lyrics_list = Some(lyrics_list);
 		self

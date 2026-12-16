@@ -53,9 +53,27 @@ static AUTH_LOCKOUT_CACHE: LazyLock<Cache<String, ()>> = LazyLock::new(|| {
 		.build()
 });
 
-#[allow(dead_code)] // Called by user update/delete handlers after cross-branch integration
 pub fn invalidate_subsonic_user_cache(username: &str) {
 	SUBSONIC_USER_CACHE.invalidate(username);
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_subsonic_user_cache(username: &str, tidal_user_id: &str) {
+	SUBSONIC_USER_CACHE.insert(
+		username.to_string(),
+		(
+			tidal_user_id.to_string(),
+			"enc-pw".to_string(),
+			true,
+			true,
+			false,
+		),
+	);
+}
+
+#[cfg(test)]
+pub(crate) fn is_subsonic_user_cached(username: &str) -> bool {
+	SUBSONIC_USER_CACHE.get(username).is_some()
 }
 
 #[derive(Clone, Default, Deserialize, Debug, Validate)]

@@ -652,13 +652,16 @@ mod tests {
 
 	#[actix_web::test]
 	async fn auth_status_is_rate_limited_per_client_ip() {
+		let _lock = crate::tidal::manager::GLOBAL_CONFIG_TEST_LOCK.lock().await;
 		let pool = PgPoolOptions::new()
 			.connect_lazy("postgres://user:pass@127.0.0.1:1/db")
 			.expect("lazy pool");
 		let db = Arc::new(DbManager { pool });
 		let cancel = CancellationToken::new();
 		let metrics = crate::metrics::Metrics::new(false).expect("metrics");
-		let (manager, handle) = TidalClientManager::new("US", db, cancel.clone(), metrics);
+		let app_config = crate::config::AppConfig::from_env();
+		let (manager, handle) =
+			TidalClientManager::new(&app_config, None, db, cancel.clone(), metrics);
 
 		let app = actix_test::init_service(
 			App::new()
