@@ -1,11 +1,23 @@
-use actix_web::{FromRequest, HttpRequest, dev::Payload, error::ErrorBadRequest};
+use actix_web::{FromRequest, HttpMessage, HttpRequest, dev::Payload, error::ErrorBadRequest};
 use serde::Deserializer;
 use serde::de::{self, DeserializeOwned, Visitor};
+use std::borrow::Cow;
 use std::fmt;
 use std::future::{Ready, ready};
 use std::ops::Deref;
 
 pub use tss_tidal::http_client::http_client;
+
+#[derive(Clone, Debug)]
+pub struct MergedQueryString(pub String);
+
+pub fn merged_query_string(req: &HttpRequest) -> Cow<'_, str> {
+	if let Some(merged) = req.extensions().get::<MergedQueryString>() {
+		Cow::Owned(merged.0.clone())
+	} else {
+		Cow::Borrowed(req.query_string())
+	}
+}
 
 pub fn deserialize_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
 where
@@ -73,6 +85,12 @@ where
 
 pub struct QsQuery<T>(pub T);
 
+impl<T> QsQuery<T> {
+	pub fn into_inner(self) -> T {
+		self.0
+	}
+}
+
 impl<T> Deref for QsQuery<T> {
 	type Target = T;
 
@@ -89,16 +107,60 @@ where
 	type Future = Ready<Result<Self, Self::Error>>;
 
 	fn from_request(req: &HttpRequest, _payload: &mut Payload) -> Self::Future {
-		let query = req.query_string();
+		let query = merged_query_string(req);
 
-		match serde_qs::from_str::<T>(query) {
+		match serde_qs::from_str::<T>(query.as_ref()) {
 			Ok(val) => ready(Ok(QsQuery(val))),
 			Err(e) => {
-				tracing::error!(%e, %query, "Query deserialize error");
-				ready(Err(ErrorBadRequest(format!(
-					"Query deserialize error: {e}"
-				))))
+				tracing::error!(error = %e, path = %req.path(), "Query deserialize error");
+				ready(Err(ErrorBadRequest("Query deserialize error")))
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use actix_web::test as actix_test;
+	use serde::Deserialize;
+
+	#[derive(Debug, Deserialize, PartialEq, Eq)]
+	struct SampleQuery {
+		id: String,
+		size: Option<u32>,
+	}
+
+	#[test]
+	fn merged_query_string_prefers_extension_over_url_query() {
+		let req = actix_test::TestRequest::get()
+			.uri("/rest/test?id=from_url")
+			.to_http_request();
+		assert_eq!(merged_query_string(&req), "id=from_url");
+
+		req.extensions_mut()
+			.insert(MergedQueryString("id=from_body&size=300".to_string()));
+		assert_eq!(merged_query_string(&req), "id=from_body&size=300");
+	}
+
+	#[actix_web::test]
+	async fn qs_query_deserializes_from_merged_query_string() {
+		let req = actix_test::TestRequest::post()
+			.uri("/rest/test?size=640")
+			.to_http_request();
+		req.extensions_mut()
+			.insert(MergedQueryString("size=640&id=track-42".to_string()));
+
+		let mut payload = Payload::None;
+		let extracted = QsQuery::<SampleQuery>::from_request(&req, &mut payload)
+			.await
+			.expect("should deserialize merged query string");
+		assert_eq!(
+			extracted.into_inner(),
+			SampleQuery {
+				id: "track-42".to_string(),
+				size: Some(640),
+			}
+		);
 	}
 }

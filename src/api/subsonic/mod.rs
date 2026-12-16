@@ -18,8 +18,16 @@ use actix_web::web;
 macro_rules! sub_route {
 	($cfg:expr, $path:expr, $handler:path) => {
 		$cfg = $cfg
-			.route($path, actix_web::web::get().to($handler))
-			.route(concat!($path, ".view"), actix_web::web::get().to($handler))
+			.service(
+				actix_web::web::resource($path)
+					.route(actix_web::web::get().to($handler))
+					.route(actix_web::web::post().to($handler)),
+			)
+			.service(
+				actix_web::web::resource(concat!($path, ".view"))
+					.route(actix_web::web::get().to($handler))
+					.route(actix_web::web::post().to($handler)),
+			)
 	};
 }
 
@@ -95,4 +103,42 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 	sub_route!(scope, "/savePlayQueue", interaction::save_play_queue);
 
 	cfg.service(scope);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use actix_web::{App, http::StatusCode, http::header, test};
+	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+	#[actix_web::test]
+	async fn sub_routes_accept_both_get_and_post() {
+		let app = test::init_service(App::new().configure(config)).await;
+		let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)), 8080);
+
+		for uri in [
+			"/rest/ping?f=json",
+			"/rest/ping.view?f=json",
+			"/rest/getLicense?f=json",
+			"/rest/getOpenSubsonicExtensions?f=json",
+		] {
+			let get_req = test::TestRequest::get()
+				.uri(uri)
+				.peer_addr(peer)
+				.to_request();
+			let get_res = test::call_service(&app, get_req).await;
+			assert_eq!(get_res.status(), StatusCode::OK, "GET failed for {uri}");
+
+			let post_req = test::TestRequest::post()
+				.uri(uri)
+				.peer_addr(peer)
+				.insert_header((header::CONTENT_TYPE, "application/x-www-form-urlencoded"))
+				.set_payload("u=alice&p=wrong")
+				.to_request();
+			let post_res = test::call_service(&app, post_req).await;
+			assert_eq!(post_res.status(), StatusCode::OK, "POST failed for {uri}");
+			let json_val: serde_json::Value = test::read_body_json(post_res).await;
+			assert_eq!(json_val["subsonic-response"]["error"]["code"], 40);
+		}
+	}
 }

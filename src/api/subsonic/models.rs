@@ -17,8 +17,55 @@ pub struct SubsonicLyrics {
 	pub artist: Option<String>,
 	#[serde(rename = "@title", skip_serializing_if = "Option::is_none")]
 	pub title: Option<String>,
-	#[serde(rename = "@value")]
+	#[serde(rename = "$text")]
 	pub value: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsList {
+	#[serde(rename = "structuredLyrics", default)]
+	pub structured_lyrics: Vec<StructuredLyrics>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuredLyrics {
+	#[serde(rename = "@displayArtist", skip_serializing_if = "Option::is_none")]
+	pub display_artist: Option<String>,
+	#[serde(rename = "@displayTitle", skip_serializing_if = "Option::is_none")]
+	pub display_title: Option<String>,
+	#[serde(rename = "@lang")]
+	pub lang: String,
+	#[serde(rename = "@synced")]
+	pub synced: bool,
+	#[serde(rename = "line", default)]
+	pub line: Vec<LyricsLine>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsLine {
+	#[serde(rename = "@start", skip_serializing_if = "Option::is_none")]
+	pub start: Option<u64>,
+	#[serde(rename = "$text")]
+	pub value: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct License {
+	#[serde(rename = "@valid")]
+	pub valid: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSubsonicExtension {
+	#[serde(rename = "@name")]
+	pub name: String,
+	#[serde(rename = "versions")]
+	pub versions: Vec<i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -280,7 +327,13 @@ pub struct SubsonicResponse {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub album_info2: Option<AlbumInfo>,
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub license: Option<License>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub open_subsonic_extensions: Option<Vec<OpenSubsonicExtension>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub lyrics: Option<SubsonicLyrics>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub lyrics_list: Option<LyricsList>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub directory: Option<Directory>,
 }
@@ -665,7 +718,10 @@ impl SubsonicResponseWrapper {
 				artist_info2: None,
 				album_info: None,
 				album_info2: None,
+				license: None,
+				open_subsonic_extensions: None,
 				lyrics: None,
+				lyrics_list: None,
 				directory: None,
 			},
 		}
@@ -709,7 +765,10 @@ impl SubsonicResponseWrapper {
 				artist_info2: None,
 				album_info: None,
 				album_info2: None,
+				license: None,
+				open_subsonic_extensions: None,
 				lyrics: None,
+				lyrics_list: None,
 				directory: None,
 			},
 		}
@@ -726,6 +785,12 @@ impl SubsonicResponseWrapper {
 
 	pub fn with_lyrics(mut self, lyrics: SubsonicLyrics) -> Self {
 		self.response.lyrics = Some(lyrics);
+		self
+	}
+
+	#[allow(dead_code)] // Called by get_lyrics_by_song_id after cross-branch integration
+	pub fn with_lyrics_list(mut self, lyrics_list: LyricsList) -> Self {
+		self.response.lyrics_list = Some(lyrics_list);
 		self
 	}
 }
