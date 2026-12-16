@@ -11,6 +11,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Level, info};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod api;
 mod config;
 mod db;
