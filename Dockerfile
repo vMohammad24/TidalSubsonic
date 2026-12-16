@@ -1,4 +1,4 @@
-FROM lukemathwalker/cargo-chef:latest-rust-1-alpine AS chef
+FROM docker.io/lukemathwalker/cargo-chef:latest-rust-1-alpine AS chef
 RUN apk add --no-cache musl-dev build-base cmake ninja
 WORKDIR /app
 
@@ -18,7 +18,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --target x86_64-unknown-linux-musl --bin tss && \
     cp /app/target/x86_64-unknown-linux-musl/release/tss /app/tss
 
-FROM alpine:3.24 AS runtime
+FROM docker.io/library/alpine:3.24 AS runtime
 RUN apk add --no-cache ca-certificates \
     && adduser -S -D -H -s /sbin/nologin appuser
 WORKDIR /app

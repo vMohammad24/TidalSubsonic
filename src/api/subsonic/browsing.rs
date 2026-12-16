@@ -5,7 +5,7 @@ use crate::api::subsonic::models::{
 };
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::api::subsonic::{mapping, middleware::SubsonicContext};
-use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE};
+use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, TRACK_CACHE};
 use crate::tidal::manager::TidalClientManager;
 use crate::util::http_client::QsQuery;
 use actix_web::{Responder, web};
@@ -18,6 +18,7 @@ use std::collections::HashSet;
 
 const ALBUM_TRACKS_PAGE_SIZE: u32 = 500;
 const MAX_ALBUM_TRACK_PAGES: usize = 20;
+const DEFAULT_RANDOM_GENRE: &str = "Pop";
 
 #[derive(Deserialize)]
 pub struct IdQuery {
@@ -229,6 +230,11 @@ pub async fn get_album_info(
 #[derive(Deserialize)]
 pub struct GetArtistInfoQuery {
 	pub id: String,
+	pub count: Option<i32>,
+}
+
+fn resolve_artist_info_similar_limit(count: Option<i32>) -> u32 {
+	count.unwrap_or(20).clamp(0, 500) as u32
 }
 
 pub async fn get_artist_info(
@@ -239,15 +245,21 @@ pub async fn get_artist_info(
 	let is_v2 = req.path().contains("getArtistInfo2");
 	let mut resp = SubsonicResponseWrapper::ok();
 	let api = &subsonic_ctx.tidal_api;
+	let similar_limit = resolve_artist_info_similar_limit(query.count);
 
 	if let Ok(artist_id) = query.id.parse::<i64>()
 		&& let Ok(artist) = api.get_artist(artist_id).await
 		&& subsonic_ctx.visibility.allows_artist(&artist)
 	{
-		let (bio_res, similars_res) = tokio::join!(
-			api.get_artist_bio(artist_id),
-			api.get_similar_artists(artist_id, 20, 0),
-		);
+		let (bio_res, similars_res) = if similar_limit == 0 {
+			(api.get_artist_bio(artist_id).await, None)
+		} else {
+			let (bio_res, similars_res) = tokio::join!(
+				api.get_artist_bio(artist_id),
+				api.get_similar_artists(artist_id, similar_limit, 0),
+			);
+			(bio_res, Some(similars_res))
+		};
 
 		let mut bio_str = None;
 		if let Ok(bio) = bio_res {
@@ -267,11 +279,12 @@ pub async fn get_artist_info(
 		}
 
 		let mut similar_artists = Vec::new();
-		if let Ok(similars) = similars_res {
+		if let Some(Ok(similars)) = similars_res {
 			for a in similars
 				.items
 				.into_iter()
 				.filter(|artist| subsonic_ctx.visibility.allows_artist(artist))
+				.take(similar_limit as usize)
 			{
 				similar_artists.push(crate::api::subsonic::mapping::map_tidal_artist_to_subsonic(
 					&a,
@@ -319,40 +332,138 @@ pub struct RandomSongsQuery {
 	pub genre: Option<String>,
 }
 
+fn resolve_genre_path(
+	genre: &str,
+	categories: &[crate::tidal::models::entities::Category],
+) -> String {
+	let trimmed = genre.trim();
+	if trimmed.is_empty() {
+		return String::new();
+	}
+
+	let needle = trimmed.to_lowercase();
+	categories
+		.iter()
+		.find(|cat| {
+			let path = cat.path.trim();
+			!path.is_empty()
+				&& (cat.name.trim().to_lowercase() == needle || path.to_lowercase() == needle)
+		})
+		.map(|cat| cat.path.trim().to_string())
+		.unwrap_or_else(|| trimmed.to_string())
+}
+
+fn pick_random_genre_path(
+	categories: &[crate::tidal::models::entities::Category],
+	rng: &mut impl rand::Rng,
+) -> String {
+	categories
+		.iter()
+		.map(|cat| cat.path.trim())
+		.filter(|path| !path.is_empty())
+		.choose(rng)
+		.unwrap_or(DEFAULT_RANDOM_GENRE)
+		.to_string()
+}
+
+async fn resolve_genre_for_api(api: &crate::tidal::api::TidalApi, genre: &str) -> String {
+	let trimmed = genre.trim();
+	if trimmed.is_empty() {
+		return String::new();
+	}
+
+	match api.get_categories().await {
+		Ok(categories) => resolve_genre_path(trimmed, &categories),
+		Err(error) => {
+			tracing::warn!(
+				genre = trimmed,
+				%error,
+				"Failed to load Tidal categories for genre resolution"
+			);
+			trimmed.to_string()
+		}
+	}
+}
+
 pub async fn get_random_songs(
 	query: QsQuery<RandomSongsQuery>,
 	subsonic_ctx: web::ReqData<SubsonicContext>,
 ) -> impl Responder {
 	let q = query.0;
 	let size = q.size.unwrap_or(10).clamp(1, 500);
-	let genre = q.genre.as_deref().unwrap_or("16");
+	let requested_genre = q.genre.as_deref().map(str::trim).filter(|g| !g.is_empty());
 
 	let mut response = SubsonicResponseWrapper::ok();
 
 	let api = &subsonic_ctx.tidal_api;
-	let random_songs = if let Ok(tracks_result) = api
-		.get_genre_tracks(genre, std::cmp::max(size * 2, 50), 0)
+	let genre_path = match requested_genre {
+		Some(raw_genre) => resolve_genre_for_api(api, raw_genre).await,
+		None => match api.get_categories().await {
+			Ok(categories) => {
+				let mut rng = rand::rng();
+				pick_random_genre_path(&categories, &mut rng)
+			}
+			Err(error) => {
+				tracing::warn!(
+					%error,
+					"Failed to load Tidal categories for getRandomSongs, falling back to default genre"
+				);
+				DEFAULT_RANDOM_GENRE.to_string()
+			}
+		},
+	};
+
+	let mut random_songs: Vec<_> = match api
+		.get_genre_tracks(&genre_path, std::cmp::max(size * 2, 50), 0)
 		.await
 	{
-		let mut tracks = tracks_result.items;
-		tracks.shuffle(&mut rand::rng());
+		Ok(tracks_result) => {
+			let mut tracks = tracks_result.items;
+			tracks.shuffle(&mut rand::rng());
 
-		tracks
+			tracks
+				.into_iter()
+				.filter(|track| subsonic_ctx.visibility.allows_track(track))
+				.take(size as usize)
+				.map(|track| {
+					crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
+						&track,
+						Some(&subsonic_ctx),
+						None,
+						None,
+					)
+				})
+				.collect()
+		}
+		Err(error) => {
+			tracing::warn!(
+				genre = %genre_path,
+				%error,
+				"Failed to fetch Tidal genre tracks for getRandomSongs"
+			);
+			Vec::new()
+		}
+	};
+
+	if requested_genre.is_none() && random_songs.is_empty() {
+		let mut rng = rand::rng();
+		let mut cached_tracks: Vec<_> = TRACK_CACHE
+			.iter()
+			.filter(|entry| subsonic_ctx.visibility.allows_track(&entry.1))
+			.sample(&mut rng, size as usize);
+		cached_tracks.shuffle(&mut rng);
+		random_songs = cached_tracks
 			.into_iter()
-			.filter(|track| subsonic_ctx.visibility.allows_track(track))
-			.take(size as usize)
-			.map(|track| {
+			.map(|entry| {
 				crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
-					&track,
+					&entry.1,
 					Some(&subsonic_ctx),
 					None,
 					None,
 				)
 			})
-			.collect()
-	} else {
-		Vec::new()
-	};
+			.collect();
+	}
 
 	response.response.random_songs =
 		Some(crate::api::subsonic::models::RandomSongs { song: random_songs });
@@ -370,7 +481,12 @@ pub async fn get_songs_by_genre(
 	query: QsQuery<SongsByGenreQuery>,
 	subsonic_ctx: web::ReqData<SubsonicContext>,
 ) -> impl Responder {
-	let Some(genre) = &query.genre else {
+	let Some(raw_genre) = query
+		.genre
+		.as_deref()
+		.map(str::trim)
+		.filter(|g| !g.is_empty())
+	else {
 		return SubsonicResponder(SubsonicResponseWrapper::error(
 			10,
 			"Missing parameter 'genre'",
@@ -382,8 +498,9 @@ pub async fn get_songs_by_genre(
 	let mut response = SubsonicResponseWrapper::ok();
 
 	let api = &subsonic_ctx.tidal_api;
-	let genre_songs = if let Ok(tracks_result) = api.get_genre_tracks(genre, count, offset).await {
-		tracks_result
+	let genre_path = resolve_genre_for_api(api, raw_genre).await;
+	let genre_songs = match api.get_genre_tracks(&genre_path, count, offset).await {
+		Ok(tracks_result) => tracks_result
 			.items
 			.into_iter()
 			.filter(|track| subsonic_ctx.visibility.allows_track(track))
@@ -395,9 +512,15 @@ pub async fn get_songs_by_genre(
 					None,
 				)
 			})
-			.collect()
-	} else {
-		Vec::new()
+			.collect(),
+		Err(error) => {
+			tracing::warn!(
+				genre = %genre_path,
+				%error,
+				"Failed to fetch Tidal genre tracks for getSongsByGenre"
+			);
+			Vec::new()
+		}
 	};
 
 	response.response.songs_by_genre =
@@ -1469,5 +1592,134 @@ mod tests {
 		);
 		assert_eq!(only_singles.len(), 1);
 		assert_eq!(only_singles[0].id, 20);
+	}
+
+	#[test]
+	fn test_resolve_genre_path_matches_name_path_and_fallbacks() {
+		use crate::tidal::models::entities::Category;
+
+		let categories = vec![
+			Category {
+				id: "1".to_string(),
+				name: "Indie / Rock".to_string(),
+				path: "indie-rock".to_string(),
+				image: None,
+			},
+			Category {
+				id: "2".to_string(),
+				name: "Hip Hop / Rap".to_string(),
+				path: "hip-hop-rap".to_string(),
+				image: None,
+			},
+			Category {
+				id: "3".to_string(),
+				name: "Empty Path".to_string(),
+				path: "   ".to_string(),
+				image: None,
+			},
+		];
+
+		// Exact display name match
+		assert_eq!(
+			resolve_genre_path("Indie / Rock", &categories),
+			"indie-rock"
+		);
+		assert_eq!(
+			resolve_genre_path("Hip Hop / Rap", &categories),
+			"hip-hop-rap"
+		);
+
+		// Case-insensitive and whitespace-trimmed name match
+		assert_eq!(
+			resolve_genre_path("  indie / rock  ", &categories),
+			"indie-rock"
+		);
+		assert_eq!(
+			resolve_genre_path("HIP HOP / RAP", &categories),
+			"hip-hop-rap"
+		);
+
+		// Path passthrough (exact and case-insensitive)
+		assert_eq!(resolve_genre_path("indie-rock", &categories), "indie-rock");
+		assert_eq!(
+			resolve_genre_path("HIP-HOP-RAP", &categories),
+			"hip-hop-rap"
+		);
+
+		// Category with blank path is ignored; falls back to raw trimmed input
+		assert_eq!(resolve_genre_path("Empty Path", &categories), "Empty Path");
+
+		// Unknown genre falls back to raw trimmed input
+		assert_eq!(
+			resolve_genre_path("  Synthwave  ", &categories),
+			"Synthwave"
+		);
+		assert_eq!(resolve_genre_path("Pop", &[]), "Pop");
+		assert_eq!(resolve_genre_path("   ", &categories), "");
+	}
+
+	#[test]
+	fn test_pick_random_genre_path_skips_blank_and_falls_back_to_pop() {
+		use crate::tidal::models::entities::Category;
+
+		let mut rng = rand::rng();
+		assert_eq!(pick_random_genre_path(&[], &mut rng), "Pop");
+
+		let blank_only = vec![Category {
+			id: "1".to_string(),
+			name: "Blank".to_string(),
+			path: "   ".to_string(),
+			image: None,
+		}];
+		assert_eq!(pick_random_genre_path(&blank_only, &mut rng), "Pop");
+
+		let mixed = vec![
+			Category {
+				id: "1".to_string(),
+				name: "Blank".to_string(),
+				path: "".to_string(),
+				image: None,
+			},
+			Category {
+				id: "2".to_string(),
+				name: "Indie / Rock".to_string(),
+				path: "indie-rock".to_string(),
+				image: None,
+			},
+			Category {
+				id: "3".to_string(),
+				name: "Jazz".to_string(),
+				path: "jazz".to_string(),
+				image: None,
+			},
+		];
+		for _ in 0..20 {
+			let picked = pick_random_genre_path(&mixed, &mut rng);
+			assert!(picked == "indie-rock" || picked == "jazz");
+		}
+	}
+
+	#[test]
+	fn test_get_artist_info_query_parsing_and_count_clamping() {
+		let default_q: GetArtistInfoQuery = serde_qs::from_str("id=64518").unwrap();
+		assert_eq!(default_q.id, "64518");
+		assert_eq!(default_q.count, None);
+		assert_eq!(resolve_artist_info_similar_limit(default_q.count), 20);
+
+		let zero_q: GetArtistInfoQuery = serde_qs::from_str("id=64518&count=0").unwrap();
+		assert_eq!(zero_q.count, Some(0));
+		assert_eq!(resolve_artist_info_similar_limit(zero_q.count), 0);
+
+		let negative_q: GetArtistInfoQuery = serde_qs::from_str("id=64518&count=-10").unwrap();
+		assert_eq!(negative_q.count, Some(-10));
+		assert_eq!(resolve_artist_info_similar_limit(negative_q.count), 0);
+
+		let custom_q: GetArtistInfoQuery = serde_qs::from_str("id=64518&count=5").unwrap();
+		assert_eq!(custom_q.count, Some(5));
+		assert_eq!(resolve_artist_info_similar_limit(custom_q.count), 5);
+
+		let huge_q: GetArtistInfoQuery = serde_qs::from_str("id=64518&count=999").unwrap();
+		assert_eq!(huge_q.count, Some(999));
+		assert_eq!(resolve_artist_info_similar_limit(huge_q.count), 500);
 	}
 }

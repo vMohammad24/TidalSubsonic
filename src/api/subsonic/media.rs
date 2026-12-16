@@ -29,8 +29,10 @@ pub struct GetCoverArtQuery {
 
 fn resolve_cover_art_size(size: Option<u32>) -> CoverArtSize {
 	match size {
-		Some(1..=160) => CoverArtSize::Small,
-		Some(161..=750) | Some(0) | None => CoverArtSize::Medium,
+		None | Some(0) => CoverArtSize::Medium,
+		Some(1..=160) => CoverArtSize::Thumbnail,
+		Some(161..=320) => CoverArtSize::Small,
+		Some(321..=750) => CoverArtSize::Medium,
 		Some(751..) => CoverArtSize::Large,
 	}
 }
@@ -1128,12 +1130,15 @@ mod tests {
 	async fn test_get_cover_art_respects_size_param() {
 		let uuid = "12345678-1234-1234-1234-1234567890ab";
 		for (size, expected_dim) in [
-			(Some(64), "320x320.jpg"),
-			(Some(160), "320x320.jpg"),
-			(Some(161), "750x750.jpg"),
+			(Some(64), "160x160.jpg"),
+			(Some(160), "160x160.jpg"),
+			(Some(161), "320x320.jpg"),
+			(Some(320), "320x320.jpg"),
+			(Some(321), "750x750.jpg"),
+			(Some(600), "750x750.jpg"),
 			(Some(750), "750x750.jpg"),
 			(Some(751), "1280x1280.jpg"),
-			(Some(1200), "1280x1280.jpg"),
+			(Some(1280), "1280x1280.jpg"),
 			(Some(0), "750x750.jpg"),
 			(None, "750x750.jpg"),
 		] {

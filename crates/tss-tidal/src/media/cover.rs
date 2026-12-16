@@ -6,6 +6,7 @@ use super::upstream::fetch_upstream_once;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CoverArtSize {
+	Thumbnail,
 	Small,
 	#[default]
 	Medium,
@@ -16,6 +17,7 @@ pub enum CoverArtSize {
 impl CoverArtSize {
 	pub fn filename(self) -> &'static str {
 		match self {
+			Self::Thumbnail => "160x160.jpg",
 			Self::Small => "320x320.jpg",
 			Self::Medium => "750x750.jpg",
 			Self::Large => "1280x1280.jpg",
@@ -96,6 +98,12 @@ mod tests {
 	#[test]
 	fn test_resolve_cover_art_sizes() {
 		let uuid = "12345678-1234-1234-1234-1234567890ab";
+		assert_eq!(
+			resolve_tidal_cover_art_url(uuid, CoverArtSize::Thumbnail).as_deref(),
+			Some(
+				"https://resources.tidal.com/images/12345678/1234/1234/1234/1234567890ab/160x160.jpg"
+			)
+		);
 		assert_eq!(
 			resolve_tidal_cover_art_url(uuid, CoverArtSize::Small).as_deref(),
 			Some(
