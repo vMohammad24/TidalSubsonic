@@ -9,26 +9,38 @@ use crate::tidal::media::{
 	resolve_bts_stream, resolve_tidal_cover_art_url, sanitize_filename, sanitize_filename_or,
 };
 use crate::tidal::models::{Album, PlaybackInfo, Quality, Track};
+use crate::util::http_client::QsQuery;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder, web};
 use async_zip::tokio::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
 use futures_util::AsyncWriteExt;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::Deserialize;
+use std::collections::HashSet;
 use tokio_util::io::ReaderStream;
 
 #[derive(Deserialize)]
 pub struct GetCoverArtQuery {
 	pub id: String,
+	pub size: Option<u32>,
+}
+
+fn resolve_cover_art_size(size: Option<u32>) -> CoverArtSize {
+	match size {
+		Some(1..=160) => CoverArtSize::Small,
+		Some(161..=750) | Some(0) | None => CoverArtSize::Medium,
+		Some(751..) => CoverArtSize::Large,
+	}
 }
 
 pub async fn get_cover_art(
-	query: web::Query<GetCoverArtQuery>,
+	query: QsQuery<GetCoverArtQuery>,
 	req: actix_web::HttpRequest,
 ) -> impl Responder {
 	let id = query.id.trim();
+	let cover_size = resolve_cover_art_size(query.size);
 
-	if let Some(image_url) = resolve_tidal_cover_art_url(id, CoverArtSize::Medium) {
+	if let Some(image_url) = resolve_tidal_cover_art_url(id, cover_size) {
 		return HttpResponse::Found()
 			.append_header(("Location", image_url))
 			.finish();
@@ -61,7 +73,7 @@ pub async fn get_cover_art(
 
 			if let Some(image_url) = cover_ref
 				.as_deref()
-				.and_then(|reference| resolve_tidal_cover_art_url(reference, CoverArtSize::Medium))
+				.and_then(|reference| resolve_tidal_cover_art_url(reference, cover_size))
 			{
 				return HttpResponse::Found()
 					.append_header(("Location", image_url))
@@ -76,11 +88,164 @@ pub async fn get_cover_art(
 #[derive(Deserialize)]
 pub struct StreamQuery {
 	pub id: String,
+	#[serde(rename = "maxBitRate")]
+	pub max_bit_rate: Option<u32>,
+	pub format: Option<String>,
+}
+
+fn resolve_stream_quality(max_bit_rate: Option<u32>, format: Option<&str>) -> Quality {
+	if format.is_some_and(|f| f.trim().eq_ignore_ascii_case("raw")) {
+		return Quality::HiRes;
+	}
+	match max_bit_rate {
+		Some(1..=96) => Quality::Low,
+		Some(97..=320) => Quality::High,
+		Some(321..=1411) => Quality::Lossless,
+		None | Some(0) | Some(1412..) => Quality::HiRes,
+	}
 }
 
 #[derive(Deserialize)]
 pub struct DownloadQuery {
 	pub id: String,
+}
+
+fn track_disc_number(track: &Track) -> Option<u32> {
+	let raw = track
+		.disc_number
+		.filter(|n| *n > 0)
+		.unwrap_or(track.volume_number);
+	u32::try_from(raw).ok().filter(|n| *n > 0)
+}
+
+fn unique_zip_filename(used_names: &mut HashSet<String>, stem: &str, ext: &str) -> String {
+	let candidate = format!("{stem}.{ext}");
+	if used_names.insert(candidate.to_ascii_lowercase()) {
+		return candidate;
+	}
+	let mut suffix = 2usize;
+	loop {
+		let deduped = format!("{stem} ({suffix}).{ext}");
+		if used_names.insert(deduped.to_ascii_lowercase()) {
+			return deduped;
+		}
+		suffix += 1;
+	}
+}
+
+fn format_zip_track_filename(
+	track: Option<&Track>,
+	index: usize,
+	safe_title: &str,
+	ext: &str,
+	multi_disc: bool,
+	used_names: &mut HashSet<String>,
+) -> String {
+	let track_num = track
+		.and_then(|t| u32::try_from(t.track_number).ok().filter(|n| *n > 0))
+		.unwrap_or((index + 1) as u32);
+	let disc_num = track.and_then(track_disc_number).unwrap_or(1);
+	let stem = if multi_disc || disc_num > 1 {
+		format!("D{disc_num:02}-{track_num:02} - {safe_title}")
+	} else {
+		format!("{track_num:02} - {safe_title}")
+	};
+	unique_zip_filename(used_names, &stem, ext)
+}
+
+fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
+	let (min_str, rest) = tag.split_once(':')?;
+	if min_str.is_empty() || !min_str.bytes().all(|b| b.is_ascii_digit()) {
+		return None;
+	}
+	let minutes = min_str.parse::<u64>().ok()?;
+
+	let (sec_str, frac_opt) = match rest.split_once('.').or_else(|| rest.split_once(':')) {
+		Some((sec, frac)) => (sec, Some(frac)),
+		None => (rest, None),
+	};
+	if sec_str.is_empty() || sec_str.len() > 2 || !sec_str.bytes().all(|b| b.is_ascii_digit()) {
+		return None;
+	}
+	let seconds = sec_str.parse::<u64>().ok()?;
+	if seconds >= 60 {
+		return None;
+	}
+
+	let millis = match frac_opt {
+		None => 0,
+		Some(frac) => {
+			if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+				return None;
+			}
+			match frac.len() {
+				1 => frac.parse::<u64>().ok()? * 100,
+				2 => frac.parse::<u64>().ok()? * 10,
+				3 => frac.parse::<u64>().ok()?,
+				_ => frac[..3].parse::<u64>().ok()?,
+			}
+		}
+	};
+
+	minutes
+		.checked_mul(60)?
+		.checked_add(seconds)?
+		.checked_mul(1000)?
+		.checked_add(millis)
+}
+
+fn is_lrc_metadata_line(line: &str) -> bool {
+	let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+		return false;
+	};
+	let Some((tag, _)) = inner.split_once(':') else {
+		return false;
+	};
+	matches!(
+		tag.trim().to_ascii_lowercase().as_str(),
+		"ar" | "ti" | "al" | "au" | "by" | "re" | "ve" | "length" | "offset"
+	)
+}
+
+#[allow(dead_code)] // Wired into get_lyrics_by_song_id once LyricsList merges.
+pub fn parse_lrc_lines(subtitles: &str) -> Vec<(Option<u64>, String)> {
+	let mut lines = Vec::new();
+	let cleaned = subtitles.trim_start_matches('\u{feff}');
+
+	for raw_line in cleaned.lines() {
+		let mut rest = raw_line.trim();
+		if rest.is_empty() {
+			continue;
+		}
+
+		let mut timestamps = Vec::new();
+		while let Some(after_open) = rest.strip_prefix('[') {
+			let Some((tag, after_close)) = after_open.split_once(']') else {
+				break;
+			};
+			if let Some(ms) = parse_lrc_timestamp(tag.trim()) {
+				timestamps.push(ms);
+				rest = after_close;
+			} else {
+				break;
+			}
+		}
+
+		if !timestamps.is_empty() {
+			let text = rest.trim().to_string();
+			for ts in timestamps {
+				lines.push((Some(ts), text.clone()));
+			}
+		} else if !is_lrc_metadata_line(rest) {
+			lines.push((None, rest.to_string()));
+		}
+	}
+
+	if !lines.is_empty() && lines.iter().all(|(ts, _)| ts.is_some()) {
+		lines.sort_by_key(|(ts, _)| *ts);
+	}
+
+	lines
 }
 
 fn parse_range_header(header: &str) -> Option<ByteRangeRequest> {
@@ -341,7 +506,7 @@ async fn build_download_metadata(
 
 pub async fn download(
 	req: HttpRequest,
-	query: web::Query<DownloadQuery>,
+	query: QsQuery<DownloadQuery>,
 	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
 ) -> HttpResponse {
 	let api = &subsonic_ctx.tidal_api;
@@ -563,6 +728,18 @@ pub async fn download(
 			.collect()
 			.await;
 
+		let multi_disc = playback_infos.iter().any(|item| {
+			item.track.as_ref().is_some_and(|track| {
+				track_disc_number(track).is_some_and(|d| d > 1)
+					|| track.album.number_of_volumes.is_some_and(|v| v > 1)
+					|| albums
+						.get(&track.album.id)
+						.and_then(|a| a.number_of_volumes)
+						.is_some_and(|v| v > 1)
+			})
+		});
+		let mut used_filenames = HashSet::new();
+
 		for (index, item) in playback_infos.into_iter().enumerate() {
 			let Ok(manifest) = parse_playback_manifest(&item.playback_info) else {
 				continue;
@@ -609,11 +786,13 @@ pub async fn download(
 			let content_type = opened.content_type;
 			let mut track_stream = opened.stream;
 
-			let filename = format!(
-				"{:02} - {}.{}",
-				index + 1,
-				safe_title,
-				content_type_extension(&content_type)
+			let filename = format_zip_track_filename(
+				item.track.as_ref(),
+				index,
+				&safe_title,
+				content_type_extension(&content_type),
+				multi_disc,
+				&mut used_filenames,
 			);
 			let entry = ZipEntryBuilder::new(filename.clone().into(), Compression::Stored);
 
@@ -654,7 +833,7 @@ pub async fn download(
 
 pub async fn stream(
 	req: HttpRequest,
-	query: web::Query<StreamQuery>,
+	query: QsQuery<StreamQuery>,
 	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
 	metrics: web::Data<Metrics>,
 ) -> HttpResponse {
@@ -679,7 +858,8 @@ pub async fn stream(
 		drop(track);
 	}
 
-	let playback_info = match api.get_stream_url(id, Quality::HiRes).await {
+	let quality = resolve_stream_quality(query.max_bit_rate, query.format.as_deref());
+	let playback_info = match api.get_stream_url(id, quality).await {
 		Ok(info) => info,
 		Err(e) => {
 			metrics.record_playback_outcome("tidal_error");
@@ -735,7 +915,7 @@ pub struct GetLyricsQuery {
 }
 
 pub async fn get_lyrics(
-	query: web::Query<GetLyricsQuery>,
+	query: QsQuery<GetLyricsQuery>,
 	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
 ) -> impl Responder {
 	let api = &subsonic_ctx.tidal_api;
@@ -759,7 +939,7 @@ pub async fn get_lyrics(
 		}
 	}
 
-	let q = query.into_inner();
+	let q = query.0;
 	let mut subsonic_lyrics = crate::api::subsonic::models::SubsonicLyrics {
 		artist: q.artist,
 		title: q.title,
@@ -816,8 +996,9 @@ mod tests {
 	#[actix_web::test]
 	async fn test_get_cover_art_uuid_transformation() {
 		let req = test::TestRequest::get().to_http_request();
-		let query = web::Query(GetCoverArtQuery {
+		let query = QsQuery(GetCoverArtQuery {
 			id: "12345678-1234-1234-1234-1234567890ab".to_string(),
+			size: None,
 		});
 
 		let resp = get_cover_art(query, req).await.respond_to(
@@ -834,10 +1015,46 @@ mod tests {
 	}
 
 	#[actix_web::test]
+	async fn test_get_cover_art_respects_size_param() {
+		let uuid = "12345678-1234-1234-1234-1234567890ab";
+		for (size, expected_dim) in [
+			(Some(64), "320x320.jpg"),
+			(Some(160), "320x320.jpg"),
+			(Some(161), "750x750.jpg"),
+			(Some(750), "750x750.jpg"),
+			(Some(751), "1280x1280.jpg"),
+			(Some(1200), "1280x1280.jpg"),
+			(Some(0), "750x750.jpg"),
+			(None, "750x750.jpg"),
+		] {
+			let req = test::TestRequest::get().to_http_request();
+			let query = QsQuery(GetCoverArtQuery {
+				id: uuid.to_string(),
+				size,
+			});
+
+			let resp = get_cover_art(query, req).await.respond_to(
+				&test::TestRequest::get()
+					.uri("/rest/getCoverArt")
+					.to_http_request(),
+			);
+
+			assert_eq!(resp.status(), actix_web::http::StatusCode::FOUND);
+			assert_eq!(
+				resp.headers().get("Location").unwrap(),
+				&format!(
+					"https://resources.tidal.com/images/12345678/1234/1234/1234/1234567890ab/{expected_dim}"
+				)
+			);
+		}
+	}
+
+	#[actix_web::test]
 	async fn test_get_cover_art_collage_transformation() {
 		let req = test::TestRequest::get().to_http_request();
-		let query = web::Query(GetCoverArtQuery {
+		let query = QsQuery(GetCoverArtQuery {
 			id: "COLLAGE:aaaa-bbbb-cccc,dddd-eeee-ffff".to_string(),
+			size: None,
 		});
 
 		let resp = get_cover_art(query, req).await.respond_to(
@@ -860,8 +1077,9 @@ mod tests {
 			"https://images.tidal.com/0/AABBCC/aaaabbbbcccc",
 		] {
 			let req = test::TestRequest::get().to_http_request();
-			let query = web::Query(GetCoverArtQuery {
+			let query = QsQuery(GetCoverArtQuery {
 				id: url.to_string(),
+				size: None,
 			});
 
 			let resp = get_cover_art(query, req).await.respond_to(
@@ -887,8 +1105,9 @@ mod tests {
 			"COLLAGE:../../etc/passwd",
 		] {
 			let req = test::TestRequest::get().to_http_request();
-			let query = web::Query(GetCoverArtQuery {
+			let query = QsQuery(GetCoverArtQuery {
 				id: bad_id.to_string(),
+				size: None,
 			});
 
 			let resp = get_cover_art(query, req).await.respond_to(
@@ -903,6 +1122,180 @@ mod tests {
 				"expected 404 for {bad_id}"
 			);
 		}
+	}
+
+	#[::core::prelude::v1::test]
+	fn test_resolve_stream_quality_mapping() {
+		assert_eq!(resolve_stream_quality(Some(1), None), Quality::Low);
+		assert_eq!(resolve_stream_quality(Some(64), None), Quality::Low);
+		assert_eq!(resolve_stream_quality(Some(96), None), Quality::Low);
+
+		assert_eq!(resolve_stream_quality(Some(97), None), Quality::High);
+		assert_eq!(resolve_stream_quality(Some(192), None), Quality::High);
+		assert_eq!(resolve_stream_quality(Some(320), None), Quality::High);
+
+		assert_eq!(resolve_stream_quality(Some(321), None), Quality::Lossless);
+		assert_eq!(resolve_stream_quality(Some(1411), None), Quality::Lossless);
+
+		assert_eq!(resolve_stream_quality(None, None), Quality::HiRes);
+		assert_eq!(resolve_stream_quality(Some(0), None), Quality::HiRes);
+		assert_eq!(resolve_stream_quality(Some(1412), None), Quality::HiRes);
+		assert_eq!(resolve_stream_quality(Some(9216), None), Quality::HiRes);
+
+		assert_eq!(
+			resolve_stream_quality(Some(64), Some("raw")),
+			Quality::HiRes
+		);
+		assert_eq!(
+			resolve_stream_quality(Some(128), Some("RAW")),
+			Quality::HiRes
+		);
+		assert_eq!(
+			resolve_stream_quality(Some(128), Some("mp3")),
+			Quality::High
+		);
+	}
+
+	#[::core::prelude::v1::test]
+	fn test_stream_query_deserialization() {
+		let q: StreamQuery =
+			serde_qs::from_str("id=12345&maxBitRate=320&format=raw&u=alice&v=1.16.1").unwrap();
+		assert_eq!(q.id, "12345");
+		assert_eq!(q.max_bit_rate, Some(320));
+		assert_eq!(q.format.as_deref(), Some("raw"));
+	}
+
+	#[::core::prelude::v1::test]
+	fn test_zip_track_filename_disc_prefix_and_deduplication() {
+		let mut used = HashSet::new();
+		let single_track = Track {
+			track_number: 4,
+			volume_number: 1,
+			..Default::default()
+		};
+		assert_eq!(
+			format_zip_track_filename(
+				Some(&single_track),
+				0,
+				"Track Four",
+				"flac",
+				false,
+				&mut used
+			),
+			"04 - Track Four.flac"
+		);
+		// Fallback to index + 1 when track_number <= 0 or track is None
+		assert_eq!(
+			format_zip_track_filename(None, 2, "Untitled", "flac", false, &mut used),
+			"03 - Untitled.flac"
+		);
+		// Colliding filename (including case-insensitive collision)
+		assert_eq!(
+			format_zip_track_filename(
+				Some(&single_track),
+				1,
+				"Track Four",
+				"flac",
+				false,
+				&mut used
+			),
+			"04 - Track Four (2).flac"
+		);
+		assert_eq!(
+			format_zip_track_filename(
+				Some(&single_track),
+				2,
+				"track four",
+				"flac",
+				false,
+				&mut used
+			),
+			"04 - track four (3).flac"
+		);
+
+		// Multi-disc album prefixes D01-, D02-
+		let mut multi_used = HashSet::new();
+		let disc1 = Track {
+			track_number: 1,
+			volume_number: 1,
+			disc_number: Some(1),
+			..Default::default()
+		};
+		let disc2 = Track {
+			track_number: 1,
+			volume_number: 2,
+			disc_number: None,
+			..Default::default()
+		};
+		assert_eq!(
+			format_zip_track_filename(Some(&disc1), 0, "Intro", "flac", true, &mut multi_used),
+			"D01-01 - Intro.flac"
+		);
+		assert_eq!(
+			format_zip_track_filename(Some(&disc2), 1, "Intro", "flac", true, &mut multi_used),
+			"D02-01 - Intro.flac"
+		);
+		// Duplicate on same disc still deduplicates
+		assert_eq!(
+			format_zip_track_filename(Some(&disc2), 2, "Intro", "flac", true, &mut multi_used),
+			"D02-01 - Intro (2).flac"
+		);
+	}
+
+	#[::core::prelude::v1::test]
+	fn test_parse_lrc_lines_synced_and_plain_fallback() {
+		let synced = "\u{feff}[ti:Sample Song]\n\
+			[ar:Sample Artist]\n\
+			[00:12.34] First line\n\
+			[01:02.005]Second line\n\
+			\n\
+			[02:00.5] Third line\n\
+			[02:10] Fourth line\n\
+			[02:20.00]\n";
+		assert_eq!(
+			parse_lrc_lines(synced),
+			vec![
+				(Some(12_340), "First line".to_string()),
+				(Some(62_005), "Second line".to_string()),
+				(Some(120_500), "Third line".to_string()),
+				(Some(130_000), "Fourth line".to_string()),
+				(Some(140_000), "".to_string()),
+			]
+		);
+
+		// Multiple timestamps on one line expand and sort chronologically
+		let repeated = "[00:10.00][01:20.50] Chorus\n[00:25.25] Verse\n";
+		assert_eq!(
+			parse_lrc_lines(repeated),
+			vec![
+				(Some(10_000), "Chorus".to_string()),
+				(Some(25_250), "Verse".to_string()),
+				(Some(80_500), "Chorus".to_string()),
+			]
+		);
+
+		// Plain-text fallback preserves lines including non-metadata brackets like [Chorus]
+		let plain = "[Chorus]\nHello world\n\nSecond verse\r\n";
+		assert_eq!(
+			parse_lrc_lines(plain),
+			vec![
+				(None, "[Chorus]".to_string()),
+				(None, "Hello world".to_string()),
+				(None, "Second verse".to_string()),
+			]
+		);
+
+		// Empty / whitespace input returns empty
+		assert!(parse_lrc_lines("   \n\t\n").is_empty());
+
+		// Invalid timestamps fall back to plain text instead of panicking
+		assert_eq!(
+			parse_lrc_lines("[99:99.00] Not a valid time\n[ab:cd.ef] Also plain"),
+			vec![
+				(None, "[99:99.00] Not a valid time".to_string()),
+				(None, "[ab:cd.ef] Also plain".to_string()),
+			]
+		);
 	}
 
 	#[actix_web::test]

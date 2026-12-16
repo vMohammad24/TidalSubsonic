@@ -5,7 +5,8 @@ use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, TRACK_CACHE, TidalApi};
 use crate::tidal::error::TidalError;
 use crate::tidal::models::SearchResultItems;
 use crate::tidal::models::entities::{Album, Artist, Track};
-use actix_web::{Responder, web};
+use crate::util::http_client::QsQuery;
+use actix_web::Responder;
 use serde::Deserialize;
 
 const MIN_SEARCH_PAGE_SIZE: usize = 50;
@@ -39,21 +40,21 @@ pub struct SearchQuery {
 }
 
 pub async fn search3(
-	query: web::Query<SearchQuery>,
+	query: QsQuery<SearchQuery>,
 	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
 ) -> impl Responder {
 	handle_search(query, subsonic_ctx, 3).await
 }
 
 pub async fn search2(
-	query: web::Query<SearchQuery>,
+	query: QsQuery<SearchQuery>,
 	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
 ) -> impl Responder {
 	handle_search(query, subsonic_ctx, 2).await
 }
 
 async fn handle_search(
-	query: web::Query<SearchQuery>,
+	query: QsQuery<SearchQuery>,
 	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
 	version: u8,
 ) -> impl Responder {
@@ -470,5 +471,26 @@ mod tests {
 			MAX_SEARCH_PAGES
 		);
 		assert!(results.artists.is_empty());
+	}
+
+	#[test]
+	fn test_search_query_deserializes_with_serde_qs() {
+		let q: SearchQuery = serde_qs::from_str(
+			"query=Daft+Punk&artistCount=5&artistOffset=1&albumCount=10&albumOffset=2&songCount=25&songOffset=3&u=alice",
+		)
+		.unwrap();
+		assert_eq!(q.query.as_deref(), Some("Daft Punk"));
+		assert_eq!(q.artist_count, Some(5));
+		assert_eq!(q.artist_offset, Some(1));
+		assert_eq!(q.album_count, Some(10));
+		assert_eq!(q.album_offset, Some(2));
+		assert_eq!(q.song_count, Some(25));
+		assert_eq!(q.song_offset, Some(3));
+
+		let empty: SearchQuery = serde_qs::from_str("query=&u=alice").unwrap();
+		assert_eq!(empty.query.as_deref(), Some(""));
+
+		let quoted_empty: SearchQuery = serde_qs::from_str("query=%22%22&u=alice").unwrap();
+		assert_eq!(quoted_empty.query.as_deref(), Some("\"\""));
 	}
 }

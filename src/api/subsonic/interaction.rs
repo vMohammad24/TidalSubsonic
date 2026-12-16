@@ -3,16 +3,56 @@ use crate::api::subsonic::models::{PlayQueue, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::{DbManager, PlayQueue as DbPlayQueue};
 use crate::tidal::event_batch::PlaybackEvent;
+use crate::util::http_client::QsQuery;
 use actix_web::{Responder, web};
 use serde::Deserialize;
-use serde_qs::actix::QsQuery;
-use std::collections::HashMap;
 use tracing::Instrument;
 
 #[derive(Deserialize)]
 pub struct SetRatingQuery {
 	pub id: String,
 	pub rating: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScrobbleQuery {
+	#[serde(
+		default,
+		deserialize_with = "crate::util::http_client::deserialize_list"
+	)]
+	pub id: Option<Vec<String>>,
+	#[serde(
+		default,
+		deserialize_with = "crate::util::http_client::deserialize_list"
+	)]
+	pub time: Option<Vec<String>>,
+	pub submission: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedScrobbleParams {
+	ids: Vec<String>,
+	times: Vec<Option<i64>>,
+	submission: bool,
+}
+
+fn parse_scrobble_query(query: ScrobbleQuery) -> ParsedScrobbleParams {
+	let ids = query.id.unwrap_or_default();
+	let times = query
+		.time
+		.unwrap_or_default()
+		.into_iter()
+		.map(|raw| raw.parse::<i64>().ok().map(normalize_scrobble_timestamp))
+		.collect();
+	let submission = !query
+		.submission
+		.as_deref()
+		.is_some_and(|v| v.trim().eq_ignore_ascii_case("false") || v.trim() == "0");
+	ParsedScrobbleParams {
+		ids,
+		times,
+		submission,
+	}
 }
 
 fn normalize_scrobble_timestamp(ts: i64) -> i64 {
@@ -81,37 +121,25 @@ async fn resolve_scrobble_artist(
 	None
 }
 
-pub async fn set_rating(query: web::Query<SetRatingQuery>) -> impl Responder {
+pub async fn set_rating(query: QsQuery<SetRatingQuery>) -> impl Responder {
 	tracing::warn!(
-		"Ignoring setRating (rating: {}) for id: {}. Tidal does not support ratings.",
-		query.rating,
-		query.id
+		rating = query.rating,
+		id = %query.id,
+		"Ignoring setRating; Tidal does not support ratings"
 	);
 	SubsonicResponder(SubsonicResponseWrapper::ok())
 }
 
 pub async fn scrobble(
-	req: actix_web::HttpRequest,
+	query: QsQuery<ScrobbleQuery>,
 	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
-	let mut ids = Vec::new();
-	let mut times = Vec::new();
-	let mut submission = true;
-
-	let q = req.query_string();
-	let parsed: HashMap<String, String> = serde_qs::from_str(q).unwrap_or_default();
-	for (k, v) in parsed {
-		if k == "id" {
-			ids.push(v);
-		} else if k == "time" {
-			if let Ok(t) = v.parse::<i64>() {
-				times.push(normalize_scrobble_timestamp(t));
-			}
-		} else if k == "submission" && v == "false" {
-			submission = false;
-		}
-	}
+	let ParsedScrobbleParams {
+		ids,
+		times,
+		submission,
+	} = parse_scrobble_query(query.0);
 
 	if ids.is_empty() {
 		return SubsonicResponder(SubsonicResponseWrapper::ok());
@@ -151,8 +179,9 @@ pub async fn scrobble(
 			let played_at = times
 				.first()
 				.copied()
+				.flatten()
 				.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
-				.unwrap_or(chrono::Utc::now());
+				.unwrap_or_else(chrono::Utc::now);
 			let _ = db
 				.record_scrobble(&subsonic_ctx.user, &ids[0], played_at, false)
 				.await;
@@ -205,13 +234,13 @@ pub async fn scrobble(
 			if let Ok(tid) = id_str.parse::<i64>()
 				&& let Ok(track) = api.get_track(tid).await
 			{
-				let timestamp = times.get(i).copied().unwrap_or_else(|| {
+				let timestamp = times.get(i).copied().flatten().unwrap_or_else(|| {
 					let now = chrono::Utc::now().timestamp();
 					now - (ids.len() - i) as i64 * 180
 				});
 
 				let played_at =
-					chrono::DateTime::from_timestamp(timestamp, 0).unwrap_or(chrono::Utc::now());
+					chrono::DateTime::from_timestamp(timestamp, 0).unwrap_or_else(chrono::Utc::now);
 				let _ = db
 					.record_scrobble(&subsonic_ctx.user, id_str, played_at, true)
 					.await;
@@ -335,7 +364,7 @@ async fn save_play_queue_impl(
 	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
-	let q = query.into_inner();
+	let q = query.0;
 	let track_ids = q.id;
 	let current_track_id = q.current;
 	let position_ms = q.position.map(|p| p.round() as i64);
@@ -368,25 +397,27 @@ async fn get_play_queue_impl(
 
 	match db.get_play_queue(&ctx.user).await {
 		Ok(Some(db_queue)) => {
-			let changed = "2026-01-01T00:00:00.000Z".to_string();
-			let mut songs = Vec::new();
-
-			if !db_queue.track_ids.is_empty() {
+			let changed = db_queue.updated_at.to_rfc3339();
+			let songs = if !db_queue.track_ids.is_empty() {
 				let api = &ctx.tidal_api;
-				for id_str in db_queue.track_ids.iter() {
-					if let Ok(tid) = id_str.parse::<i64>()
-						&& let Ok(track) = api.get_track(tid).await
-						&& ctx.visibility.allows_track(&track)
-					{
-						songs.push(crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
-							&track,
-							Some(&ctx),
-							None,
-							None,
-						));
+				let ctx_ref = &ctx;
+				crate::util::fetch_concurrently(db_queue.track_ids, 25, |id_str| async move {
+					let tid = id_str.parse::<i64>().ok()?;
+					let track = api.get_track(tid).await.ok()?;
+					if !ctx_ref.visibility.allows_track(&track) {
+						return None;
 					}
-				}
-			}
+					Some(crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
+						&track,
+						Some(ctx_ref),
+						None,
+						None,
+					))
+				})
+				.await
+			} else {
+				Vec::new()
+			};
 
 			let current = db_queue
 				.current_track_id
@@ -406,7 +437,7 @@ async fn get_play_queue_impl(
 			SubsonicResponder(resp)
 		}
 		Ok(None) => {
-			let changed = "2026-01-01T00:00:00.000Z".to_string();
+			let changed = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.to_rfc3339();
 			resp.response.play_queue = Some(PlayQueue {
 				current: None,
 				position: None,
@@ -485,5 +516,63 @@ mod tests {
 			1_765_387_200
 		);
 		assert_eq!(normalize_scrobble_timestamp(1_765_387_200), 1_765_387_200);
+	}
+
+	#[test]
+	fn test_scrobble_query_preserves_multiple_ids_and_times_in_order() {
+		let qs = "u=alice&t=deadbeef&s=salt&v=1.16.1&c=app\
+			&id=101&id=202&id=303\
+			&time=1765387200000&time=1765387380000&time=1765387560\
+			&submission=true";
+		let query: ScrobbleQuery = serde_qs::from_str(qs).unwrap();
+		let parsed = parse_scrobble_query(query);
+		assert_eq!(parsed.ids, vec!["101", "202", "303"]);
+		assert_eq!(
+			parsed.times,
+			vec![
+				Some(1_765_387_200),
+				Some(1_765_387_380),
+				Some(1_765_387_560)
+			]
+		);
+		assert!(parsed.submission);
+
+		// Interleaved id/time pairs preserve exact order
+		let interleaved = "id=10&time=1000&id=20&time=2000&id=30&time=3000";
+		let parsed = parse_scrobble_query(serde_qs::from_str(interleaved).unwrap());
+		assert_eq!(parsed.ids, vec!["10", "20", "30"]);
+		assert_eq!(parsed.times, vec![Some(1000), Some(2000), Some(3000)]);
+		assert!(parsed.submission);
+
+		// Single now-playing submission=false
+		let now_playing = "id=999&time=1765387200000&submission=false";
+		let parsed = parse_scrobble_query(serde_qs::from_str(now_playing).unwrap());
+		assert_eq!(parsed.ids, vec!["999"]);
+		assert_eq!(parsed.times, vec![Some(1_765_387_200)]);
+		assert!(!parsed.submission);
+
+		// Missing ids yields empty list
+		let empty = "u=alice&v=1.16.1";
+		let parsed = parse_scrobble_query(serde_qs::from_str(empty).unwrap());
+		assert!(parsed.ids.is_empty());
+		assert!(parsed.times.is_empty());
+		assert!(parsed.submission);
+	}
+
+	#[test]
+	fn test_save_play_queue_query_single_and_multiple_ids() {
+		let single: SavePlayQueueQuery =
+			serde_qs::from_str("id=111&current=111&position=4200").unwrap();
+		assert_eq!(single.id, vec!["111"]);
+		assert_eq!(single.current.as_deref(), Some("111"));
+		assert_eq!(single.position, Some(4200.0));
+
+		let multi: SavePlayQueueQuery =
+			serde_qs::from_str("id=111&id=222&id=333&current=222").unwrap();
+		assert_eq!(multi.id, vec!["111", "222", "333"]);
+		assert_eq!(multi.current.as_deref(), Some("222"));
+
+		let empty: SavePlayQueueQuery = serde_qs::from_str("u=alice").unwrap();
+		assert!(empty.id.is_empty());
 	}
 }
