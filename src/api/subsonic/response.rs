@@ -1567,11 +1567,18 @@ mod tests {
 
 		let mut streamed = Vec::with_capacity(estimate_response_capacity(&wrapper.response));
 		serialize_subsonic_json_into(&wrapper, &mut streamed).unwrap();
+		let streamed_str = std::str::from_utf8(&streamed).unwrap();
+		assert!(
+			streamed_str.starts_with(
+				r#"{"subsonic-response":{"serverVersion":"0.1.0 (tidal)","status":"ok","type":"tidal-subsonic","version":"1.16.1","openSubsonic":true,"#
+			),
+			"streaming serializer preserves struct field order without preserve_order: {streamed_str}"
+		);
 
+		let streamed_val: serde_json::Value = serde_json::from_slice(&streamed).unwrap();
 		let mut legacy_val = serde_json::to_value(&wrapper).unwrap();
 		legacy_strip_at_prefix(&mut legacy_val);
-		let legacy_str = serde_json::to_string(&legacy_val).unwrap();
 
-		assert_eq!(std::str::from_utf8(&streamed).unwrap(), legacy_str);
+		assert_eq!(streamed_val, legacy_val);
 	}
 }
