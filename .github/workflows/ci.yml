@@ -47,7 +47,10 @@ jobs:
       - name: Run Clippy
         env:
           SQLX_OFFLINE: "true"
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run Clippy (tss-tidal, no default features)
+        run: cargo clippy -p tss-tidal --no-default-features --all-targets --locked -- -D warnings
 
   tss-tidal:
     name: Test tss-tidal
@@ -61,11 +64,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check tss-tidal (media feature)
+        run: cargo check -p tss-tidal --features media --lib --locked
+
       - name: Test tss-tidal (no default features)
-        run: cargo test -p tss-tidal --no-default-features
+        run: cargo test -p tss-tidal --no-default-features --locked
 
       - name: Test tss-tidal (all features)
-        run: cargo test -p tss-tidal --all-features
+        run: cargo test -p tss-tidal --all-features --locked
 
   test:
     name: Test Workspace
@@ -96,11 +102,11 @@ jobs:
       - name: Check workspace (SQLx offline)
         env:
           SQLX_OFFLINE: "true"
-        run: cargo check --workspace --all-targets --all-features
+        run: cargo check --workspace --all-targets --all-features --locked
 
       - name: Run workspace tests
         env:
           SQLX_OFFLINE: "true"
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/tss
           ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features --locked

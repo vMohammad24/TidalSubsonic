@@ -19,7 +19,6 @@ use actix_web::{Responder, web};
 use chrono::Datelike;
 use futures_util::{StreamExt, stream};
 use rand::seq::{IteratorRandom, SliceRandom};
-use regex::Regex;
 use serde::Deserialize;
 
 const ALBUM_TRACKS_PAGE_SIZE: u32 = 500;
@@ -274,23 +273,7 @@ pub async fn get_artist_info(
 
 		let mut bio_str = None;
 		if let Ok(bio) = bio_res {
-			static RE_TAGS: std::sync::LazyLock<Regex> =
-				std::sync::LazyLock::new(|| Regex::new(r"<[^>]+>").expect("valid static regex"));
-			static RE_WIMP: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-				Regex::new(r"\[wimpLink.*?\](.*?)\[/wimpLink\]").expect("valid static regex")
-			});
-			static RE_FOOTER: std::sync::LazyLock<Regex> =
-				std::sync::LazyLock::new(|| Regex::new(r"~.*$").expect("valid static regex"));
-
-			let cleaned = RE_TAGS.replace_all(&bio.text, "");
-			let cleaned = RE_WIMP.replace_all(&cleaned, "$1");
-			let cleaned = RE_FOOTER.replace_all(&cleaned, "");
-
-			let trimmed = cleaned.trim();
-			bio_str = Some(match cleaned {
-				Cow::Owned(s) if trimmed.len() == s.len() => s,
-				_ => trimmed.to_string(),
-			});
+			bio_str = Some(clean_artist_bio(&bio.text));
 		}
 
 		let similar_artists = if let Some(Ok(similars)) = similars_res {
@@ -344,6 +327,124 @@ fn eq_case_insensitive(a: &str, b: &str) -> bool {
 		a.eq_ignore_ascii_case(b)
 	} else {
 		a.to_lowercase() == b.to_lowercase()
+	}
+}
+
+const WIMP_OPEN_PREFIX: &str = "[wimpLink";
+const WIMP_CLOSE_TAG: &str = "[/wimpLink]";
+
+fn strip_html_tags(input: &str) -> Cow<'_, str> {
+	let Some(first_lt) = input.find('<') else {
+		return Cow::Borrowed(input);
+	};
+
+	let mut out: Option<String> = None;
+	let mut copied_until = 0;
+	let mut cursor = first_lt;
+
+	while let Some(rel_lt) = input[cursor..].find('<') {
+		let lt = cursor + rel_lt;
+		let after_lt = lt + 1;
+		let Some(rel_gt) = input[after_lt..].find('>') else {
+			break;
+		};
+		if rel_gt == 0 {
+			cursor = after_lt + 1;
+			continue;
+		}
+		let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+		buf.push_str(&input[copied_until..lt]);
+		copied_until = after_lt + rel_gt + 1;
+		cursor = copied_until;
+	}
+
+	match out {
+		Some(mut buf) => {
+			buf.push_str(&input[copied_until..]);
+			Cow::Owned(buf)
+		}
+		None => Cow::Borrowed(input),
+	}
+}
+
+fn strip_wimp_links(input: &str) -> Cow<'_, str> {
+	if !input.contains(WIMP_OPEN_PREFIX) {
+		return Cow::Borrowed(input);
+	}
+
+	let mut out: Option<String> = None;
+	let mut line_start = 0;
+
+	for line in input.split_inclusive('\n') {
+		let line_body = line.strip_suffix('\n').unwrap_or(line);
+		let mut pos = 0;
+
+		while let Some(rel_open) = line_body[pos..].find(WIMP_OPEN_PREFIX) {
+			let open_start = pos + rel_open;
+			let after_prefix = open_start + WIMP_OPEN_PREFIX.len();
+			let Some(rel_open_end) = line_body[after_prefix..].find(']') else {
+				break;
+			};
+			let content_start = after_prefix + rel_open_end + 1;
+			let Some(rel_close) = line_body[content_start..].find(WIMP_CLOSE_TAG) else {
+				break;
+			};
+			let content_end = content_start + rel_close;
+
+			let buf = out.get_or_insert_with(|| {
+				let mut s = String::with_capacity(input.len());
+				s.push_str(&input[..line_start]);
+				s
+			});
+			buf.push_str(&line_body[pos..open_start]);
+			buf.push_str(&line_body[content_start..content_end]);
+			pos = content_end + WIMP_CLOSE_TAG.len();
+		}
+
+		if let Some(buf) = out.as_mut() {
+			buf.push_str(&line[pos..]);
+		}
+		line_start += line.len();
+	}
+
+	match out {
+		Some(buf) => Cow::Owned(buf),
+		None => Cow::Borrowed(input),
+	}
+}
+
+fn strip_bio_footer(input: &str) -> &str {
+	let last_line_start = input.rfind('\n').map_or(0, |idx| idx + 1);
+	match input[last_line_start..].find('~') {
+		Some(rel_tilde) => &input[..last_line_start + rel_tilde],
+		None => input,
+	}
+}
+
+fn clean_artist_bio(text: &str) -> String {
+	let without_tags = strip_html_tags(text);
+	let without_wimp = match without_tags {
+		Cow::Borrowed(s) => strip_wimp_links(s),
+		Cow::Owned(s) => match strip_wimp_links(&s) {
+			Cow::Borrowed(_) => Cow::Owned(s),
+			Cow::Owned(cleaned) => Cow::Owned(cleaned),
+		},
+	};
+
+	let (start, end) = {
+		let without_footer = strip_bio_footer(&without_wimp);
+		let after_start = without_footer.trim_start();
+		let start = without_footer.len() - after_start.len();
+		let trimmed = after_start.trim_end();
+		(start, start + trimmed.len())
+	};
+
+	match without_wimp {
+		Cow::Owned(mut s) if start == 0 => {
+			s.truncate(end);
+			s
+		}
+		other => other[start..end].to_string(),
 	}
 }
 
@@ -2057,5 +2158,147 @@ mod tests {
 		assert_eq!(bucket_for("zebra"), "Z");
 		// Verify INDEX_LETTERS matches BTreeMap<String, _> lexicographical order
 		assert!(INDEX_LETTERS.windows(2).all(|w| w[0] < w[1]));
+	}
+
+	#[test]
+	fn test_clean_artist_bio_html_tags_and_delimiters() {
+		assert_eq!(clean_artist_bio(""), "");
+		assert_eq!(clean_artist_bio("   \t\n  "), "");
+		assert_eq!(clean_artist_bio("Plain artist bio."), "Plain artist bio.");
+		assert_eq!(
+			clean_artist_bio("  Plain artist bio with spaces.  "),
+			"Plain artist bio with spaces."
+		);
+		assert_eq!(
+			clean_artist_bio("<p>Hello <b>world</b>!</p>"),
+			"Hello world!"
+		);
+		assert_eq!(
+			clean_artist_bio("Empty <> brackets stay, <b>removed</b>."),
+			"Empty <> brackets stay, removed."
+		);
+		assert_eq!(
+			clean_artist_bio("Nested <<tag>> and <a<b>c> and <<<>"),
+			"Nested > and c> and"
+		);
+		assert_eq!(
+			clean_artist_bio("Unclosed <tag without end"),
+			"Unclosed <tag without end"
+		);
+		assert_eq!(
+			clean_artist_bio("Reversed > then < unclosed"),
+			"Reversed > then < unclosed"
+		);
+		assert_eq!(
+			clean_artist_bio("Multi-line <div\nclass=\"bio\">text</div>"),
+			"Multi-line text"
+		);
+	}
+
+	#[test]
+	fn test_clean_artist_bio_wimp_links_and_edge_cases() {
+		assert_eq!(
+			clean_artist_bio("[wimpLink artistId=\"123\"]Daft Punk[/wimpLink]"),
+			"Daft Punk"
+		);
+		assert_eq!(clean_artist_bio("[wimpLink]Bare[/wimpLink]"), "Bare");
+		assert_eq!(
+			clean_artist_bio("A [wimpLink id=1]One[/wimpLink] and [wimpLink id=2]Two[/wimpLink]!"),
+			"A One and Two!"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink unclosed without bracket"),
+			"[wimpLink unclosed without bracket"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink unclosed] without end tag"),
+			"[wimpLink unclosed] without end tag"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink unclosed [wimpLink id=1]Alice[/wimpLink]"),
+			"Alice"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink id=1]foo [wimpLink id=2]bar[/wimpLink]"),
+			"foo [wimpLink id=2]bar"
+		);
+		assert_eq!(clean_artist_bio("[wimpLink a]b]c[/wimpLink]"), "b]c");
+		assert_eq!(
+			clean_artist_bio("[wimpLink foo [/wimpLink]"),
+			"[wimpLink foo [/wimpLink]"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink foo [/wimpLink] bar [/wimpLink]"),
+			"bar"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink a\nb]cross-line[/wimpLink]"),
+			"[wimpLink a\nb]cross-line[/wimpLink]"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink a]cross\nline[/wimpLink]"),
+			"[wimpLink a]cross\nline[/wimpLink]"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink a]bare\rcr[/wimpLink]"),
+			"bare\rcr"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink a]crlf[/wimpLink]\r\nnext"),
+			"crlf\r\nnext"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimp<br>Link id=1]split tag[/wimpLink]"),
+			"split tag"
+		);
+		assert_eq!(
+			clean_artist_bio("[wimpLink id=1]join<br\n/>lines[/wimpLink]"),
+			"joinlines"
+		);
+	}
+
+	#[test]
+	fn test_clean_artist_bio_footer_multiline_and_unicode() {
+		assert_eq!(clean_artist_bio("Bio text ~ AllMusic"), "Bio text");
+		assert_eq!(clean_artist_bio("Bio ~ first ~ second"), "Bio");
+		assert_eq!(
+			clean_artist_bio("Line 1 ~ kept\nLine 2"),
+			"Line 1 ~ kept\nLine 2"
+		);
+		assert_eq!(
+			clean_artist_bio("Line 1 ~ kept\nLine 2 ~ removed"),
+			"Line 1 ~ kept\nLine 2"
+		);
+		assert_eq!(
+			clean_artist_bio("Trailing newline ~ kept\n"),
+			"Trailing newline ~ kept"
+		);
+		assert_eq!(
+			clean_artist_bio("Line 1\n~footer only on last line"),
+			"Line 1"
+		);
+		assert_eq!(clean_artist_bio("~entire bio is footer"), "");
+		assert_eq!(clean_artist_bio("Bio ~ <br\n/>joined footer"), "Bio");
+		assert_eq!(
+			clean_artist_bio("[wimpLink ~]no tilde left[/wimpLink]"),
+			"no tilde left"
+		);
+		assert_eq!(clean_artist_bio("[wimpLink]has ~ inside[/wimpLink]"), "has");
+		assert_eq!(
+			clean_artist_bio(
+				"  <b>Café</b> [wimpLink artistId=\"9\"]Björk 🎵[/wimpLink] — 日本語 ~ TiVo  "
+			),
+			"Café Björk 🎵 — 日本語"
+		);
+		assert_eq!(
+			clean_artist_bio(
+				"<日本語>Édith Piaf</日本語> [wimpLink label=\"★\"]★☆[/wimpLink]\nLine 2 ~ 🎶"
+			),
+			"Édith Piaf ★☆\nLine 2"
+		);
+		assert_eq!(
+			clean_artist_bio("\u{00a0}Leading NBSP [wimpLink]ok[/wimpLink] trailing\u{3000}"),
+			"Leading NBSP ok trailing"
+		);
 	}
 }

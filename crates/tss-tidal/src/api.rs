@@ -36,7 +36,6 @@ const TRACK_CONTRIBUTORS_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const CATEGORIES_CACHE_MAX_ENTRIES: u64 = 256;
 const ARTIST_ALBUM_COUNT_CACHE_MAX_ENTRIES: u64 = 25_000;
 const PRELOAD_CACHE_MAX_ENTRIES: u64 = 1_000;
-const MISC_CACHE_MAX_ENTRIES: u64 = 256;
 
 static CONFIGURED_CACHE_TTL_SECS: AtomicU64 = AtomicU64::new(DEFAULT_CACHE_TTL_SECS);
 
@@ -141,13 +140,6 @@ pub static SEARCH_CACHE: LazyLock<Cache<SearchCacheKey, Arc<SearchResult>>> = La
 			clamp_weight(k.estimated_bytes() + v.estimated_bytes())
 		})
 		.max_capacity(SEARCH_CACHE_MAX_BYTES)
-		.build()
-});
-
-pub static MISC_CACHE: LazyLock<Cache<String, serde_json::Value>> = LazyLock::new(|| {
-	Cache::builder()
-		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.max_capacity(MISC_CACHE_MAX_ENTRIES)
 		.build()
 });
 
