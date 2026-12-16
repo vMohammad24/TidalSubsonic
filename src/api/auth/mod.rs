@@ -243,7 +243,7 @@ async fn check_auth_status(
 		}));
 	}
 
-	let mut temp_session = crate::tidal::session::Session::new(Default::default(), None);
+	let mut temp_session = manager.new_ephemeral_session();
 	match temp_session
 		.poll_device_authorization(&auth_attempt.device_code)
 		.await

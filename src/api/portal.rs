@@ -16,6 +16,7 @@ use crate::tidal::api::TidalApi;
 use crate::tidal::manager::TidalClientManager;
 use crate::tidal::models::entities::{Album, Artist, Track};
 use crate::util::rate_limit::{RateLimiter, client_peer_key};
+use crate::util::session::is_secure_request;
 use crate::util::{constant_time_eq, crypto};
 
 const SESSION_COOKIE: &str = "tss_portal_session";
@@ -315,10 +316,6 @@ fn client_key(req: &HttpRequest, username: &str) -> String {
 		client_peer_key(req),
 		username.trim().to_lowercase()
 	)
-}
-
-fn is_secure_request(req: &HttpRequest) -> bool {
-	req.connection_info().scheme().eq_ignore_ascii_case("https")
 }
 
 fn session_cookie(value: String, secure: bool) -> Cookie<'static> {

@@ -20,15 +20,24 @@ pub async fn get_user(
 	query: QsQuery<GetUserQuery>,
 	subsonic_ctx: web::ReqData<SubsonicContext>,
 ) -> impl Responder {
-	let username = query
+	let requested_username = query
 		.into_inner()
 		.username
-		.filter(|name| !name.trim().is_empty())
-		.unwrap_or_else(|| subsonic_ctx.user.clone());
+		.map(|name| name.trim().to_string())
+		.filter(|name| !name.is_empty());
+
+	if let Some(requested) = requested_username
+		&& requested != subsonic_ctx.user
+	{
+		return SubsonicResponder(SubsonicResponseWrapper::error(
+			50,
+			"User is not authorized for the given operation",
+		));
+	}
 
 	let mut resp = SubsonicResponseWrapper::ok();
 	resp.response.user = Some(User {
-		username,
+		username: subsonic_ctx.user.clone(),
 		admin_role: false,
 		settings_role: false,
 		download_role: true,
@@ -106,13 +115,13 @@ mod tests {
 	}
 
 	#[actix_web::test]
-	async fn get_user_accepts_explicit_username_from_merged_post_query() {
+	async fn get_user_accepts_own_username_and_rejects_other_users() {
 		let req = test::TestRequest::post()
 			.uri("/rest/getUser")
 			.to_http_request();
 		req.extensions_mut().insert(test_context("alice", "json"));
 		req.extensions_mut()
-			.insert(MergedQueryString("username=bob&f=json".to_string()));
+			.insert(MergedQueryString("username=alice&f=json".to_string()));
 
 		let mut payload = Payload::None;
 		let query = QsQuery::<GetUserQuery>::from_request(&req, &mut payload)
@@ -127,7 +136,35 @@ mod tests {
 
 		let body = to_bytes(resp.into_body()).await.unwrap_or_default();
 		let parsed: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
-		assert_eq!(parsed["subsonic-response"]["user"]["username"], "bob");
+		assert_eq!(parsed["subsonic-response"]["user"]["username"], "alice");
+
+		// Non-admin user requesting another user must fail with Subsonic error code 50.
+		let other_req = test::TestRequest::post()
+			.uri("/rest/getUser")
+			.to_http_request();
+		other_req
+			.extensions_mut()
+			.insert(test_context("alice", "json"));
+		other_req
+			.extensions_mut()
+			.insert(MergedQueryString("username=bob&f=json".to_string()));
+
+		let other_query = QsQuery::<GetUserQuery>::from_request(&other_req, &mut payload)
+			.await
+			.expect("other query extraction");
+		let other_ctx = web::ReqData::<SubsonicContext>::from_request(&other_req, &mut payload)
+			.await
+			.expect("other context extraction");
+
+		let other_resp = get_user(other_query, other_ctx)
+			.await
+			.respond_to(&other_req);
+		assert_eq!(other_resp.status(), actix_web::http::StatusCode::OK);
+		let other_body = to_bytes(other_resp.into_body()).await.unwrap_or_default();
+		let other_parsed: serde_json::Value =
+			serde_json::from_slice(&other_body).expect("valid json");
+		assert_eq!(other_parsed["subsonic-response"]["status"], "failed");
+		assert_eq!(other_parsed["subsonic-response"]["error"]["code"], 50);
 
 		let xml_req = test::TestRequest::get()
 			.uri("/rest/getUser?f=xml")

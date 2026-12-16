@@ -92,6 +92,34 @@ fn search_cache_key(country_code: &str, query: &str, limit: u32, offset: u32) ->
 	format!("{country_code}:{limit}:{offset}:{query}")
 }
 
+fn encode_path_segment(segment: &str) -> Result<String, TidalError> {
+	if segment.bytes().any(|b| matches!(b, 0x00..=0x1F | 0x7F)) {
+		return Err(TidalError::Unexpected("Invalid API path segment".into()));
+	}
+
+	let trimmed = segment.trim_matches(' ');
+	if trimmed.is_empty()
+		|| trimmed == "."
+		|| trimmed == ".."
+		|| trimmed
+			.bytes()
+			.any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#'))
+	{
+		return Err(TidalError::Unexpected("Invalid API path segment".into()));
+	}
+
+	let mut encoded = String::with_capacity(trimmed.len());
+	for byte in trimmed.bytes() {
+		if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+			encoded.push(byte as char);
+		} else {
+			use std::fmt::Write as _;
+			let _ = write!(encoded, "%{byte:02X}");
+		}
+	}
+	Ok(encoded)
+}
+
 // id : etag
 // pub static PLAYLIST_CACHE: LazyLock<Cache<String, String>> = LazyLock::new(|| {
 // 	Cache::builder()
@@ -424,6 +452,7 @@ impl TidalApi {
 	}
 
 	pub async fn get_playlist(&self, playlist_id: &str) -> Result<Playlist, TidalError> {
+		let playlist_id = encode_path_segment(playlist_id)?;
 		self.session
 			.request::<Playlist>(
 				Method::GET,
@@ -553,6 +582,7 @@ impl TidalApi {
 		&self,
 		playlist_id: &str,
 	) -> Result<crate::tidal::models::entities::PlaylistDetail, TidalError> {
+		let playlist_id = encode_path_segment(playlist_id)?;
 		let doc = self
 			.session
 			.request::<JsonApiDocument<crate::tidal::models::PlaylistAttributesV2, PlaylistDetailIncluded>>(
@@ -779,6 +809,7 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResultItems<Track>, TidalError> {
+		let playlist_id = encode_path_segment(playlist_id)?;
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<Track>>(
 				Method::GET,
@@ -1065,6 +1096,7 @@ impl TidalApi {
 		playlist_id: &str,
 		track_ids: &[&str],
 	) -> Result<(), TidalError> {
+		let playlist_id = encode_path_segment(playlist_id)?;
 		let joined = track_ids.join(",");
 		let body = [
 			("trackIds", joined),
@@ -1087,6 +1119,7 @@ impl TidalApi {
 		playlist_id: &str,
 		index: u32,
 	) -> Result<(), TidalError> {
+		let playlist_id = encode_path_segment(playlist_id)?;
 		self.session
 			.request::<()>(
 				reqwest::Method::DELETE,
@@ -1105,6 +1138,7 @@ impl TidalApi {
 		title: Option<&str>,
 		description: Option<&str>,
 	) -> Result<(), TidalError> {
+		let playlist_id = encode_path_segment(playlist_id)?;
 		let mut body: Vec<(&str, String)> = Vec::new();
 		if let Some(t) = title {
 			body.push(("title", t.to_string()));
@@ -1131,6 +1165,7 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResultItems<Track>, TidalError> {
+		let genre_id = encode_path_segment(genre_id)?;
 		self.session
 			.request::<crate::tidal::models::SearchResultItems<Track>>(
 				reqwest::Method::GET,
@@ -1350,5 +1385,81 @@ mod tests {
 			gb_second.artists.as_ref().unwrap().items[0].id
 		);
 		assert_eq!(observer.hits.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn test_encode_path_segment_encodes_and_rejects_traversal() {
+		assert_eq!(encode_path_segment("Pop").unwrap(), "Pop");
+		assert_eq!(encode_path_segment("  indie-rock  ").unwrap(), "indie-rock");
+		assert_eq!(
+			encode_path_segment("550e8400-e29b-41d4-a716-446655440000").unwrap(),
+			"550e8400-e29b-41d4-a716-446655440000"
+		);
+		assert_eq!(encode_path_segment("R&B").unwrap(), "R%26B");
+		assert_eq!(encode_path_segment("Hip Hop").unwrap(), "Hip%20Hop");
+
+		for bad in [
+			"",
+			"   ",
+			".",
+			"..",
+			"../users/me",
+			"indie/rock",
+			"pop\\tracks",
+			"pop?limit=1",
+			"pop#frag",
+			"pop\r\n",
+		] {
+			assert!(
+				encode_path_segment(bad).is_err(),
+				"expected path segment rejection for {bad:?}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn test_get_genre_tracks_encodes_segment_and_blocks_traversal() {
+		let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+		let seen_paths_srv = Arc::clone(&seen_paths);
+
+		let server = MockServer::start(move |req: MockRequest| {
+			let seen = Arc::clone(&seen_paths_srv);
+			async move {
+				seen.lock().unwrap().push(req.path);
+				MockResponse::json(
+					200,
+					r#"{"limit":10,"offset":0,"totalNumberOfItems":0,"items":[]}"#,
+				)
+			}
+		})
+		.await;
+
+		let creds = TidalCredentials::new("api-tok", "cid", "csec");
+		let session = Arc::new(
+			Session::new(
+				SessionOptions {
+					country_code: Some("US".to_string()),
+					access_token: Some("tok".to_string()),
+					credentials: Some(creds),
+					..Default::default()
+				},
+				None,
+			)
+			.with_test_endpoints(server.base_url.clone(), server.base_url.clone()),
+		);
+		let api = TidalApi::new(session, false);
+
+		assert!(api.get_genre_tracks("../users/me", 10, 0).await.is_err());
+		assert!(api.get_genre_tracks("Pop?foo=bar", 10, 0).await.is_err());
+		assert!(seen_paths.lock().unwrap().is_empty());
+
+		let res = api
+			.get_genre_tracks("R&B", 10, 0)
+			.await
+			.expect("encoded genre path should succeed");
+		assert!(res.items.is_empty());
+		let paths = seen_paths.lock().unwrap();
+		assert_eq!(paths.len(), 1);
+		assert!(paths[0].starts_with("/genres/R%26B/tracks?"));
 	}
 }

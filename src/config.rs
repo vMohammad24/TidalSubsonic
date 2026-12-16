@@ -55,8 +55,8 @@ impl AppConfig {
 				.unwrap_or_else(|_| "US".into()),
 			request_timeout_secs: parse_positive_env("REQUEST_TIMEOUT_SECS", 15),
 			max_http_retries: std::env::var("MAX_HTTP_RETRIES")
-				.unwrap_or_else(|_| "3".into())
-				.parse()
+				.ok()
+				.and_then(|value| value.trim().parse().ok())
 				.unwrap_or(3),
 			dash_stream_concurrency: parse_positive_env("DASH_STREAM_CONCURRENCY", 15),
 			cache_ttl_secs: parse_positive_env("CACHE_TTL_SECS", 300),

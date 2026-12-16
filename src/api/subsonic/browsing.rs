@@ -652,6 +652,61 @@ fn fallback_cached_albums(
 		.collect()
 }
 
+async fn fetch_paginated_items_with<T, R, F, Fut>(
+	items: Vec<T>,
+	offset: usize,
+	size: usize,
+	concurrency: usize,
+	fetch: F,
+) -> (Vec<R>, bool)
+where
+	F: Fn(T) -> Fut,
+	Fut: std::future::Future<Output = Option<R>>,
+{
+	let target = offset.saturating_add(size);
+	if target == 0 || items.is_empty() {
+		return (Vec::new(), false);
+	}
+
+	let batch_size = concurrency.max(1);
+	let mut collected = Vec::with_capacity(target.min(items.len()));
+	let mut iter = items.into_iter();
+
+	while collected.len() < target {
+		let batch: Vec<T> = iter.by_ref().take(batch_size).collect();
+		if batch.is_empty() {
+			break;
+		}
+		let fetched = crate::util::fetch_concurrently(batch, batch_size, &fetch).await;
+		collected.extend(fetched);
+	}
+
+	let had_any = !collected.is_empty();
+	let page = collected.into_iter().skip(offset).take(size).collect();
+	(page, had_any)
+}
+
+async fn fetch_paginated_visible_albums(
+	api: &crate::tidal::api::TidalApi,
+	subsonic_ctx: &SubsonicContext,
+	album_ids: Vec<i64>,
+	offset: usize,
+	size: usize,
+) -> (Vec<crate::api::subsonic::models::Album>, bool) {
+	fetch_paginated_items_with(album_ids, offset, size, 25, |album_id| async move {
+		let album = api.get_album(album_id).await.ok()?;
+		if !subsonic_ctx.visibility.allows_album(&album) {
+			return None;
+		}
+		Some(mapping::map_tidal_album_to_subsonic(
+			&album,
+			Some(subsonic_ctx),
+			None,
+		))
+	})
+	.await
+}
+
 pub async fn get_album_list(
 	list_query: QsQuery<AlbumListQuery>,
 	req: actix_web::HttpRequest,
@@ -882,25 +937,19 @@ pub async fn get_album_list(
 						Vec::new()
 					}
 				};
-				let visible_albums =
-					crate::util::fetch_concurrently(album_ids, 25, |id_str| async move {
-						let id = id_str.parse::<i64>().ok()?;
-						let album = api.get_album(id).await.ok()?;
-						if !ctx_ref.visibility.allows_album(&album) {
-							return None;
-						}
-						Some(mapping::map_tidal_album_to_subsonic(
-							&album,
-							Some(ctx_ref),
-							None,
-						))
-					})
-					.await;
-				subsonic_albums = visible_albums
+				let parsed_album_ids: Vec<i64> = album_ids
 					.into_iter()
-					.skip(offset as usize)
-					.take(size)
+					.filter_map(|id_str| id_str.parse::<i64>().ok())
 					.collect();
+				let (visible_albums, _) = fetch_paginated_visible_albums(
+					api,
+					ctx_ref,
+					parsed_album_ids,
+					offset as usize,
+					size,
+				)
+				.await;
+				subsonic_albums = visible_albums;
 			} else if let Some(user_id) = api.user_id() {
 				match api.get_favorite_albums(user_id, 500, 0).await {
 					Ok(fav_albums) => {
@@ -1004,28 +1053,16 @@ pub async fn get_album_list(
 			};
 
 			if !scrobble_album_ids.is_empty() {
-				let visible_albums = crate::util::fetch_concurrently(
+				let (visible_albums, had_any_visible) = fetch_paginated_visible_albums(
+					api,
+					ctx_ref,
 					scrobble_album_ids,
-					25,
-					|album_id| async move {
-						let album = api.get_album(album_id).await.ok()?;
-						if !ctx_ref.visibility.allows_album(&album) {
-							return None;
-						}
-						Some(mapping::map_tidal_album_to_subsonic(
-							&album,
-							Some(ctx_ref),
-							None,
-						))
-					},
+					offset as usize,
+					size,
 				)
 				.await;
-				if !visible_albums.is_empty() {
-					subsonic_albums = visible_albums
-						.into_iter()
-						.skip(offset as usize)
-						.take(size)
-						.collect();
+				if had_any_visible {
+					subsonic_albums = visible_albums;
 				} else {
 					subsonic_albums = fallback_cached_albums(&subsonic_ctx, offset as usize, size);
 				}
@@ -1054,7 +1091,7 @@ pub async fn get_album_list(
 use crate::api::error::AppError;
 use crate::api::subsonic::response::ApiResult;
 
-async fn fetch_all_album_tracks(
+pub(crate) async fn fetch_all_album_tracks(
 	api: &crate::tidal::api::TidalApi,
 	album_id: i64,
 ) -> Vec<crate::tidal::models::entities::Track> {
@@ -1721,5 +1758,26 @@ mod tests {
 		let huge_q: GetArtistInfoQuery = serde_qs::from_str("id=64518&count=999").unwrap();
 		assert_eq!(huge_q.count, Some(999));
 		assert_eq!(resolve_artist_info_similar_limit(huge_q.count), 500);
+	}
+
+	#[tokio::test]
+	async fn test_fetch_paginated_items_stops_early_after_page_filled() {
+		let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let calls_ref = calls.clone();
+		let ids: Vec<i64> = (1..=100).collect();
+
+		let (page, had_any) = fetch_paginated_items_with(ids, 2, 3, 4, move |id| {
+			let calls = calls_ref.clone();
+			async move {
+				calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				(id % 2 == 1).then_some(id)
+			}
+		})
+		.await;
+
+		assert!(had_any);
+		assert_eq!(page, vec![5, 7, 9]);
+		// Needed 5 odd items (1,3,5,7,9) -> 3 batches of 4 = 12 fetches instead of all 100.
+		assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 12);
 	}
 }

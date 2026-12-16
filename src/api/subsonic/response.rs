@@ -78,14 +78,14 @@ pub(super) fn is_valid_jsonp_callback(cb: &str) -> bool {
 	if cb.is_empty() || cb.len() > MAX_JSONP_CALLBACK_LEN {
 		return false;
 	}
-	let mut chars = cb.chars();
-	let Some(first) = chars.next() else {
-		return false;
-	};
-	if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
-		return false;
-	}
-	chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
+	cb.split('.').all(|segment| {
+		let mut chars = segment.chars();
+		let Some(first) = chars.next() else {
+			return false;
+		};
+		(first.is_ascii_alphabetic() || first == '_' || first == '$')
+			&& chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+	})
 }
 
 pub(super) fn strip_at_prefix(val: &mut serde_json::Value) {
@@ -331,6 +331,9 @@ mod tests {
 			"",
 			"1startsWithDigit",
 			".startsWithDot",
+			"endsWithDot.",
+			"double..dot",
+			"foo.1bar",
 			"alert(1)",
 			"foo;bar",
 			"foo%3Cscript%3E",

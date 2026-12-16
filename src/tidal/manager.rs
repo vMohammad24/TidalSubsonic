@@ -239,6 +239,18 @@ impl TidalClientManager {
 		Arc::clone(&self.global_client)
 	}
 
+	pub fn new_ephemeral_session(&self) -> Session {
+		let options = SessionOptions {
+			country_code: Some(self.default_country_code.clone()),
+			request_timeout: Some(self.request_timeout),
+			max_http_retries: Some(self.max_http_retries),
+			credentials: self.credentials.clone(),
+			..Default::default()
+		};
+		self.metrics
+			.observe_tidal_session(Session::new(options, None))
+	}
+
 	pub async fn invalidate_subsonic_user(&self, username: &str) {
 		self.subsonic_user_cache.invalidate(username).await;
 		self.update_cache_entries();
@@ -485,6 +497,13 @@ mod tests {
 		assert_eq!(global.country_code(), "DE");
 		assert_eq!(global.request_timeout(), Duration::from_secs(27));
 		assert_eq!(global.max_http_retries(), 5);
+
+		let ephemeral = manager.new_ephemeral_session();
+		assert_eq!(ephemeral.country_code(), "DE");
+		assert_eq!(ephemeral.request_timeout(), Duration::from_secs(27));
+		assert_eq!(ephemeral.max_http_retries(), 5);
+		assert!(ephemeral.options.read().unwrap().credentials.is_some());
+
 		assert_eq!(crate::tidal::api::cache_ttl(), Duration::from_secs(420));
 		assert_eq!(crate::tidal::media::default_dash_concurrency(), 9);
 		cancel.cancel();

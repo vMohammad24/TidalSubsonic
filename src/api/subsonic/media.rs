@@ -542,15 +542,14 @@ pub async fn download(
 				}]
 			}
 			Err(_) => {
-				let album = match api.get_album_tracks(id, 500, 0).await {
-					Ok(a) => a,
-					Err(_) => {
-						tracing::error!(id, "failed to fetch album download tracks");
-						return HttpResponse::NotFound().finish();
-					}
-				};
+				let album_tracks =
+					crate::api::subsonic::browsing::fetch_all_album_tracks(api, id).await;
+				if album_tracks.is_empty() {
+					tracing::error!(id, "failed to fetch album download tracks");
+					return HttpResponse::NotFound().finish();
+				}
 
-				stream::iter(album.items)
+				stream::iter(album_tracks)
 					.map(|track| async move {
 						match api.get_stream_url(track.id, Quality::HiRes).await {
 							Ok(info) => Some(DownloadItem {
@@ -600,17 +599,15 @@ pub async fn download(
 					Ok(album) if subsonic_ctx.visibility.allows_album(&album) => album,
 					_ => return HttpResponse::NotFound().finish(),
 				};
-				let album = match api.get_album_tracks(id, 500, 0).await {
-					Ok(a) => a,
-					Err(_) => {
-						tracing::error!(id, "failed to fetch album download tracks");
-						return HttpResponse::NotFound().finish();
-					}
-				};
+				let album_tracks =
+					crate::api::subsonic::browsing::fetch_all_album_tracks(api, id).await;
+				if album_tracks.is_empty() {
+					tracing::error!(id, "failed to fetch album download tracks");
+					return HttpResponse::NotFound().finish();
+				}
 
 				stream::iter(
-					album
-						.items
+					album_tracks
 						.into_iter()
 						.filter(|track| subsonic_ctx.visibility.allows_track(track)),
 				)
@@ -994,10 +991,16 @@ fn build_structured_lyrics(
 
 	let subtitle_lines = parse_lrc_lines(&lyrics.subtitles);
 	if subtitle_lines.iter().any(|(start, _)| start.is_some()) {
-		let line = subtitle_lines
+		let mut line: Vec<LyricsLine> = subtitle_lines
 			.into_iter()
-			.map(|(start, value)| LyricsLine { start, value })
+			.filter_map(|(start, value)| {
+				start.map(|ms| LyricsLine {
+					start: Some(ms),
+					value,
+				})
+			})
 			.collect();
+		line.sort_by_key(|entry| entry.start);
 		return vec![StructuredLyrics {
 			display_artist,
 			display_title,
@@ -1871,5 +1874,24 @@ mod tests {
 			.expect("read XML response body");
 		let xml_body = String::from_utf8_lossy(&xml_body_bytes).into_owned();
 		assert!(xml_body.contains("<lyricsList/>"));
+	}
+
+	#[::core::prelude::v1::test]
+	fn test_build_structured_lyrics_mixed_lrc_filters_untimed_and_sorts() {
+		let lyrics = crate::tidal::models::Lyrics {
+			track_id: 3003,
+			lyrics: String::new(),
+			subtitles: "[Chorus]\n[01:00.00] Later line\nUntimed note\n[00:10.50] Earlier line\n"
+				.to_string(),
+			..Default::default()
+		};
+		let structured = build_structured_lyrics(&lyrics, None);
+		assert_eq!(structured.len(), 1);
+		assert!(structured[0].synced);
+		assert_eq!(structured[0].line.len(), 2);
+		assert_eq!(structured[0].line[0].start, Some(10_500));
+		assert_eq!(structured[0].line[0].value, "Earlier line");
+		assert_eq!(structured[0].line[1].start, Some(60_000));
+		assert_eq!(structured[0].line[1].value, "Later line");
 	}
 }

@@ -373,8 +373,8 @@ impl DbManager {
 	) -> Result<Vec<RecentScrobble>, sqlx::Error> {
 		sqlx::query_as::<_, RecentScrobble>(
 			"SELECT track_id, MAX(played_at) AS played_at FROM scrobbles \
-			 WHERE username = $1 GROUP BY track_id \
-			 ORDER BY COUNT(*) FILTER (WHERE submission) DESC, MAX(played_at) DESC LIMIT $2",
+			 WHERE username = $1 AND submission = TRUE GROUP BY track_id \
+			 ORDER BY COUNT(*) DESC, MAX(played_at) DESC LIMIT $2",
 		)
 		.bind(username)
 		.bind(limit.max(0))
@@ -1696,6 +1696,9 @@ mod tests {
 		)
 		.await
 		.expect("Record tie-older");
+		db.record_scrobble(&username, "now-playing-only", now, false)
+			.await
+			.expect("Record now-playing only");
 
 		let frequent = db
 			.list_frequent_scrobbles(&username, 10)
