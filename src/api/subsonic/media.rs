@@ -2,8 +2,9 @@ use crate::api::subsonic::models::{
 	LyricsLine, LyricsList, StructuredLyrics, SubsonicResponseWrapper,
 };
 use crate::api::subsonic::response::SubsonicResponder;
-use crate::metrics::Metrics;
+use crate::metrics::{ActivePlaybackStream, Metrics};
 use crate::tidal::api::TidalApi;
+use crate::tidal::error::TidalError;
 use crate::tidal::media::{
 	ByteRangeRequest, Bytes, ChunkError, ChunkFetchConfig, CoverArtSize, ManifestError,
 	MediaByteStream, ParsedManifest, TrackMetadata, content_type_extension, default_media_client,
@@ -12,14 +13,22 @@ use crate::tidal::media::{
 };
 use crate::tidal::models::{Album, PlaybackInfo, Quality, Track};
 use crate::util::http_client::QsQuery;
+use actix_web::http::header;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder, web};
 use async_zip::tokio::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
 use futures_util::AsyncWriteExt;
-use futures_util::stream::{self, StreamExt, TryStreamExt};
+use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio_util::io::ReaderStream;
+
+const ZIP_DUPLEX_CAPACITY: usize = 256 * 1024;
+const ZIP_READER_CHUNK_SIZE: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 pub struct GetCoverArtQuery {
@@ -46,7 +55,7 @@ pub async fn get_cover_art(
 
 	if let Some(image_url) = resolve_tidal_cover_art_url(id, cover_size) {
 		return HttpResponse::Found()
-			.append_header(("Location", image_url))
+			.append_header((header::LOCATION, image_url))
 			.finish();
 	}
 
@@ -80,7 +89,7 @@ pub async fn get_cover_art(
 				.and_then(|reference| resolve_tidal_cover_art_url(reference, cover_size))
 			{
 				return HttpResponse::Found()
-					.append_header(("Location", image_url))
+					.append_header((header::LOCATION, image_url))
 					.finish();
 			}
 		}
@@ -122,21 +131,6 @@ fn track_disc_number(track: &Track) -> Option<u32> {
 	u32::try_from(raw).ok().filter(|n| *n > 0)
 }
 
-fn unique_zip_filename(used_names: &mut HashSet<String>, stem: &str, ext: &str) -> String {
-	let candidate = format!("{stem}.{ext}");
-	if used_names.insert(candidate.to_ascii_lowercase()) {
-		return candidate;
-	}
-	let mut suffix = 2usize;
-	loop {
-		let deduped = format!("{stem} ({suffix}).{ext}");
-		if used_names.insert(deduped.to_ascii_lowercase()) {
-			return deduped;
-		}
-		suffix += 1;
-	}
-}
-
 fn format_zip_track_filename(
 	track: Option<&Track>,
 	index: usize,
@@ -149,12 +143,29 @@ fn format_zip_track_filename(
 		.and_then(|t| u32::try_from(t.track_number).ok().filter(|n| *n > 0))
 		.unwrap_or((index + 1) as u32);
 	let disc_num = track.and_then(track_disc_number).unwrap_or(1);
-	let stem = if multi_disc || disc_num > 1 {
-		format!("D{disc_num:02}-{track_num:02} - {safe_title}")
+
+	let mut candidate = String::with_capacity(safe_title.len() + ext.len() + 16);
+	if multi_disc || disc_num > 1 {
+		let _ = write!(candidate, "D{disc_num:02}-{track_num:02} - {safe_title}");
 	} else {
-		format!("{track_num:02} - {safe_title}")
-	};
-	unique_zip_filename(used_names, &stem, ext)
+		let _ = write!(candidate, "{track_num:02} - {safe_title}");
+	}
+	let stem_len = candidate.len();
+	candidate.push('.');
+	candidate.push_str(ext);
+	if used_names.insert(candidate.to_ascii_lowercase()) {
+		return candidate;
+	}
+
+	let mut suffix = 2usize;
+	loop {
+		candidate.truncate(stem_len);
+		let _ = write!(candidate, " ({suffix}).{ext}");
+		if used_names.insert(candidate.to_ascii_lowercase()) {
+			return candidate;
+		}
+		suffix += 1;
+	}
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
@@ -205,15 +216,20 @@ fn is_lrc_metadata_line(line: &str) -> bool {
 	let Some((tag, _)) = inner.split_once(':') else {
 		return false;
 	};
-	matches!(
-		tag.trim().to_ascii_lowercase().as_str(),
-		"ar" | "ti" | "al" | "au" | "by" | "re" | "ve" | "length" | "offset"
-	)
+	let tag = tag.trim();
+	["ar", "ti", "al", "au", "by", "re", "ve", "length", "offset"]
+		.iter()
+		.any(|known| tag.eq_ignore_ascii_case(known))
 }
 
-pub fn parse_lrc_lines(subtitles: &str) -> Vec<(Option<u64>, String)> {
-	let mut lines = Vec::new();
+fn parse_lrc_entries(subtitles: &str) -> (Vec<(Option<u64>, &str)>, bool, bool) {
+	let mut entries = Vec::new();
+	let mut timestamps = Vec::new();
 	let cleaned = subtitles.trim_start_matches('\u{feff}');
+	let mut any_timed = false;
+	let mut all_timed = true;
+	let mut timed_sorted = true;
+	let mut last_ts: Option<u64> = None;
 
 	for raw_line in cleaned.lines() {
 		let mut rest = raw_line.trim();
@@ -221,7 +237,7 @@ pub fn parse_lrc_lines(subtitles: &str) -> Vec<(Option<u64>, String)> {
 			continue;
 		}
 
-		let mut timestamps = Vec::new();
+		timestamps.clear();
 		while let Some(after_open) = rest.strip_prefix('[') {
 			let Some((tag, after_close)) = after_open.split_once(']') else {
 				break;
@@ -235,20 +251,36 @@ pub fn parse_lrc_lines(subtitles: &str) -> Vec<(Option<u64>, String)> {
 		}
 
 		if !timestamps.is_empty() {
-			let text = rest.trim().to_string();
-			for ts in timestamps {
-				lines.push((Some(ts), text.clone()));
+			any_timed = true;
+			let text = rest.trim();
+			for &ts in &timestamps {
+				if let Some(prev) = last_ts
+					&& ts < prev
+				{
+					timed_sorted = false;
+				}
+				last_ts = Some(ts);
+				entries.push((Some(ts), text));
 			}
 		} else if !is_lrc_metadata_line(rest) {
-			lines.push((None, rest.to_string()));
+			all_timed = false;
+			entries.push((None, rest));
 		}
 	}
 
-	if !lines.is_empty() && lines.iter().all(|(ts, _)| ts.is_some()) {
-		lines.sort_by_key(|(ts, _)| *ts);
-	}
+	(entries, any_timed && all_timed, timed_sorted)
+}
 
-	lines
+#[allow(dead_code)]
+pub fn parse_lrc_lines(subtitles: &str) -> Vec<(Option<u64>, String)> {
+	let (mut entries, all_timed, timed_sorted) = parse_lrc_entries(subtitles);
+	if all_timed && !timed_sorted {
+		entries.sort_by_key(|(ts, _)| *ts);
+	}
+	entries
+		.into_iter()
+		.map(|(ts, text)| (ts, text.to_string()))
+		.collect()
 }
 
 fn parse_range_header(header: &str) -> Option<ByteRangeRequest> {
@@ -276,30 +308,27 @@ fn parse_range_header(header: &str) -> Option<ByteRangeRequest> {
 fn attachment_header_with_ext(title: &str, ext: &str) -> String {
 	let fallback = if ext == "zip" { "album" } else { "track" };
 	let sanitized = sanitize_filename_or(title, fallback);
-	let ascii_raw: String = sanitized
-		.chars()
-		.map(|c| {
-			if c.is_ascii_graphic() || c == ' ' {
-				c
-			} else {
-				'_'
-			}
-		})
-		.collect();
+	if sanitized.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+		return format!("attachment; filename=\"{sanitized}.{ext}\"");
+	}
+	let mut ascii_raw = String::with_capacity(sanitized.len());
+	for c in sanitized.chars() {
+		if c.is_ascii_graphic() || c == ' ' {
+			ascii_raw.push(c);
+		} else {
+			ascii_raw.push('_');
+		}
+	}
 	let ascii_fallback = ascii_raw.trim().trim_matches('.').trim();
 	let ascii_name = if ascii_fallback.is_empty() {
 		fallback
 	} else {
 		ascii_fallback
 	};
-	if sanitized == ascii_name {
-		format!("attachment; filename=\"{ascii_name}.{ext}\"")
-	} else {
-		format!(
-			"attachment; filename=\"{ascii_name}.{ext}\"; filename*=UTF-8''{}.{ext}",
-			urlencoding::encode(&sanitized)
-		)
-	}
+	format!(
+		"attachment; filename=\"{ascii_name}.{ext}\"; filename*=UTF-8''{}.{ext}",
+		urlencoding::encode(&sanitized)
+	)
 }
 
 fn attachment_header(title: &str, content_type: &str) -> String {
@@ -318,7 +347,7 @@ fn bts_error_to_response(err: ChunkError) -> HttpResponse {
 		ChunkError::RangeNotSatisfiable(total) => {
 			let mut resp = HttpResponse::RangeNotSatisfiable();
 			if let Some(total) = total {
-				resp.append_header(("Content-Range", format!("bytes */{total}")));
+				resp.append_header((header::CONTENT_RANGE, format!("bytes */{total}")));
 			}
 			resp.finish()
 		}
@@ -326,31 +355,40 @@ fn bts_error_to_response(err: ChunkError) -> HttpResponse {
 	}
 }
 
+struct HttpMediaStream {
+	inner: MediaByteStream,
+	metrics: Option<(Arc<Metrics>, &'static str, ActivePlaybackStream)>,
+}
+
+impl Stream for HttpMediaStream {
+	type Item = Result<actix_web::web::Bytes, actix_web::Error>;
+
+	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+		match self.inner.as_mut().poll_next(cx) {
+			Poll::Ready(Some(Ok(bytes))) => {
+				if let Some((metrics, delivery, _)) = &self.metrics {
+					metrics.record_playback_bytes(delivery, bytes.len());
+				}
+				Poll::Ready(Some(Ok(bytes)))
+			}
+			Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(chunk_error_to_actix(err)))),
+			Poll::Ready(None) => Poll::Ready(None),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+}
+
 fn into_http_body_stream(
 	stream: MediaByteStream,
-	metrics: Option<(&Metrics, &'static str)>,
-) -> std::pin::Pin<
-	Box<dyn futures_util::Stream<Item = Result<actix_web::web::Bytes, actix_web::Error>>>,
-> {
-	let mapped = stream.map_err(chunk_error_to_actix);
-	if let Some((metrics, delivery)) = metrics {
-		let stream_metrics = metrics.clone();
-		let tracked = mapped.inspect_ok(move |bytes| {
-			stream_metrics.record_playback_bytes(delivery, bytes.len());
-		});
-		let active_stream = metrics.start_playback_stream();
-		let tracked = Box::pin(tracked);
-		Box::pin(stream::unfold(
-			(tracked, active_stream),
-			|(mut stream, active_stream)| async move {
-				stream
-					.next()
-					.await
-					.map(|item| (item, (stream, active_stream)))
-			},
-		))
-	} else {
-		Box::pin(mapped)
+	metrics: Option<(Arc<Metrics>, &'static str)>,
+) -> HttpMediaStream {
+	let tracked = metrics.map(|(metrics, delivery)| {
+		let active = metrics.start_playback_stream();
+		(metrics, delivery, active)
+	});
+	HttpMediaStream {
+		inner: stream,
+		metrics: tracked,
 	}
 }
 
@@ -358,7 +396,7 @@ struct MediaResponseOptions<'a> {
 	range_header: Option<&'a str>,
 	download_title: Option<&'a str>,
 	metadata: Option<&'a TrackMetadata>,
-	metrics: Option<(&'a Metrics, std::time::Instant)>,
+	metrics: Option<(Arc<Metrics>, std::time::Instant)>,
 }
 
 async fn build_media_response(
@@ -402,7 +440,7 @@ async fn build_media_response(
 			let mut response = if resolved.is_partial {
 				let mut builder = HttpResponse::PartialContent();
 				builder.append_header((
-					"Content-Range",
+					header::CONTENT_RANGE,
 					format!(
 						"bytes {}-{}/{}",
 						resolved.range_start, resolved.range_end, resolved.total_size
@@ -415,18 +453,21 @@ async fn build_media_response(
 
 			if let Some(title) = options.download_title {
 				response.append_header((
-					"Content-Disposition",
+					header::CONTENT_DISPOSITION,
 					attachment_header(title, &resolved.content_type),
 				));
 			}
 
 			if resolved.accept_ranges {
-				response.append_header(("Accept-Ranges", "bytes"));
+				response.append_header((header::ACCEPT_RANGES, "bytes"));
 			}
 
 			response
 				.content_type(resolved.content_type)
-				.append_header(("Content-Length", resolved.content_length.to_string()))
+				.append_header((
+					header::CONTENT_LENGTH,
+					header::HeaderValue::from(resolved.content_length),
+				))
 				.streaming(body_stream)
 		}
 		ParsedManifest::Dash {
@@ -454,12 +495,34 @@ async fn build_media_response(
 
 			let mut response = HttpResponse::Ok();
 			if let Some(title) = options.download_title {
-				response
-					.append_header(("Content-Disposition", attachment_header(title, &mime_type)));
+				response.append_header((
+					header::CONTENT_DISPOSITION,
+					attachment_header(title, &mime_type),
+				));
 			}
 			response.content_type(mime_type).streaming(body_stream)
 		}
 	}
+}
+
+fn assemble_download_metadata(
+	track: &Track,
+	resolved_album: &Album,
+	playback_info: &PlaybackInfo,
+	cover_art: Option<Bytes>,
+	lyrics: Option<crate::tidal::models::Lyrics>,
+	contributors: Option<Vec<crate::tidal::models::TrackContributor>>,
+) -> TrackMetadata {
+	let mut metadata =
+		TrackMetadata::from_track_and_album(track, resolved_album, playback_info, cover_art)
+			.with_vendor("tss");
+	if let Some(lyrics) = lyrics {
+		metadata = metadata.with_lyrics_owned(lyrics);
+	}
+	if let Some(contributors) = contributors {
+		metadata = metadata.with_contributors(&contributors);
+	}
+	metadata
 }
 
 async fn build_download_metadata(
@@ -471,10 +534,10 @@ async fn build_download_metadata(
 	prefetched_cover: Option<Bytes>,
 ) -> TrackMetadata {
 	let album_fut = async {
-		match prefetched_album {
-			Some(album) => Some(album.clone()),
-			None if track.album.id > 0 => api.get_album(track.album.id).await.ok(),
-			None => None,
+		if prefetched_album.is_some() || track.album.id <= 0 {
+			None
+		} else {
+			api.get_album(track.album.id).await.ok()
 		}
 	};
 	let cover_fut = async {
@@ -494,17 +557,67 @@ async fn build_download_metadata(
 		api.get_track_contributors(track.id),
 	);
 
-	let resolved_album = fetched_album.as_ref().unwrap_or(&track.album);
-	let mut metadata =
-		TrackMetadata::from_track_and_album(track, resolved_album, playback_info, cover_art)
-			.with_vendor("tss");
-	if let Ok(lyrics) = lyrics {
-		metadata = metadata.with_lyrics(&lyrics);
-	}
-	if let Ok(contributors) = contributors {
-		metadata = metadata.with_contributors(&contributors);
-	}
-	metadata
+	let resolved_album = prefetched_album
+		.or(fetched_album.as_ref())
+		.unwrap_or(&track.album);
+	assemble_download_metadata(
+		track,
+		resolved_album,
+		playback_info,
+		cover_art,
+		lyrics.ok(),
+		contributors.ok(),
+	)
+}
+
+async fn build_single_track_download_response(
+	req: &HttpRequest,
+	api: &TidalApi,
+	client: reqwest::Client,
+	playback_info: PlaybackInfo,
+	fallback_id: i64,
+	track: Option<&Track>,
+	prefetched_album: Option<&Album>,
+) -> HttpResponse {
+	let Ok(manifest) = parse_playback_manifest(&playback_info) else {
+		return HttpResponse::NotFound().finish();
+	};
+	let range_header = req
+		.headers()
+		.get(header::RANGE)
+		.and_then(|v| v.to_str().ok());
+	let tag_download = range_header.is_none();
+	let metadata = match track {
+		Some(track) if tag_download => Some(
+			build_download_metadata(api, &client, track, &playback_info, prefetched_album, None)
+				.await,
+		),
+		_ => None,
+	};
+	let fallback_title;
+	let download_title = match metadata
+		.as_ref()
+		.and_then(|m| m.title.as_deref())
+		.or_else(|| track.map(|t| t.title.as_str()).filter(|t| !t.is_empty()))
+	{
+		Some(title) => title,
+		None => {
+			fallback_title = format!("track_{fallback_id}");
+			fallback_title.as_str()
+		}
+	};
+	build_media_response(
+		client,
+		manifest,
+		MediaResponseOptions {
+			range_header,
+			download_title: Some(download_title),
+			metadata: metadata.as_ref(),
+			metrics: None,
+		},
+		ChunkFetchConfig::DEFAULT,
+	)
+	.await
 }
 
 pub async fn download(
@@ -520,201 +633,158 @@ pub async fn download(
 			return HttpResponse::BadRequest().finish();
 		}
 	};
-	struct DownloadItem {
-		playback_info: PlaybackInfo,
-		title: String,
-		track: Option<Track>,
-	}
 
-	let playback_infos: Vec<DownloadItem> = if subsonic_ctx.visibility.is_empty() {
-		match api.get_stream_url(id, Quality::HiRes).await {
-			Ok(info) => {
-				let track = api.get_track(id).await.ok();
-				let title = track
-					.as_ref()
-					.map(|t| t.title.clone())
-					.filter(|t| !t.is_empty())
-					.unwrap_or_else(|| format!("track_{id}"));
-				vec![DownloadItem {
-					playback_info: info,
-					title,
-					track,
-				}]
+	let visibility_restricted = !subsonic_ctx.visibility.is_empty();
+	let client = default_media_client();
+
+	let (prefetched_album, album_tracks) = match api.get_track(id).await {
+		Ok(track) => {
+			if visibility_restricted && !subsonic_ctx.visibility.allows_track(&track) {
+				return HttpResponse::NotFound().finish();
 			}
-			Err(_) => {
-				let album_tracks =
-					crate::api::subsonic::browsing::fetch_all_album_tracks(api, id).await;
-				if album_tracks.is_empty() {
-					tracing::error!(id, "failed to fetch album download tracks");
-					return HttpResponse::NotFound().finish();
-				}
-
-				stream::iter(album_tracks)
-					.map(|track| async move {
-						match api.get_stream_url(track.id, Quality::HiRes).await {
-							Ok(info) => Some(DownloadItem {
-								playback_info: info,
-								title: track.title.clone(),
-								track: Some(track),
-							}),
-							Err(_) => None,
-						}
-					})
-					.buffered(15)
-					.filter_map(std::future::ready)
-					.collect()
-					.await
-			}
-		}
-	} else {
-		let track = api.get_track(id).await.ok();
-		if track
-			.as_ref()
-			.is_some_and(|track| !subsonic_ctx.visibility.allows_track(track))
-		{
-			return HttpResponse::NotFound().finish();
-		}
-
-		match track {
-			Some(track) => match api.get_stream_url(id, Quality::HiRes).await {
-				Ok(info) => {
-					let title = if track.title.is_empty() {
-						format!("track_{id}")
-					} else {
-						track.title.clone()
-					};
-					vec![DownloadItem {
-						playback_info: info,
-						title,
-						track: Some(track),
-					}]
-				}
+			let playback_info = match api.get_stream_url(id, Quality::HiRes).await {
+				Ok(playback_info) => playback_info,
 				Err(error) => {
 					tracing::error!(%error, id, "failed to fetch track download URL");
 					return HttpResponse::NotFound().finish();
 				}
-			},
-			None => {
+			};
+			return build_single_track_download_response(
+				&req,
+				api,
+				client,
+				playback_info,
+				id,
+				Some(&track),
+				None,
+			)
+			.await;
+		}
+		Err(track_err) => {
+			let prefetched_album = if visibility_restricted {
 				match api.get_album(id).await {
-					Ok(album) if subsonic_ctx.visibility.allows_album(&album) => album,
+					Ok(album) if subsonic_ctx.visibility.allows_album(&album) => Some(album),
 					_ => return HttpResponse::NotFound().finish(),
-				};
-				let album_tracks =
-					crate::api::subsonic::browsing::fetch_all_album_tracks(api, id).await;
-				if album_tracks.is_empty() {
-					tracing::error!(id, "failed to fetch album download tracks");
-					return HttpResponse::NotFound().finish();
 				}
+			} else {
+				None
+			};
 
-				stream::iter(
-					album_tracks
-						.into_iter()
-						.filter(|track| subsonic_ctx.visibility.allows_track(track)),
-				)
-				.map(|track| async move {
-					match api.get_stream_url(track.id, Quality::HiRes).await {
-						Ok(info) => Some(DownloadItem {
-							playback_info: info,
-							title: track.title.clone(),
-							track: Some(track),
-						}),
-						Err(_) => None,
+			let mut album_tracks =
+				crate::api::subsonic::browsing::fetch_all_album_tracks(api, id).await;
+			if visibility_restricted {
+				album_tracks.retain(|track| subsonic_ctx.visibility.allows_track(track));
+			}
+
+			if !album_tracks.is_empty() {
+				(prefetched_album, album_tracks)
+			} else if !visibility_restricted
+				&& !matches!(track_err, TidalError::ResourceNotFound(_, _))
+			{
+				let playback_info = match api.get_stream_url(id, Quality::HiRes).await {
+					Ok(playback_info) => playback_info,
+					Err(_) => {
+						tracing::error!(id, "failed to fetch download target");
+						return HttpResponse::NotFound().finish();
 					}
-				})
-				.buffered(15)
-				.filter_map(std::future::ready)
-				.collect()
-				.await
+				};
+				return build_single_track_download_response(
+					&req,
+					api,
+					client,
+					playback_info,
+					id,
+					None,
+					None,
+				)
+				.await;
+			} else {
+				tracing::error!(id, "failed to fetch album download tracks");
+				return HttpResponse::NotFound().finish();
 			}
 		}
 	};
 
-	if playback_infos.is_empty() {
-		return HttpResponse::NotFound().finish();
-	}
-
-	let client = default_media_client();
-
-	if playback_infos.len() == 1 {
-		let item = &playback_infos[0];
-		if let Ok(manifest) = parse_playback_manifest(&item.playback_info) {
-			let range_header = req
-				.headers()
-				.get(actix_web::http::header::RANGE)
-				.and_then(|v| v.to_str().ok());
-			let tag_download = range_header.is_none();
-			let metadata = match &item.track {
-				Some(track) if tag_download => Some(
-					build_download_metadata(api, &client, track, &item.playback_info, None, None)
-						.await,
-				),
-				_ => None,
-			};
-			let download_title = metadata
-				.as_ref()
-				.and_then(|m| m.title.as_deref())
-				.unwrap_or(item.title.as_str());
-			return build_media_response(
-				client,
-				manifest,
-				MediaResponseOptions {
-					range_header,
-					download_title: Some(download_title),
-					metadata: metadata.as_ref(),
-					metrics: None,
-				},
-				ChunkFetchConfig::DEFAULT,
-			)
-			.await;
+	let mut iter = album_tracks.into_iter();
+	let mut first_ready = None;
+	for track in iter.by_ref() {
+		if let Ok(info) = api.get_stream_url(track.id, Quality::HiRes).await {
+			first_ready = Some((track, info));
+			break;
 		}
+	}
+	let Some((first_track, first_playback_info)) = first_ready else {
 		return HttpResponse::NotFound().finish();
+	};
+	let remaining_tracks: Vec<Track> = iter.collect();
+	if remaining_tracks.is_empty() {
+		let fallback_id = first_track.id;
+		return build_single_track_download_response(
+			&req,
+			api,
+			client,
+			first_playback_info,
+			fallback_id,
+			Some(&first_track),
+			prefetched_album.as_ref(),
+		)
+		.await;
 	}
 
-	let zip_name = playback_infos
-		.iter()
-		.find_map(|item| {
-			item.track
-				.as_ref()
+	let zip_name = prefetched_album
+		.as_ref()
+		.map(|a| a.title.as_str())
+		.filter(|title| !title.is_empty())
+		.or_else(|| {
+			std::iter::once(&first_track)
+				.chain(remaining_tracks.iter())
 				.map(|track| track.album.title.as_str())
-				.filter(|title| !title.is_empty())
+				.find(|title| !title.is_empty())
 		})
 		.map(sanitize_filename)
 		.filter(|name| !name.is_empty())
 		.unwrap_or_else(|| format!("album_{id}"));
 
-	let (zip_writer, zip_reader) = tokio::io::duplex(4 * 1024 * 1024);
-	let http_stream = ReaderStream::new(zip_reader);
+	let (zip_writer, zip_reader) = tokio::io::duplex(ZIP_DUPLEX_CAPACITY);
+	let http_stream = ReaderStream::with_capacity(zip_reader, ZIP_READER_CHUNK_SIZE);
 	let api = api.clone();
 
 	tokio::spawn(async move {
 		let mut zip = ZipFileWriter::with_tokio(zip_writer);
 
-		let unique_album_ids: Vec<i64> = playback_infos
-			.iter()
-			.filter_map(|item| item.track.as_ref().map(|t| t.album.id))
-			.filter(|album_id| *album_id > 0)
-			.collect::<std::collections::HashSet<_>>()
-			.into_iter()
-			.collect();
+		let mut albums: HashMap<i64, Album> = HashMap::new();
+		if let Some(album) = prefetched_album {
+			albums.insert(album.id, album);
+		}
 
-		let albums: std::collections::HashMap<i64, Album> = stream::iter(unique_album_ids)
-			.map(|album_id| {
-				let api = api.clone();
-				async move { api.get_album(album_id).await.ok().map(|a| (album_id, a)) }
-			})
-			.buffered(4)
-			.filter_map(std::future::ready)
-			.collect()
-			.await;
+		let mut unique_album_ids: HashSet<i64> = HashSet::new();
+		let mut unique_covers: Vec<String> = Vec::new();
+		for track in std::iter::once(&first_track).chain(remaining_tracks.iter()) {
+			if track.album.id > 0 && !albums.contains_key(&track.album.id) {
+				unique_album_ids.insert(track.album.id);
+			}
+			if let Some(cover_ref) = track.album.cover.as_deref()
+				&& !cover_ref.is_empty()
+				&& !unique_covers.iter().any(|existing| existing == cover_ref)
+			{
+				unique_covers.push(cover_ref.to_string());
+			}
+		}
 
-		let unique_covers: Vec<String> = playback_infos
-			.iter()
-			.filter_map(|item| item.track.as_ref()?.album.cover.clone())
-			.collect::<std::collections::HashSet<_>>()
-			.into_iter()
-			.collect();
+		if !unique_album_ids.is_empty() {
+			let fetched_albums: Vec<(i64, Album)> = stream::iter(unique_album_ids)
+				.map(|album_id| {
+					let api = api.clone();
+					async move { api.get_album(album_id).await.ok().map(|a| (album_id, a)) }
+				})
+				.buffered(4)
+				.filter_map(std::future::ready)
+				.collect()
+				.await;
+			albums.extend(fetched_albums);
+		}
 
-		let covers: std::collections::HashMap<String, Bytes> = stream::iter(unique_covers)
+		let covers: HashMap<String, Bytes> = stream::iter(unique_covers)
 			.map(|cover_ref| {
 				let client = client.clone();
 				async move {
@@ -728,66 +798,80 @@ pub async fn download(
 			.collect()
 			.await;
 
-		let multi_disc = playback_infos.iter().any(|item| {
-			item.track.as_ref().is_some_and(|track| {
+		let multi_disc = std::iter::once(&first_track)
+			.chain(remaining_tracks.iter())
+			.any(|track| {
 				track_disc_number(track).is_some_and(|d| d > 1)
 					|| track.album.number_of_volumes.is_some_and(|v| v > 1)
 					|| albums
 						.get(&track.album.id)
 						.and_then(|a| a.number_of_volumes)
 						.is_some_and(|v| v > 1)
-			})
-		});
-		let mut used_filenames = HashSet::new();
+			});
+		let mut used_filenames = HashSet::with_capacity(remaining_tracks.len() + 1);
 
-		for (index, item) in playback_infos.into_iter().enumerate() {
-			let Ok(manifest) = parse_playback_manifest(&item.playback_info) else {
+		let tracks_with_initial_info = std::iter::once((first_track, Some(first_playback_info)))
+			.chain(remaining_tracks.into_iter().map(|track| (track, None)));
+
+		for (index, (track, prefetched_info)) in tracks_with_initial_info.enumerate() {
+			let cover_art = track
+				.album
+				.cover
+				.as_deref()
+				.and_then(|cover_ref| covers.get(cover_ref).cloned());
+			let resolved_album = albums.get(&track.album.id).unwrap_or(&track.album);
+			let (playback_info, lyrics, contributors) = match prefetched_info {
+				Some(info) => {
+					let (lyrics, contributors) = tokio::join!(
+						api.get_lyrics(track.id),
+						api.get_track_contributors(track.id),
+					);
+					(info, lyrics.ok(), contributors.ok())
+				}
+				None => {
+					let (info_res, lyrics, contributors) = tokio::join!(
+						api.get_stream_url(track.id, Quality::HiRes),
+						api.get_lyrics(track.id),
+						api.get_track_contributors(track.id),
+					);
+					let Ok(info) = info_res else {
+						continue;
+					};
+					(info, lyrics.ok(), contributors.ok())
+				}
+			};
+			let Ok(manifest) = parse_playback_manifest(&playback_info) else {
 				continue;
 			};
 
-			let metadata = match &item.track {
-				Some(track) => {
-					let cover_art = track
-						.album
-						.cover
-						.as_deref()
-						.and_then(|cover_ref| covers.get(cover_ref).cloned());
-					Some(
-						build_download_metadata(
-							&api,
-							&client,
-							track,
-							&item.playback_info,
-							albums.get(&track.album.id),
-							cover_art,
-						)
-						.await,
-					)
-				}
-				None => None,
-			};
-			let safe_title = sanitize_filename_or(
-				metadata
-					.as_ref()
-					.and_then(|m| m.title.as_deref())
-					.unwrap_or(&item.title),
-				"track",
+			let metadata = assemble_download_metadata(
+				&track,
+				resolved_album,
+				&playback_info,
+				cover_art,
+				lyrics,
+				contributors,
 			);
+			let safe_title =
+				sanitize_filename_or(metadata.title.as_deref().unwrap_or(&track.title), "track");
 			let Ok(opened) = open_manifest_stream(
 				client.clone(),
 				manifest,
-				metadata.as_ref(),
+				Some(&metadata),
 				ChunkFetchConfig::DEFAULT,
 			)
 			.await
 			else {
 				continue;
 			};
+			drop(metadata);
+			drop(playback_info);
+
 			let content_type = opened.content_type;
 			let mut track_stream = opened.stream;
 
 			let filename = format_zip_track_filename(
-				item.track.as_ref(),
+				Some(&track),
 				index,
 				&safe_title,
 				content_type_extension(&content_type),
@@ -825,7 +909,7 @@ pub async fn download(
 	HttpResponse::Ok()
 		.content_type("application/zip")
 		.append_header((
-			"Content-Disposition",
+			header::CONTENT_DISPOSITION,
 			attachment_header_with_ext(&zip_name, "zip"),
 		))
 		.streaming(http_stream)
@@ -889,7 +973,7 @@ pub async fn stream(
 
 	let range_header = req
 		.headers()
-		.get(actix_web::http::header::RANGE)
+		.get(header::RANGE)
 		.and_then(|v| v.to_str().ok());
 
 	build_media_response(
@@ -899,7 +983,7 @@ pub async fn stream(
 			range_header,
 			download_title: None,
 			metadata: None,
-			metrics: Some((metrics.get_ref(), startup_started_at)),
+			metrics: Some((metrics.into_inner(), startup_started_at)),
 		},
 		ChunkFetchConfig::DEFAULT,
 	)
@@ -943,7 +1027,7 @@ pub async fn get_lyrics(
 	let mut subsonic_lyrics = crate::api::subsonic::models::SubsonicLyrics {
 		artist: q.artist,
 		title: q.title,
-		value: "".to_string(),
+		value: String::new(),
 	};
 
 	if let Some(id) = track_id {
@@ -989,18 +1073,20 @@ fn build_structured_lyrics(
 		.filter(|title| !title.is_empty())
 		.map(str::to_string);
 
-	let subtitle_lines = parse_lrc_lines(&lyrics.subtitles);
-	if subtitle_lines.iter().any(|(start, _)| start.is_some()) {
-		let mut line: Vec<LyricsLine> = subtitle_lines
+	let (subtitle_entries, _, timed_sorted) = parse_lrc_entries(&lyrics.subtitles);
+	if subtitle_entries.iter().any(|(start, _)| start.is_some()) {
+		let mut line: Vec<LyricsLine> = subtitle_entries
 			.into_iter()
 			.filter_map(|(start, value)| {
 				start.map(|ms| LyricsLine {
 					start: Some(ms),
-					value,
+					value: value.to_string(),
 				})
 			})
 			.collect();
-		line.sort_by_key(|entry| entry.start);
+		if !timed_sorted {
+			line.sort_by_key(|entry| entry.start);
+		}
 		return vec![StructuredLyrics {
 			display_artist,
 			display_title,
@@ -1023,9 +1109,12 @@ fn build_structured_lyrics(
 			})
 			.collect()
 	} else {
-		subtitle_lines
+		subtitle_entries
 			.into_iter()
-			.map(|(_, value)| LyricsLine { start: None, value })
+			.map(|(_, value)| LyricsLine {
+				start: None,
+				value: value.to_string(),
+			})
 			.collect()
 	};
 
@@ -1489,7 +1578,7 @@ mod tests {
 		let server_task = tokio::spawn(server);
 
 		let url = format!("http://{addr}/track.flac");
-		let metrics = Metrics::new(false).unwrap();
+		let metrics = Arc::new(Metrics::new(false).unwrap());
 		let client = default_media_client();
 		let config = ChunkFetchConfig {
 			initial_hedge_delay: Duration::from_millis(50),
@@ -1508,7 +1597,7 @@ mod tests {
 				range_header: None,
 				download_title: None,
 				metadata: None,
-				metrics: Some((&metrics, std::time::Instant::now())),
+				metrics: Some((Arc::clone(&metrics), std::time::Instant::now())),
 			},
 			config,
 		)
@@ -1559,7 +1648,7 @@ mod tests {
 				range_header: Some("bytes=-256"),
 				download_title: None,
 				metadata: None,
-				metrics: Some((&metrics, std::time::Instant::now())),
+				metrics: Some((Arc::clone(&metrics), std::time::Instant::now())),
 			},
 			config,
 		)
@@ -1578,7 +1667,7 @@ mod tests {
 				range_header: Some(&format!("bytes={total_len}-")),
 				download_title: None,
 				metadata: None,
-				metrics: Some((&metrics, std::time::Instant::now())),
+				metrics: Some((Arc::clone(&metrics), std::time::Instant::now())),
 			},
 			config,
 		)
@@ -1618,7 +1707,7 @@ mod tests {
 				range_header: None,
 				download_title: Some("dash/track"),
 				metadata: None,
-				metrics: Some((&metrics, std::time::Instant::now())),
+				metrics: Some((Arc::clone(&metrics), std::time::Instant::now())),
 			},
 			config,
 		)
@@ -1893,5 +1982,33 @@ mod tests {
 		assert_eq!(structured[0].line[0].value, "Earlier line");
 		assert_eq!(structured[0].line[1].start, Some(60_000));
 		assert_eq!(structured[0].line[1].value, "Later line");
+	}
+
+	#[actix_web::test]
+	async fn test_http_media_stream_tracks_metrics_and_releases_active_gauge() {
+		use actix_web::body::to_bytes;
+		use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+		let metrics = Arc::new(Metrics::new(true).unwrap());
+		let source: MediaByteStream = Box::pin(stream::iter([
+			Ok(Bytes::from_static(b"hello ")),
+			Ok(Bytes::from_static(b"world")),
+		]));
+		let tracked = into_http_body_stream(source, Some((Arc::clone(&metrics), "bts")));
+		let resp = HttpResponse::Ok().streaming(tracked);
+		let body = to_bytes(resp.into_body()).await.unwrap();
+		assert_eq!(body.as_ref(), b"hello world");
+
+		let metrics_req = test::TestRequest::get()
+			.uri("/metrics")
+			.peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234))
+			.to_http_request();
+		let metrics_resp =
+			crate::metrics::endpoint(metrics_req, web::Data::from(Arc::clone(&metrics))).await;
+		assert_eq!(metrics_resp.status(), actix_web::http::StatusCode::OK);
+		let metrics_body = to_bytes(metrics_resp.into_body()).await.unwrap();
+		let metrics_text = String::from_utf8_lossy(&metrics_body);
+		assert!(metrics_text.contains("tss_playback_active_streams 0"));
+		assert!(metrics_text.contains("tss_playback_bytes_total{delivery=\"bts\"} 11"));
 	}
 }

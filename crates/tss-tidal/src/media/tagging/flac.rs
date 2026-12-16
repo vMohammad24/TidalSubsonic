@@ -1,90 +1,197 @@
 use std::borrow::Cow;
-use std::io::Write;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 
 use super::{TagError, TrackMetadata};
 
+const FILE_COPY_BUF_SIZE: usize = 64 * 1024;
+const MAX_FLAC_BLOCK_LEN: usize = 0x00ff_ffff;
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 pub fn tag_bytes(data: Bytes, metadata: &TrackMetadata) -> Bytes {
 	embed_flac_metadata(data, metadata).0
 }
 
-pub fn tag_file(path: &Path, metadata: &TrackMetadata) -> Result<(), TagError> {
-	let raw = std::fs::read(path)?;
-	let original_len = raw.len();
-	let (head, tail, delta) = split_flac_metadata(Bytes::from(raw), metadata);
-	let new_len = head.len() + tail.as_ref().map_or(0, Bytes::len);
-	if delta != 0 || new_len != original_len {
-		let mut file = std::fs::File::create(path)?;
-		file.write_all(&head)?;
-		if let Some(tail) = tail {
-			file.write_all(&tail)?;
+fn sibling_temp_path(path: &Path, prefix: &str) -> PathBuf {
+	let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+	let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio");
+	let tmp_name = format!(".{prefix}.{}.{}.{seq}.tmp", file_name, std::process::id());
+	match path.parent() {
+		Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+		_ => PathBuf::from(tmp_name),
+	}
+}
+
+fn read_flac_header_from_file(file: &mut File) -> Result<Option<Vec<u8>>, TagError> {
+	let mut magic = [0u8; 4];
+	if let Err(err) = file.read_exact(&mut magic) {
+		return if err.kind() == ErrorKind::UnexpectedEof {
+			Ok(None)
+		} else {
+			Err(TagError::Io(err))
+		};
+	}
+	if &magic != b"fLaC" {
+		return Ok(None);
+	}
+
+	let mut header = Vec::with_capacity(4096);
+	header.extend_from_slice(&magic);
+
+	let mut block_hdr = [0u8; 4];
+	loop {
+		if let Err(err) = file.read_exact(&mut block_hdr) {
+			return if err.kind() == ErrorKind::UnexpectedEof {
+				Ok(None)
+			} else {
+				Err(TagError::Io(err))
+			};
 		}
+		let is_last = (block_hdr[0] & 0x80) != 0;
+		let len = ((block_hdr[1] as usize) << 16)
+			| ((block_hdr[2] as usize) << 8)
+			| (block_hdr[3] as usize);
+		header.extend_from_slice(&block_hdr);
+		let start = header.len();
+		header.resize(start + len, 0);
+		if let Err(err) = file.read_exact(&mut header[start..]) {
+			return if err.kind() == ErrorKind::UnexpectedEof {
+				Ok(None)
+			} else {
+				Err(TagError::Io(err))
+			};
+		}
+		if is_last {
+			return Ok(Some(header));
+		}
+	}
+}
+
+pub fn tag_file(path: &Path, metadata: &TrackMetadata) -> Result<(), TagError> {
+	if metadata.is_empty() {
+		return Ok(());
+	}
+	let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+	let Some(old_header) = read_flac_header_from_file(&mut file)? else {
+		return Ok(());
+	};
+	let Some((new_header, old_pos)) = build_flac_header_bytes(&old_header, metadata) else {
+		return Ok(());
+	};
+	if new_header.as_slice() == &old_header[..old_pos] {
+		return Ok(());
+	}
+
+	if new_header.len() == old_pos {
+		file.seek(SeekFrom::Start(0))?;
+		file.write_all(&new_header)?;
+		file.flush()?;
+		return Ok(());
+	}
+
+	let permissions = file.metadata().ok().map(|m| m.permissions());
+	file.seek(SeekFrom::Start(old_pos as u64))?;
+
+	let tmp_path = sibling_temp_path(path, "tss_flac_tag");
+	let write_result = (|| -> Result<(), TagError> {
+		let tmp_file = OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(&tmp_path)?;
+		if let Some(perms) = permissions {
+			let _ = tmp_file.set_permissions(perms);
+		}
+		let mut writer = BufWriter::with_capacity(FILE_COPY_BUF_SIZE, tmp_file);
+		writer.write_all(&new_header)?;
+		let mut buf = vec![0u8; FILE_COPY_BUF_SIZE];
+		loop {
+			let read = file.read(&mut buf)?;
+			if read == 0 {
+				break;
+			}
+			writer.write_all(&buf[..read])?;
+		}
+		writer.flush()?;
+		Ok(())
+	})();
+
+	drop(file);
+	if let Err(err) = write_result {
+		let _ = std::fs::remove_file(&tmp_path);
+		return Err(err);
+	}
+
+	if let Err(err) = std::fs::rename(&tmp_path, path) {
+		let _ = std::fs::remove_file(&tmp_path);
+		return Err(TagError::Io(err));
 	}
 	Ok(())
 }
 
-fn collect_vorbis_tags(metadata: &TrackMetadata) -> Vec<(Cow<'static, str>, String)> {
-	let mut tags: Vec<(Cow<'static, str>, String)> = Vec::new();
+fn collect_vorbis_tags(metadata: &TrackMetadata) -> Vec<(&str, Cow<'_, str>)> {
+	let mut tags: Vec<(&str, Cow<'_, str>)> = Vec::with_capacity(24);
 
 	if let Some(title) = metadata.title.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("TITLE"), title.to_string()));
+		tags.push(("TITLE", Cow::Borrowed(title)));
 	}
 	for artist in &metadata.artists {
 		if !artist.is_empty() {
-			tags.push((Cow::Borrowed("ARTIST"), artist.clone()));
+			tags.push(("ARTIST", Cow::Borrowed(artist.as_str())));
 		}
 	}
 	if let Some(album) = metadata.album.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("ALBUM"), album.to_string()));
+		tags.push(("ALBUM", Cow::Borrowed(album)));
 	}
 	for album_artist in &metadata.album_artists {
 		if !album_artist.is_empty() {
-			tags.push((Cow::Borrowed("ALBUMARTIST"), album_artist.clone()));
+			tags.push(("ALBUMARTIST", Cow::Borrowed(album_artist.as_str())));
 		}
 	}
 	if let Some(track_number) = metadata.track_number.filter(|n| *n > 0) {
-		tags.push((Cow::Borrowed("TRACKNUMBER"), track_number.to_string()));
+		tags.push(("TRACKNUMBER", Cow::Owned(track_number.to_string())));
 	}
 	if let Some(track_total) = metadata.track_total.filter(|n| *n > 0) {
-		tags.push((Cow::Borrowed("TRACKTOTAL"), track_total.to_string()));
+		tags.push(("TRACKTOTAL", Cow::Owned(track_total.to_string())));
 	}
 	if let Some(disc_number) = metadata.disc_number.filter(|n| *n > 0) {
-		tags.push((Cow::Borrowed("DISCNUMBER"), disc_number.to_string()));
+		tags.push(("DISCNUMBER", Cow::Owned(disc_number.to_string())));
 	}
 	if let Some(disc_total) = metadata.disc_total.filter(|n| *n > 0) {
-		tags.push((Cow::Borrowed("DISCTOTAL"), disc_total.to_string()));
+		tags.push(("DISCTOTAL", Cow::Owned(disc_total.to_string())));
 	}
 	if let Some(date) = metadata.date.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("DATE"), date.to_string()));
+		tags.push(("DATE", Cow::Borrowed(date)));
 		if let Some(year) = date.get(..4)
 			&& year.bytes().all(|b| b.is_ascii_digit())
 		{
-			tags.push((Cow::Borrowed("YEAR"), year.to_string()));
+			tags.push(("YEAR", Cow::Borrowed(year)));
 		}
 	}
 	if let Some(isrc) = metadata.isrc.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("ISRC"), isrc.to_string()));
+		tags.push(("ISRC", Cow::Borrowed(isrc)));
 	}
 	if let Some(copyright) = metadata.copyright.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("COPYRIGHT"), copyright.to_string()));
+		tags.push(("COPYRIGHT", Cow::Borrowed(copyright)));
 	}
 	if let Some(barcode) = metadata.barcode.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("BARCODE"), barcode.to_string()));
+		tags.push(("BARCODE", Cow::Borrowed(barcode)));
 	}
 	if let Some(release_type) = metadata.release_type.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("RELEASETYPE"), release_type.to_string()));
+		tags.push(("RELEASETYPE", Cow::Borrowed(release_type)));
 	}
 	if let Some(url) = metadata.url.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("URL"), url.to_string()));
+		tags.push(("URL", Cow::Borrowed(url)));
 	}
 	if let Some(bpm) = metadata.bpm.filter(|b| b.is_finite() && *b > 0.0) {
-		tags.push((Cow::Borrowed("BPM"), bpm.to_string()));
+		tags.push(("BPM", Cow::Owned(bpm.to_string())));
 	}
 	if metadata.explicit {
-		tags.push((Cow::Borrowed("EXPLICIT"), "1".to_string()));
-		tags.push((Cow::Borrowed("ITUNESADVISORY"), "1".to_string()));
+		tags.push(("EXPLICIT", Cow::Borrowed("1")));
+		tags.push(("ITUNESADVISORY", Cow::Borrowed("1")));
 	}
 	for (key, values) in [
 		("COMPOSER", &metadata.composers),
@@ -97,13 +204,13 @@ fn collect_vorbis_tags(metadata: &TrackMetadata) -> Vec<(Cow<'static, str>, Stri
 	] {
 		for value in values {
 			if !value.is_empty() {
-				tags.push((Cow::Borrowed(key), value.clone()));
+				tags.push((key, Cow::Borrowed(value.as_str())));
 			}
 		}
 	}
 	if let Some(label) = metadata.label.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("LABEL"), label.to_string()));
-		tags.push((Cow::Borrowed("ORGANIZATION"), label.to_string()));
+		tags.push(("LABEL", Cow::Borrowed(label)));
+		tags.push(("ORGANIZATION", Cow::Borrowed(label)));
 	}
 
 	let gains = [
@@ -131,54 +238,63 @@ fn collect_vorbis_tags(metadata: &TrackMetadata) -> Vec<(Cow<'static, str>, Stri
 	for (key, value, is_gain) in gains {
 		if let Some(value) = value {
 			tags.push((
-				Cow::Borrowed(key),
-				if is_gain {
+				key,
+				Cow::Owned(if is_gain {
 					format!("{value:.2} dB")
 				} else {
 					format!("{value:.6}")
-				},
+				}),
 			));
 		}
 	}
 
 	if let Some(lyrics) = metadata.lyrics.as_deref().filter(|v| !v.is_empty()) {
-		tags.push((Cow::Borrowed("LYRICS"), lyrics.to_string()));
+		tags.push(("LYRICS", Cow::Borrowed(lyrics)));
 	}
 	if let Some(unsynced) = metadata
 		.unsynced_lyrics
 		.as_deref()
 		.filter(|v| !v.is_empty())
 	{
-		tags.push((Cow::Borrowed("UNSYNCEDLYRICS"), unsynced.to_string()));
+		tags.push(("UNSYNCEDLYRICS", Cow::Borrowed(unsynced)));
 	}
 
 	for (key, value) in &metadata.extra_tags {
 		if !value.is_empty() {
-			tags.push((key.clone(), value.clone()));
+			tags.push((key.as_ref(), Cow::Borrowed(value.as_str())));
 		}
 	}
 
 	tags
 }
 
-fn build_vorbis_comment_payload(
-	vendor: &str,
-	tags: &[(Cow<'static, str>, String)],
-) -> Option<Vec<u8>> {
+fn vorbis_comment_payload_len(vendor: &str, tags: &[(&str, Cow<'_, str>)]) -> Option<usize> {
+	let mut total = 4usize.checked_add(vendor.len())?.checked_add(4)?;
+	for (key, value) in tags {
+		let entry_len = key.len().checked_add(1)?.checked_add(value.len())?;
+		total = total.checked_add(4)?.checked_add(entry_len)?;
+		if total > MAX_FLAC_BLOCK_LEN {
+			return None;
+		}
+	}
+	(total <= MAX_FLAC_BLOCK_LEN).then_some(total)
+}
+
+fn write_vorbis_comment_payload(out: &mut Vec<u8>, vendor: &str, tags: &[(&str, Cow<'_, str>)]) {
 	let vendor_bytes = vendor.as_bytes();
-	let mut payload = Vec::new();
-	payload.extend_from_slice(&(vendor_bytes.len() as u32).to_le_bytes());
-	payload.extend_from_slice(vendor_bytes);
-	payload.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+	out.extend_from_slice(&(vendor_bytes.len() as u32).to_le_bytes());
+	out.extend_from_slice(vendor_bytes);
+	out.extend_from_slice(&(tags.len() as u32).to_le_bytes());
 
 	for (key, value) in tags {
-		let entry = format!("{key}={value}");
-		let bytes = entry.as_bytes();
-		payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-		payload.extend_from_slice(bytes);
+		let key_bytes = key.as_bytes();
+		let val_bytes = value.as_bytes();
+		let entry_len = (key_bytes.len() + 1 + val_bytes.len()) as u32;
+		out.extend_from_slice(&entry_len.to_le_bytes());
+		out.extend_from_slice(key_bytes);
+		out.push(b'=');
+		out.extend_from_slice(val_bytes);
 	}
-
-	(payload.len() <= 0x00ff_ffff).then_some(payload)
 }
 
 fn parse_png_dimensions(image: &[u8]) -> Option<(u32, u32, u32)> {
@@ -246,83 +362,110 @@ fn parse_jpeg_dimensions(image: &[u8]) -> Option<(u32, u32, u32)> {
 	None
 }
 
-fn build_picture_payload(image: &[u8]) -> Option<Vec<u8>> {
-	let (mime, dims): (&[u8], (u32, u32, u32)) = if image.starts_with(b"\x89PNG\r\n\x1a\n") {
-		(
-			b"image/png",
-			parse_png_dimensions(image).unwrap_or((0, 0, 0)),
-		)
-	} else if image.starts_with(b"\xff\xd8\xff") {
-		(
-			b"image/jpeg",
-			parse_jpeg_dimensions(image).unwrap_or((0, 0, 0)),
-		)
-	} else {
-		return None;
-	};
+#[derive(Clone, Copy)]
+struct PictureInfo<'a> {
+	mime: &'static [u8],
+	width: u32,
+	height: u32,
+	depth: u32,
+	payload_len: usize,
+	image: &'a [u8],
+}
 
-	let total_len = 4 + 4 + mime.len() + 4 + 4 * 4 + 4 + image.len();
-	if total_len > 0x00ff_ffff {
+fn inspect_picture(image: &[u8]) -> Option<PictureInfo<'_>> {
+	let (mime, (width, height, depth)): (&'static [u8], (u32, u32, u32)) =
+		if image.starts_with(b"\x89PNG\r\n\x1a\n") {
+			(
+				b"image/png",
+				parse_png_dimensions(image).unwrap_or((0, 0, 0)),
+			)
+		} else if image.starts_with(b"\xff\xd8\xff") {
+			(
+				b"image/jpeg",
+				parse_jpeg_dimensions(image).unwrap_or((0, 0, 0)),
+			)
+		} else {
+			return None;
+		};
+
+	let payload_len = (4 + 4 + mime.len() + 4 + 4 * 4 + 4).checked_add(image.len())?;
+	if payload_len > MAX_FLAC_BLOCK_LEN {
 		return None;
 	}
 
-	let (width, height, depth) = dims;
-	let mut payload = Vec::with_capacity(total_len);
-	payload.extend_from_slice(&3u32.to_be_bytes());
-	payload.extend_from_slice(&(mime.len() as u32).to_be_bytes());
-	payload.extend_from_slice(mime);
-	payload.extend_from_slice(&0u32.to_be_bytes());
-	payload.extend_from_slice(&width.to_be_bytes());
-	payload.extend_from_slice(&height.to_be_bytes());
-	payload.extend_from_slice(&depth.to_be_bytes());
-	payload.extend_from_slice(&0u32.to_be_bytes());
-	payload.extend_from_slice(&(image.len() as u32).to_be_bytes());
-	payload.extend_from_slice(image);
+	Some(PictureInfo {
+		mime,
+		width,
+		height,
+		depth,
+		payload_len,
+		image,
+	})
+}
 
+fn write_picture_payload(out: &mut Vec<u8>, info: PictureInfo<'_>) {
+	out.extend_from_slice(&3u32.to_be_bytes());
+	out.extend_from_slice(&(info.mime.len() as u32).to_be_bytes());
+	out.extend_from_slice(info.mime);
+	out.extend_from_slice(&0u32.to_be_bytes());
+	out.extend_from_slice(&info.width.to_be_bytes());
+	out.extend_from_slice(&info.height.to_be_bytes());
+	out.extend_from_slice(&info.depth.to_be_bytes());
+	out.extend_from_slice(&0u32.to_be_bytes());
+	out.extend_from_slice(&(info.image.len() as u32).to_be_bytes());
+	out.extend_from_slice(info.image);
+}
+
+#[cfg(test)]
+fn build_picture_payload(image: &[u8]) -> Option<Vec<u8>> {
+	let info = inspect_picture(image)?;
+	let mut payload = Vec::with_capacity(info.payload_len);
+	write_picture_payload(&mut payload, info);
 	Some(payload)
 }
 
-pub fn split_flac_metadata(
-	first_chunk: Bytes,
-	metadata: &TrackMetadata,
-) -> (Bytes, Option<Bytes>, i64) {
-	if !first_chunk.starts_with(b"fLaC") {
-		return (first_chunk, None, 0);
+fn push_block_header(out: &mut Vec<u8>, block_type: u8, is_last: bool, len: usize) {
+	out.push(block_type | if is_last { 0x80 } else { 0 });
+	out.push(((len >> 16) & 0xff) as u8);
+	out.push(((len >> 8) & 0xff) as u8);
+	out.push((len & 0xff) as u8);
+}
+
+fn build_flac_header_bytes(data: &[u8], metadata: &TrackMetadata) -> Option<(Vec<u8>, usize)> {
+	if !data.starts_with(b"fLaC") {
+		return None;
 	}
 
 	let vorbis_tags = collect_vorbis_tags(metadata);
-	let vorbis_payload = (!vorbis_tags.is_empty())
-		.then(|| build_vorbis_comment_payload(&metadata.vendor, &vorbis_tags))
+	let vorbis_len = (!vorbis_tags.is_empty())
+		.then(|| vorbis_comment_payload_len(&metadata.vendor, &vorbis_tags))
 		.flatten();
-	let picture_payload = metadata
-		.cover_art
-		.as_deref()
-		.and_then(build_picture_payload);
-	if vorbis_payload.is_none() && picture_payload.is_none() {
-		return (first_chunk, None, 0);
+	let picture_info = metadata.cover_art.as_deref().and_then(inspect_picture);
+	if vorbis_len.is_none() && picture_info.is_none() {
+		return None;
 	}
 
-	let mut existing_blocks: Vec<(u8, &[u8])> = Vec::new();
+	let mut existing_blocks: Vec<(u8, &[u8])> = Vec::with_capacity(4);
 	let mut pos = 4usize;
 	let mut found_last = false;
 
-	while pos + 4 <= first_chunk.len() {
-		let hdr = first_chunk[pos];
+	while pos + 4 <= data.len() {
+		let hdr = data[pos];
 		let is_last = (hdr & 0x80) != 0;
 		let block_type = hdr & 0x7f;
-		let len = ((first_chunk[pos + 1] as usize) << 16)
-			| ((first_chunk[pos + 2] as usize) << 8)
-			| (first_chunk[pos + 3] as usize);
+		let len = ((data[pos + 1] as usize) << 16)
+			| ((data[pos + 2] as usize) << 8)
+			| (data[pos + 3] as usize);
 		pos += 4;
 
-		if pos + len > first_chunk.len() {
-			return (first_chunk, None, 0);
+		if pos + len > data.len() {
+			return None;
 		}
 
-		let replace_vorbis = block_type == 4 && vorbis_payload.is_some();
-		let replace_picture = block_type == 6 && picture_payload.is_some();
+		let replace_vorbis = block_type == 4 && vorbis_len.is_some();
+		let replace_picture = block_type == 6 && picture_info.is_some();
 		if !replace_vorbis && !replace_picture {
-			existing_blocks.push((block_type, &first_chunk[pos..pos + len]));
+			existing_blocks.push((block_type, &data[pos..pos + len]));
 		}
 		pos += len;
 
@@ -333,46 +476,52 @@ pub fn split_flac_metadata(
 	}
 
 	if !found_last || existing_blocks.is_empty() {
-		return (first_chunk, None, 0);
+		return None;
 	}
 
-	let mut extra_blocks: Vec<(u8, Vec<u8>)> = Vec::new();
-	if let Some(payload) = vorbis_payload {
-		extra_blocks.push((4, payload));
-	}
-	if let Some(payload) = picture_payload {
-		extra_blocks.push((6, payload));
-	}
-
-	let total_blocks = existing_blocks.len() + extra_blocks.len();
+	let total_blocks = existing_blocks.len()
+		+ usize::from(vorbis_len.is_some())
+		+ usize::from(picture_info.is_some());
 	let existing_bytes: usize = existing_blocks.iter().map(|(_, b)| 4 + b.len()).sum();
-	let extra_bytes: usize = extra_blocks.iter().map(|(_, b)| 4 + b.len()).sum();
+	let extra_bytes =
+		vorbis_len.map_or(0, |l| 4 + l) + picture_info.map_or(0, |info| 4 + info.payload_len);
 	let mut out = Vec::with_capacity(4 + existing_bytes + extra_bytes);
 	out.extend_from_slice(b"fLaC");
 
 	let mut block_index = 0usize;
 	for (block_type, payload) in existing_blocks {
 		block_index += 1;
-		let is_last = block_index == total_blocks;
-		let len = payload.len();
-		out.push(block_type | if is_last { 0x80 } else { 0 });
-		out.push(((len >> 16) & 0xff) as u8);
-		out.push(((len >> 8) & 0xff) as u8);
-		out.push((len & 0xff) as u8);
+		push_block_header(
+			&mut out,
+			block_type,
+			block_index == total_blocks,
+			payload.len(),
+		);
 		out.extend_from_slice(payload);
 	}
 
-	for (block_type, payload) in extra_blocks {
+	if let Some(len) = vorbis_len {
 		block_index += 1;
-		let is_last = block_index == total_blocks;
-		let len = payload.len();
-		out.push(block_type | if is_last { 0x80 } else { 0 });
-		out.push(((len >> 16) & 0xff) as u8);
-		out.push(((len >> 8) & 0xff) as u8);
-		out.push((len & 0xff) as u8);
-		out.extend_from_slice(&payload);
+		push_block_header(&mut out, 4, block_index == total_blocks, len);
+		write_vorbis_comment_payload(&mut out, &metadata.vendor, &vorbis_tags);
 	}
 
+	if let Some(info) = picture_info {
+		block_index += 1;
+		push_block_header(&mut out, 6, block_index == total_blocks, info.payload_len);
+		write_picture_payload(&mut out, info);
+	}
+
+	Some((out, pos))
+}
+
+pub fn split_flac_metadata(
+	first_chunk: Bytes,
+	metadata: &TrackMetadata,
+) -> (Bytes, Option<Bytes>, i64) {
+	let Some((out, pos)) = build_flac_header_bytes(&first_chunk, metadata) else {
+		return (first_chunk, None, 0);
+	};
 	let delta = out.len() as i64 - pos as i64;
 	let tail = (pos < first_chunk.len()).then(|| first_chunk.slice(pos..));
 
@@ -580,47 +729,35 @@ mod tests {
 
 		let tags = collect_vorbis_tags(&meta);
 		assert_eq!(meta.vendor, "custom-dl");
-		assert!(tags.contains(&(
-			Cow::Borrowed("TITLE"),
-			"Downloader Track (2024 Remaster)".to_string()
-		)));
-		assert!(tags.contains(&(Cow::Borrowed("ARTIST"), "Artist One".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("ARTIST"), "Artist Two".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("ALBUMARTIST"), "Album Artist".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("TRACKTOTAL"), "10".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("DISCTOTAL"), "2".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("DATE"), "2024-05-01".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("YEAR"), "2024".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("ISRC"), "USRC12345678".to_string())));
-		assert!(tags.contains(&(
-			Cow::Borrowed("COPYRIGHT"),
-			"(P) Track Copyright".to_string()
-		)));
-		assert!(tags.contains(&(Cow::Borrowed("BARCODE"), "0123456789012".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("RELEASETYPE"), "ALBUM".to_string())));
-		assert!(tags.contains(&(
-			Cow::Borrowed("URL"),
-			"https://tidal.com/track/2".to_string()
-		)));
-		assert!(tags.contains(&(Cow::Borrowed("BPM"), "128".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("EXPLICIT"), "1".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("ITUNESADVISORY"), "1".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("COMPOSER"), "Alice".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("LYRICIST"), "Bob".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("PRODUCER"), "Carol".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("MIXER"), "Dave".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("ENGINEER"), "Eve".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("CONDUCTOR"), "Frank".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("PERFORMER"), "Grace (Vocals)".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("LABEL"), "Acme Records".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("ORGANIZATION"), "Acme Records".to_string())));
-		assert!(tags.contains(&(Cow::Borrowed("CUSTOM_TAG"), "value".to_string())));
-		assert!(!tags.iter().any(|(k, _)| k == "EMPTY_TAG"));
-		assert!(tags.contains(&(
-			Cow::Borrowed("LYRICS"),
-			"[00:01.00] Synced line".to_string()
-		)));
-		assert!(tags.contains(&(Cow::Borrowed("UNSYNCEDLYRICS"), "Plain line".to_string())));
+		assert!(tags.contains(&("TITLE", Cow::Borrowed("Downloader Track (2024 Remaster)"))));
+		assert!(tags.contains(&("ARTIST", Cow::Borrowed("Artist One"))));
+		assert!(tags.contains(&("ARTIST", Cow::Borrowed("Artist Two"))));
+		assert!(tags.contains(&("ALBUMARTIST", Cow::Borrowed("Album Artist"))));
+		assert!(tags.contains(&("TRACKTOTAL", Cow::Borrowed("10"))));
+		assert!(tags.contains(&("DISCTOTAL", Cow::Borrowed("2"))));
+		assert!(tags.contains(&("DATE", Cow::Borrowed("2024-05-01"))));
+		assert!(tags.contains(&("YEAR", Cow::Borrowed("2024"))));
+		assert!(tags.contains(&("ISRC", Cow::Borrowed("USRC12345678"))));
+		assert!(tags.contains(&("COPYRIGHT", Cow::Borrowed("(P) Track Copyright"))));
+		assert!(tags.contains(&("BARCODE", Cow::Borrowed("0123456789012"))));
+		assert!(tags.contains(&("RELEASETYPE", Cow::Borrowed("ALBUM"))));
+		assert!(tags.contains(&("URL", Cow::Borrowed("https://tidal.com/track/2"))));
+		assert!(tags.contains(&("BPM", Cow::Borrowed("128"))));
+		assert!(tags.contains(&("EXPLICIT", Cow::Borrowed("1"))));
+		assert!(tags.contains(&("ITUNESADVISORY", Cow::Borrowed("1"))));
+		assert!(tags.contains(&("COMPOSER", Cow::Borrowed("Alice"))));
+		assert!(tags.contains(&("LYRICIST", Cow::Borrowed("Bob"))));
+		assert!(tags.contains(&("PRODUCER", Cow::Borrowed("Carol"))));
+		assert!(tags.contains(&("MIXER", Cow::Borrowed("Dave"))));
+		assert!(tags.contains(&("ENGINEER", Cow::Borrowed("Eve"))));
+		assert!(tags.contains(&("CONDUCTOR", Cow::Borrowed("Frank"))));
+		assert!(tags.contains(&("PERFORMER", Cow::Borrowed("Grace (Vocals)"))));
+		assert!(tags.contains(&("LABEL", Cow::Borrowed("Acme Records"))));
+		assert!(tags.contains(&("ORGANIZATION", Cow::Borrowed("Acme Records"))));
+		assert!(tags.contains(&("CUSTOM_TAG", Cow::Borrowed("value"))));
+		assert!(!tags.iter().any(|(k, _)| *k == "EMPTY_TAG"));
+		assert!(tags.contains(&("LYRICS", Cow::Borrowed("[00:01.00] Synced line"))));
+		assert!(tags.contains(&("UNSYNCEDLYRICS", Cow::Borrowed("Plain line"))));
 
 		let mut raw = Vec::new();
 		raw.extend_from_slice(b"fLaC");
@@ -639,7 +776,7 @@ mod tests {
 		let plain_meta = TrackMetadata::default().with_lyrics(&plain_only);
 		assert_eq!(
 			collect_vorbis_tags(&plain_meta),
-			vec![(Cow::Borrowed("LYRICS"), "Only plain".to_string())]
+			vec![("LYRICS", Cow::Borrowed("Only plain"))]
 		);
 	}
 
@@ -731,5 +868,85 @@ mod tests {
 			u32::from_be_bytes(jpg_block[off + 8..off + 12].try_into().unwrap()),
 			24
 		);
+	}
+
+	#[test]
+	fn test_flac_tag_file_in_place_same_size_and_resized() {
+		let mut path = std::env::temp_dir();
+		path.push(format!(
+			"tss_tidal_flac_inplace_{}_{}.flac",
+			std::process::id(),
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		std::fs::write(&path, sample_flac_bytes()).unwrap();
+
+		let meta_a = TrackMetadata::default().with_tag("TITLE", "SongAAAA");
+		tag_file(&path, &meta_a).unwrap();
+		let after_a = std::fs::read(&path).unwrap();
+		assert!(after_a.windows(14).any(|w| w == b"TITLE=SongAAAA"));
+		assert!(after_a.ends_with(b"\xff\xf8audio_payload_bytes"));
+
+		// Same exact byte length replacement must still update in-place.
+		let meta_b = TrackMetadata::default().with_tag("TITLE", "SongBBBB");
+		tag_file(&path, &meta_b).unwrap();
+		let after_b = std::fs::read(&path).unwrap();
+		assert_eq!(after_a.len(), after_b.len());
+		assert!(after_b.windows(14).any(|w| w == b"TITLE=SongBBBB"));
+		assert!(!after_b.windows(14).any(|w| w == b"TITLE=SongAAAA"));
+		assert!(after_b.ends_with(b"\xff\xf8audio_payload_bytes"));
+
+		// Re-tagging with identical metadata is a safe no-op.
+		tag_file(&path, &meta_b).unwrap();
+		assert_eq!(std::fs::read(&path).unwrap(), after_b);
+
+		let _ = std::fs::remove_file(&path);
+	}
+
+	#[test]
+	fn test_with_lyrics_owned_and_case_insensitive_helpers() {
+		use super::super::AudioFormat;
+
+		assert_eq!(
+			AudioFormat::from_content_type("AUDIO/X-FLAC"),
+			Some(AudioFormat::Flac)
+		);
+		assert_eq!(
+			AudioFormat::from_content_type("Audio/MP4; codecs=\"mp4a.40.2\""),
+			Some(AudioFormat::Mp4)
+		);
+		assert_eq!(
+			AudioFormat::from_content_type("audio/AAC"),
+			Some(AudioFormat::Mp4)
+		);
+		assert_eq!(AudioFormat::from_content_type("audio/mpeg"), None);
+
+		let meta = TrackMetadata::default()
+			.with_lyrics_owned(Lyrics {
+				track_id: 1,
+				lyrics: "Plain line".to_string(),
+				subtitles: "[00:01.00] Synced line".to_string(),
+				..Default::default()
+			})
+			.with_contributors(&[
+				TrackContributor {
+					name: "Grace".to_string(),
+					role: "Vocals".to_string(),
+				},
+				TrackContributor {
+					name: "Grace".to_string(),
+					role: "Vocals".to_string(),
+				},
+				TrackContributor {
+					name: "Alice".to_string(),
+					role: "COMPOSER".to_string(),
+				},
+			]);
+		assert_eq!(meta.lyrics.as_deref(), Some("[00:01.00] Synced line"));
+		assert_eq!(meta.unsynced_lyrics.as_deref(), Some("Plain line"));
+		assert_eq!(meta.performers, vec!["Grace (Vocals)"]);
+		assert_eq!(meta.composers, vec!["Alice"]);
 	}
 }

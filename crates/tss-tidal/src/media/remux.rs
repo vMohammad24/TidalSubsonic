@@ -1,10 +1,15 @@
-use bytes::Bytes;
-use futures_util::stream::{self, StreamExt, TryStreamExt};
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use super::dash::prime_stream;
+use bytes::Bytes;
+use futures_util::stream::{Stream, StreamExt};
+
 use super::manifest::FlacRemux;
 use super::tagging::{TrackMetadata, split_flac_metadata};
 use super::upstream::{ChunkError, MediaByteStream};
+
+const REMUX_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("invalid FLAC-in-MP4 segment")]
@@ -66,8 +71,33 @@ impl Fmp4ToFlacRemuxer {
 	}
 
 	pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>, RemuxError> {
-		self.buf.extend_from_slice(chunk);
 		let mut out = Vec::new();
+		if self.buf.is_empty() {
+			let mut pos = 0usize;
+			while let Some((fourcc, hdr_len, box_len)) = parse_box_header(&chunk[pos..])? {
+				let payload = &chunk[pos + hdr_len..pos + box_len];
+				match &fourcc {
+					b"moov" if !self.wrote_header => {
+						out.extend_from_slice(&Self::build_flac_header(payload, self.duration)?);
+						self.wrote_header = true;
+					}
+					b"mdat" => {
+						if !self.wrote_header {
+							return Err(RemuxError);
+						}
+						out.extend_from_slice(payload);
+					}
+					_ => {}
+				}
+				pos += box_len;
+			}
+			if pos < chunk.len() {
+				self.buf.extend_from_slice(&chunk[pos..]);
+			}
+			return Ok(out);
+		}
+
+		self.buf.extend_from_slice(chunk);
 		let mut pos = 0usize;
 
 		while let Some((fourcc, hdr_len, box_len)) = parse_box_header(&self.buf[pos..])? {
@@ -88,7 +118,14 @@ impl Fmp4ToFlacRemuxer {
 			pos += box_len;
 		}
 
-		self.buf.drain(..pos);
+		if pos == self.buf.len() {
+			self.buf.clear();
+			if self.buf.capacity() > REMUX_BUF_SHRINK_THRESHOLD {
+				self.buf.shrink_to(0);
+			}
+		} else if pos > 0 {
+			self.buf.drain(..pos);
+		}
 		Ok(out)
 	}
 
@@ -131,42 +168,131 @@ impl Fmp4ToFlacRemuxer {
 		}
 		Ok(out)
 	}
+
+	fn push_bytes_into(
+		&mut self,
+		chunk: Bytes,
+		out: &mut VecDeque<Bytes>,
+	) -> Result<(), RemuxError> {
+		if !self.buf.is_empty() {
+			let bytes = self.push(&chunk)?;
+			if !bytes.is_empty() {
+				out.push_back(Bytes::from(bytes));
+			}
+			return Ok(());
+		}
+
+		let mut pos = 0usize;
+		while let Some((fourcc, hdr_len, box_len)) = parse_box_header(&chunk[pos..])? {
+			match &fourcc {
+				b"moov" if !self.wrote_header => {
+					let header = Self::build_flac_header(
+						&chunk[pos + hdr_len..pos + box_len],
+						self.duration,
+					)?;
+					self.wrote_header = true;
+					if !header.is_empty() {
+						out.push_back(Bytes::from(header));
+					}
+				}
+				b"mdat" => {
+					if !self.wrote_header {
+						return Err(RemuxError);
+					}
+					let slice = chunk.slice(pos + hdr_len..pos + box_len);
+					if !slice.is_empty() {
+						out.push_back(slice);
+					}
+				}
+				_ => {}
+			}
+			pos += box_len;
+		}
+
+		if pos < chunk.len() {
+			self.buf.extend_from_slice(&chunk[pos..]);
+		}
+		Ok(())
+	}
+}
+
+struct Fmp4FlacStream {
+	source: MediaByteStream,
+	remuxer: Fmp4ToFlacRemuxer,
+	pending: VecDeque<Bytes>,
+	done: bool,
+}
+
+impl Stream for Fmp4FlacStream {
+	type Item = Result<Bytes, ChunkError>;
+
+	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+		let this = self.as_mut().get_mut();
+		loop {
+			if let Some(bytes) = this.pending.pop_front() {
+				return Poll::Ready(Some(Ok(bytes)));
+			}
+			if this.done {
+				return Poll::Ready(None);
+			}
+			match this.source.as_mut().poll_next(cx) {
+				Poll::Ready(Some(Ok(chunk))) => {
+					if let Err(err) = this.remuxer.push_bytes_into(chunk, &mut this.pending) {
+						this.done = true;
+						return Poll::Ready(Some(Err(ChunkError::Network(err.to_string()))));
+					}
+				}
+				Poll::Ready(Some(Err(err))) => {
+					this.done = true;
+					return Poll::Ready(Some(Err(err)));
+				}
+				Poll::Ready(None) => {
+					this.done = true;
+					return Poll::Ready(None);
+				}
+				Poll::Pending => return Poll::Pending,
+			}
+		}
+	}
 }
 
 pub async fn remux_mp4_to_flac(
-	source: MediaByteStream,
+	mut source: MediaByteStream,
 	remux: FlacRemux,
 	metadata: Option<&TrackMetadata>,
 ) -> Result<MediaByteStream, ChunkError> {
 	let mut remuxer = Fmp4ToFlacRemuxer::new(Some(remux));
-	let metadata = metadata.cloned();
-	let mut tagged = false;
-	let remuxed: MediaByteStream = Box::pin(
-		source
-			.map(move |chunk| {
-				let mut pieces = remuxer
-					.push_bytes(chunk?)
-					.map_err(|err| ChunkError::Network(err.to_string()))?;
-				if let Some(meta) = &metadata
-					&& !tagged && !pieces.is_empty()
-				{
-					tagged = true;
-					let first = pieces.remove(0);
-					let (head, tail, _) = split_flac_metadata(first, meta);
-					let mut updated = Vec::with_capacity(pieces.len() + 2);
-					updated.push(head);
-					if let Some(tail) = tail {
-						updated.push(tail);
-					}
-					updated.extend(pieces);
-					pieces = updated;
-				}
-				Ok(stream::iter(pieces.into_iter().map(Ok)))
-			})
-			.try_flatten()
-			.try_filter(|bytes| std::future::ready(!bytes.is_empty())),
-	);
-	prime_stream(remuxed).await
+	let mut pending = VecDeque::with_capacity(2);
+
+	while pending.is_empty() {
+		let Some(chunk) = source.next().await else {
+			return Err(ChunkError::Network("empty DASH stream".to_string()));
+		};
+		remuxer
+			.push_bytes_into(chunk?, &mut pending)
+			.map_err(|err| ChunkError::Network(err.to_string()))?;
+	}
+
+	if let Some(meta) = metadata.filter(|m| !m.is_empty())
+		&& let Some(first) = pending.pop_front()
+	{
+		let (head, tail, _) = split_flac_metadata(first, meta);
+		if let Some(tail) = tail
+			&& !tail.is_empty()
+		{
+			pending.push_front(tail);
+		}
+		if !head.is_empty() {
+			pending.push_front(head);
+		}
+	}
+
+	Ok(Box::pin(Fmp4FlacStream {
+		source,
+		remuxer,
+		pending,
+		done: false,
+	}))
 }
 
 fn patch_total_samples(blocks: &mut [u8], remux: FlacRemux) {
@@ -221,6 +347,7 @@ fn find_dfla(data: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use futures_util::stream::{self, TryStreamExt};
 
 	fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 		let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();

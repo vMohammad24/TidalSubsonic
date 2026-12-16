@@ -34,17 +34,20 @@ pub fn content_type_extension(content_type: &str) -> &'static str {
 }
 
 pub fn sanitize_filename(title: &str) -> String {
-	let cleaned: String = title
-		.chars()
-		.map(|c| {
-			if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-				'_'
-			} else {
-				c
-			}
-		})
-		.collect();
-	cleaned.trim().trim_matches('.').trim().to_string()
+	let mut cleaned = String::with_capacity(title.len());
+	for c in title.chars() {
+		if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+			cleaned.push('_');
+		} else {
+			cleaned.push(c);
+		}
+	}
+	let trimmed = cleaned.trim().trim_matches('.').trim();
+	if trimmed.len() == cleaned.len() {
+		cleaned
+	} else {
+		trimmed.to_string()
+	}
 }
 
 pub fn sanitize_filename_or(title: &str, fallback: &str) -> String {

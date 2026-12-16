@@ -1,8 +1,31 @@
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use bytes::Bytes;
+use moka::future::Cache;
 
-use super::upstream::fetch_upstream_once;
+use super::upstream::fetch_upstream_once_bytes;
+
+const COVER_ART_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const COVER_ART_MAX_CACHED_BYTES: usize = 2 * 1024 * 1024;
+const COVER_ART_MAX_FETCH_BYTES: usize = 16 * 1024 * 1024;
+const COVER_ART_CACHE_TTL: Duration = Duration::from_secs(600);
+const COVER_ART_CACHE_TTI: Duration = Duration::from_secs(300);
+const TIDAL_IMAGES_PREFIX: &str = "https://resources.tidal.com/images/";
+
+static COVER_ART_CACHE: LazyLock<Cache<String, Bytes>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(COVER_ART_CACHE_MAX_BYTES)
+		.weigher(|key: &String, value: &Bytes| -> u32 {
+			key.len()
+				.saturating_add(value.len())
+				.try_into()
+				.unwrap_or(u32::MAX)
+		})
+		.time_to_live(COVER_ART_CACHE_TTL)
+		.time_to_idle(COVER_ART_CACHE_TTI)
+		.build()
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CoverArtSize {
@@ -27,9 +50,20 @@ impl CoverArtSize {
 }
 
 fn is_valid_tidal_uuid(value: &str) -> bool {
-	value.len() == 36
-		&& value.chars().filter(|c| *c == '-').count() == 4
-		&& uuid::Uuid::parse_str(value).is_ok()
+	let bytes = value.as_bytes();
+	if bytes.len() != 36 {
+		return false;
+	}
+	for (idx, &b) in bytes.iter().enumerate() {
+		if matches!(idx, 8 | 13 | 18 | 23) {
+			if b != b'-' {
+				return false;
+			}
+		} else if !b.is_ascii_hexdigit() {
+			return false;
+		}
+	}
+	true
 }
 
 fn is_valid_collage_segment(value: &str) -> bool {
@@ -37,6 +71,18 @@ fn is_valid_collage_segment(value: &str) -> bool {
 		&& value
 			.bytes()
 			.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn format_tidal_image_url(segment: &str, filename: &str) -> String {
+	let mut url =
+		String::with_capacity(TIDAL_IMAGES_PREFIX.len() + segment.len() + 1 + filename.len());
+	url.push_str(TIDAL_IMAGES_PREFIX);
+	for b in segment.bytes() {
+		url.push(if b == b'-' { '/' } else { b as char });
+	}
+	url.push('/');
+	url.push_str(filename);
+	url
 }
 
 pub fn resolve_tidal_cover_art_url(reference: &str, size: CoverArtSize) -> Option<String> {
@@ -54,26 +100,18 @@ pub fn resolve_tidal_cover_art_url(reference: &str, size: CoverArtSize) -> Optio
 		{
 			return None;
 		}
-		return Some(parsed.to_string());
+		return Some(String::from(parsed));
 	}
 
 	if is_valid_tidal_uuid(reference) {
-		return Some(format!(
-			"https://resources.tidal.com/images/{}/{}",
-			reference.replace('-', "/"),
-			size.filename()
-		));
+		return Some(format_tidal_image_url(reference, size.filename()));
 	}
 
 	if let Some(stripped) = reference.strip_prefix("COLLAGE:")
 		&& let Some(first) = stripped.split(',').next()
 		&& is_valid_collage_segment(first)
 	{
-		return Some(format!(
-			"https://resources.tidal.com/images/{}/{}",
-			first.replace('-', "/"),
-			size.filename()
-		));
+		return Some(format_tidal_image_url(first, size.filename()));
 	}
 
 	None
@@ -85,10 +123,20 @@ pub async fn fetch_cover_art(
 	size: CoverArtSize,
 ) -> Option<Bytes> {
 	let url = resolve_tidal_cover_art_url(cover_ref, size)?;
-	fetch_upstream_once(client, &url, None, Duration::from_secs(3))
+	if let Some(cached) = COVER_ART_CACHE.get(&url).await {
+		return Some(cached);
+	}
+	let bytes = fetch_upstream_once_bytes(client, &url, None, Duration::from_secs(3))
 		.await
 		.ok()
-		.map(|res| res.bytes)
+		.map(|res| res.bytes)?;
+	if bytes.len() > COVER_ART_MAX_FETCH_BYTES {
+		return None;
+	}
+	if !bytes.is_empty() && bytes.len() <= COVER_ART_MAX_CACHED_BYTES {
+		COVER_ART_CACHE.insert(url, bytes.clone()).await;
+	}
+	Some(bytes)
 }
 
 #[cfg(test)]
@@ -157,8 +205,20 @@ mod tests {
 			"ftp://resources.tidal.com/images/a.jpg",
 			"javascript:alert(1)",
 			"COLLAGE:../../etc/passwd",
+			"12345678-1234-1234-1234-1234567890ag",
+			"1234567-12345-1234-1234-1234567890ab",
 		] {
 			assert_eq!(resolve_tidal_cover_art_url(bad, CoverArtSize::Medium), None);
 		}
+		assert_eq!(
+			resolve_tidal_cover_art_url(
+				"12345678-ABCD-ef01-2345-6789abcdef01",
+				CoverArtSize::Small
+			)
+			.as_deref(),
+			Some(
+				"https://resources.tidal.com/images/12345678/ABCD/ef01/2345/6789abcdef01/320x320.jpg"
+			)
+		);
 	}
 }

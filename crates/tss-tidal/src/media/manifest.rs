@@ -45,12 +45,11 @@ pub fn parse_playback_manifest(info: &PlaybackInfo) -> Result<ParsedManifest, Ma
 	let decoded = general_purpose::STANDARD
 		.decode(manifest_b64)
 		.map_err(|_| ManifestError::InvalidBase64)?;
-	let decoded_str = String::from_utf8_lossy(&decoded);
 	let mime_type = info.manifest_mime_type.as_deref().unwrap_or("");
 
 	if mime_type == "application/vnd.tidal.bts" {
 		let manifest: Manifest =
-			serde_json::from_str(&decoded_str).map_err(|_| ManifestError::Unsupported)?;
+			serde_json::from_slice(&decoded).map_err(|_| ManifestError::Unsupported)?;
 		if manifest.urls.is_empty() {
 			return Err(ManifestError::Unsupported);
 		}
@@ -59,6 +58,7 @@ pub fn parse_playback_manifest(info: &PlaybackInfo) -> Result<ParsedManifest, Ma
 			mime_type: manifest.mime_type,
 		})
 	} else if mime_type == "application/dash+xml" {
+		let decoded_str = String::from_utf8_lossy(&decoded);
 		let manifest =
 			DashManifestParser::parse(&decoded_str).map_err(|_| ManifestError::Unsupported)?;
 		let remux_flac = (manifest.mime_type.contains("mp4")

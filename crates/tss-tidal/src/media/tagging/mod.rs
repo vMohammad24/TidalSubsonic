@@ -21,10 +21,12 @@ pub enum AudioFormat {
 
 impl AudioFormat {
 	pub fn from_content_type(content_type: &str) -> Option<Self> {
-		let lower = content_type.to_ascii_lowercase();
-		if lower.contains("flac") {
+		if contains_ascii_ignore_case(content_type, b"flac") {
 			Some(Self::Flac)
-		} else if lower.contains("mp4") || lower.contains("m4a") || lower.contains("aac") {
+		} else if contains_ascii_ignore_case(content_type, b"mp4")
+			|| contains_ascii_ignore_case(content_type, b"m4a")
+			|| contains_ascii_ignore_case(content_type, b"aac")
+		{
 			Some(Self::Mp4)
 		} else {
 			None
@@ -164,11 +166,12 @@ impl TrackMetadata {
 				_ => base.to_string(),
 			});
 
-		let mut artists: Vec<String> = track
-			.artists
-			.iter()
-			.filter_map(|a| non_empty(&a.name).map(str::to_string))
-			.collect();
+		let mut artists = Vec::with_capacity(track.artists.len().max(1));
+		for artist in &track.artists {
+			if let Some(name) = non_empty(&artist.name) {
+				artists.push(name.to_string());
+			}
+		}
 		if artists.is_empty()
 			&& let Some(name) = non_empty(&track.artist.name)
 		{
@@ -179,13 +182,13 @@ impl TrackMetadata {
 			.or_else(|| non_empty(&track.album.title))
 			.map(str::to_string);
 
-		let mut album_artists: Vec<String> = album
-			.artists
-			.as_deref()
-			.into_iter()
-			.flatten()
-			.filter_map(|a| non_empty(&a.name).map(str::to_string))
-			.collect();
+		let album_artist_slice = album.artists.as_deref().unwrap_or(&[]);
+		let mut album_artists = Vec::with_capacity(album_artist_slice.len().max(1));
+		for artist in album_artist_slice {
+			if let Some(name) = non_empty(&artist.name) {
+				album_artists.push(name.to_string());
+			}
+		}
 		if album_artists.is_empty()
 			&& let Some(name) = album
 				.artist
@@ -303,6 +306,18 @@ impl TrackMetadata {
 		self
 	}
 
+	pub fn with_lyrics_owned(mut self, lyrics: Lyrics) -> Self {
+		if !lyrics.subtitles.is_empty() {
+			if !lyrics.lyrics.is_empty() && lyrics.lyrics != lyrics.subtitles {
+				self.unsynced_lyrics = Some(lyrics.lyrics);
+			}
+			self.lyrics = Some(lyrics.subtitles);
+		} else if !lyrics.lyrics.is_empty() {
+			self.lyrics = Some(lyrics.lyrics);
+		}
+		self
+	}
+
 	pub fn with_contributors(mut self, contributors: &[TrackContributor]) -> Self {
 		for contributor in contributors {
 			let name = contributor.name.trim();
@@ -310,42 +325,47 @@ impl TrackMetadata {
 			if name.is_empty() || role.is_empty() {
 				continue;
 			}
-			let lower = role.to_ascii_lowercase();
 			let mut matched = false;
-			if lower.contains("composer")
-				|| matches!(lower.as_str(), "music" | "songwriter" | "writer")
+			if contains_ascii_ignore_case(role, b"composer")
+				|| role.eq_ignore_ascii_case("music")
+				|| role.eq_ignore_ascii_case("songwriter")
+				|| role.eq_ignore_ascii_case("writer")
 			{
 				push_unique(&mut self.composers, name);
 				matched = true;
 			}
-			if lower.contains("lyricist") || matches!(lower.as_str(), "lyrics" | "author") {
+			if contains_ascii_ignore_case(role, b"lyricist")
+				|| role.eq_ignore_ascii_case("lyrics")
+				|| role.eq_ignore_ascii_case("author")
+			{
 				push_unique(&mut self.lyricists, name);
 				matched = true;
 			}
-			if lower.contains("producer") {
+			if contains_ascii_ignore_case(role, b"producer") {
 				push_unique(&mut self.producers, name);
 				matched = true;
 			}
-			if lower.contains("mix") {
+			let has_mix = contains_ascii_ignore_case(role, b"mix");
+			if has_mix {
 				push_unique(&mut self.mixers, name);
 				matched = true;
 			}
-			if lower.contains("engineer") && !lower.contains("mix") {
+			if contains_ascii_ignore_case(role, b"engineer") && !has_mix {
 				push_unique(&mut self.engineers, name);
 				matched = true;
 			}
-			if lower.contains("conductor") {
+			if contains_ascii_ignore_case(role, b"conductor") {
 				push_unique(&mut self.conductors, name);
 				matched = true;
 			}
-			if matches!(lower.as_str(), "record label" | "label") {
+			if role.eq_ignore_ascii_case("record label") || role.eq_ignore_ascii_case("label") {
 				if self.label.is_none() {
 					self.label = Some(name.to_string());
 				}
 				matched = true;
 			}
 			if !matched {
-				push_unique(&mut self.performers, &format!("{name} ({role})"));
+				push_unique_performer(&mut self.performers, name, role);
 			}
 		}
 		self
@@ -419,8 +439,37 @@ fn non_empty_opt(value: Option<&str>) -> Option<&str> {
 	value.filter(|v| !v.is_empty())
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle_lower_ascii: &[u8]) -> bool {
+	if needle_lower_ascii.is_empty() {
+		return true;
+	}
+	haystack
+		.as_bytes()
+		.windows(needle_lower_ascii.len())
+		.any(|w| w.eq_ignore_ascii_case(needle_lower_ascii))
+}
+
 fn push_unique(list: &mut Vec<String>, value: &str) {
 	if !list.iter().any(|existing| existing == value) {
 		list.push(value.to_string());
+	}
+}
+
+fn push_unique_performer(list: &mut Vec<String>, name: &str, role: &str) {
+	let target_len = name.len() + role.len() + 3;
+	let exists = list.iter().any(|existing| {
+		existing.len() == target_len
+			&& existing.starts_with(name)
+			&& existing.as_bytes().get(name.len()..name.len() + 2) == Some(b" (")
+			&& existing.as_bytes().last() == Some(&b')')
+			&& &existing[name.len() + 2..existing.len() - 1] == role
+	});
+	if !exists {
+		let mut entry = String::with_capacity(target_len);
+		entry.push_str(name);
+		entry.push_str(" (");
+		entry.push_str(role);
+		entry.push(')');
+		list.push(entry);
 	}
 }

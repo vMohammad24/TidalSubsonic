@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -5,12 +6,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 
-use super::tagging::{AudioFormat, TrackMetadata, mp4, split_flac_metadata};
+use super::tagging::mp4::{self, Mp4PrefixLayout};
+use super::tagging::{AudioFormat, TrackMetadata, split_flac_metadata};
 
 pub const INITIAL_CHUNK_SIZE: u64 = 512 * 1024;
 pub const STREAM_CHUNK_SIZE: u64 = 1024 * 1024;
 pub const STREAM_CONCURRENCY: usize = 4;
 pub const MAX_IN_MEMORY_MP4_TAG_BYTES: u64 = 64 * 1024 * 1024;
+const INLINE_MP4_PREFIX_TAG_THRESHOLD: usize = 256 * 1024;
 const INITIAL_HEDGE_DELAY: Duration = Duration::from_millis(800);
 const CHUNK_HEDGE_DELAY: Duration = Duration::from_millis(1500);
 const CHUNK_RETRY_BASE_DELAY: Duration = Duration::from_millis(150);
@@ -19,8 +22,34 @@ const CHUNK_MAX_ATTEMPTS: usize = 4;
 const DNS_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
 
+struct ArcAddrsIter {
+	addrs: Arc<[std::net::SocketAddr]>,
+	index: usize,
+}
+
+impl ArcAddrsIter {
+	fn new(addrs: Arc<[std::net::SocketAddr]>) -> Self {
+		Self { addrs, index: 0 }
+	}
+}
+
+impl Iterator for ArcAddrsIter {
+	type Item = std::net::SocketAddr;
+
+	fn next(&mut self) -> Option<Self::Item> {
+		let addr = *self.addrs.get(self.index)?;
+		self.index += 1;
+		Some(addr)
+	}
+
+	fn size_hint(&self) -> (usize, Option<usize>) {
+		let rem = self.addrs.len().saturating_sub(self.index);
+		(rem, Some(rem))
+	}
+}
+
 pub struct RttRankedResolver {
-	cache: moka::future::Cache<String, Arc<Vec<std::net::SocketAddr>>>,
+	cache: moka::future::Cache<String, Arc<[std::net::SocketAddr]>>,
 }
 
 impl RttRankedResolver {
@@ -76,26 +105,30 @@ async fn rank_addrs_by_rtt(
 impl reqwest::dns::Resolve for RttRankedResolver {
 	fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
 		let cache = self.cache.clone();
-		let host = name.as_str().to_string();
 		Box::pin(async move {
+			let host = name.as_str();
+			if let Some(addrs) = cache.get(host).await {
+				let iter: reqwest::dns::Addrs = Box::new(ArcAddrsIter::new(addrs));
+				return Ok(iter);
+			}
+
 			let addrs = cache
-				.try_get_with(host.clone(), async {
+				.try_get_with(host.to_string(), async {
 					let mut seen = std::collections::HashSet::new();
-					let resolved: Vec<std::net::SocketAddr> =
-						tokio::net::lookup_host((host.as_str(), 443))
-							.await?
-							.filter(|addr| seen.insert(addr.ip()))
-							.collect();
+					let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 443))
+						.await?
+						.filter(|addr| seen.insert(addr.ip()))
+						.collect();
 					let ranked = rank_addrs_by_rtt(resolved, 443, DNS_PROBE_TIMEOUT).await;
 					tracing::debug!(host = %host, addrs = ?ranked, "ranked DNS addresses by RTT");
-					Ok::<_, std::io::Error>(Arc::new(ranked))
+					Ok::<_, std::io::Error>(Arc::<[std::net::SocketAddr]>::from(ranked))
 				})
 				.await
 				.map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
 					Box::new(std::io::Error::other(err.to_string()))
 				})?;
 
-			let iter: reqwest::dns::Addrs = Box::new((*addrs).clone().into_iter());
+			let iter: reqwest::dns::Addrs = Box::new(ArcAddrsIter::new(addrs));
 			Ok(iter)
 		})
 	}
@@ -192,20 +225,32 @@ pub fn parse_content_range(header: &str) -> Option<ContentRange> {
 	Some(ContentRange::Bytes { start, end, total })
 }
 
+fn chunk_ranges_iter(start: u64, end: u64, chunk_size: u64) -> impl Iterator<Item = (u64, u64)> {
+	let mut pos = start;
+	let mut done = start > end || chunk_size == 0;
+	std::iter::from_fn(move || {
+		if done || pos > end {
+			done = true;
+			return None;
+		}
+		let chunk_end = pos.saturating_add(chunk_size - 1).min(end);
+		let range = (pos, chunk_end);
+		if chunk_end == u64::MAX || chunk_end >= end {
+			done = true;
+		} else {
+			pos = chunk_end + 1;
+		}
+		Some(range)
+	})
+}
+
 pub fn build_chunk_ranges(start: u64, end: u64, chunk_size: u64) -> Vec<(u64, u64)> {
 	if start > end || chunk_size == 0 {
 		return Vec::new();
 	}
-	let mut ranges = Vec::new();
-	let mut pos = start;
-	while pos <= end {
-		let chunk_end = pos.saturating_add(chunk_size - 1).min(end);
-		ranges.push((pos, chunk_end));
-		if chunk_end == u64::MAX {
-			break;
-		}
-		pos = chunk_end + 1;
-	}
+	let count = (end - start) / chunk_size + 1;
+	let mut ranges = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+	ranges.extend(chunk_ranges_iter(start, end, chunk_size));
 	ranges
 }
 
@@ -250,16 +295,45 @@ pub struct UpstreamResponse {
 	pub total_size: Option<u64>,
 }
 
+fn format_range_header(start: u64, end: u64) -> Option<reqwest::header::HeaderValue> {
+	let mut buf = [0u8; 64];
+	let mut cursor = std::io::Cursor::new(&mut buf[..]);
+	write!(cursor, "bytes={start}-{end}").ok()?;
+	let len = cursor.position() as usize;
+	reqwest::header::HeaderValue::from_bytes(&buf[..len]).ok()
+}
+
 pub async fn fetch_upstream_once(
 	client: &reqwest::Client,
 	url: &str,
 	range: Option<(u64, u64)>,
 	timeout: Duration,
 ) -> Result<UpstreamResponse, ChunkError> {
+	fetch_upstream_once_inner(client, url, range, timeout, true).await
+}
+
+pub(crate) async fn fetch_upstream_once_bytes(
+	client: &reqwest::Client,
+	url: &str,
+	range: Option<(u64, u64)>,
+	timeout: Duration,
+) -> Result<UpstreamResponse, ChunkError> {
+	fetch_upstream_once_inner(client, url, range, timeout, false).await
+}
+
+async fn fetch_upstream_once_inner(
+	client: &reqwest::Client,
+	url: &str,
+	range: Option<(u64, u64)>,
+	timeout: Duration,
+	capture_content_type: bool,
+) -> Result<UpstreamResponse, ChunkError> {
 	let fut = async {
 		let mut req = client.get(url);
-		if let Some((start, end)) = range {
-			req = req.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
+		if let Some((start, end)) = range
+			&& let Some(val) = format_range_header(start, end)
+		{
+			req = req.header(reqwest::header::RANGE, val);
 		}
 
 		let res = req
@@ -285,11 +359,14 @@ pub async fn fetch_upstream_once(
 			return Err(ChunkError::UpstreamStatus(status));
 		}
 
-		let content_type = res
-			.headers()
-			.get(reqwest::header::CONTENT_TYPE)
-			.and_then(|v| v.to_str().ok())
-			.map(str::to_string);
+		let content_type = if capture_content_type {
+			res.headers()
+				.get(reqwest::header::CONTENT_TYPE)
+				.and_then(|v| v.to_str().ok())
+				.map(str::to_string)
+		} else {
+			None
+		};
 
 		let content_range = res
 			.headers()
@@ -395,6 +472,25 @@ pub async fn fetch_upstream_hedged(
 	range: Option<(u64, u64)>,
 	config: ChunkFetchConfig,
 ) -> Result<UpstreamResponse, ChunkError> {
+	fetch_upstream_hedged_inner(client, urls, range, config, true).await
+}
+
+pub(crate) async fn fetch_upstream_hedged_bytes(
+	client: &reqwest::Client,
+	urls: &[String],
+	range: Option<(u64, u64)>,
+	config: ChunkFetchConfig,
+) -> Result<UpstreamResponse, ChunkError> {
+	fetch_upstream_hedged_inner(client, urls, range, config, false).await
+}
+
+async fn fetch_upstream_hedged_inner(
+	client: &reqwest::Client,
+	urls: &[String],
+	range: Option<(u64, u64)>,
+	config: ChunkFetchConfig,
+	capture_content_type: bool,
+) -> Result<UpstreamResponse, ChunkError> {
 	if urls.is_empty() {
 		return Err(ChunkError::Network("no upstream URLs".to_string()));
 	}
@@ -404,14 +500,26 @@ pub async fn fetch_upstream_hedged(
 		let primary_url = &urls[attempt % urls.len()];
 		let hedge_url = &urls[(attempt + 1) % urls.len()];
 
-		let primary = fetch_upstream_once(client, primary_url, range, config.attempt_timeout);
+		let primary = fetch_upstream_once_inner(
+			client,
+			primary_url,
+			range,
+			config.attempt_timeout,
+			capture_content_type,
+		);
 		tokio::pin!(primary);
 
 		let res = tokio::select! {
 			r = &mut primary => r,
 			_ = tokio::time::sleep(config.hedge_delay) => {
 				tracing::debug!(attempt, ?range, "hedging slow upstream fetch");
-				let hedge = fetch_upstream_once(client, hedge_url, range, config.attempt_timeout);
+				let hedge = fetch_upstream_once_inner(
+					client,
+					hedge_url,
+					range,
+					config.attempt_timeout,
+					capture_content_type,
+				);
 				tokio::pin!(hedge);
 				tokio::select! {
 					r = &mut primary => {
@@ -491,6 +599,30 @@ pub async fn resolve_bts_stream(
 						return Err(err);
 					}
 				};
+			if !probe.partial {
+				let total_len = probe.bytes.len() as u64;
+				let Some((start, end)) =
+					resolve_byte_range(ByteRangeRequest::Suffix(len), total_len)
+				else {
+					return Err(ChunkError::RangeNotSatisfiable(Some(total_len)));
+				};
+				let content_type = probe
+					.content_type
+					.or(fallback_mime)
+					.unwrap_or_else(|| "audio/flac".to_string());
+				let slice = probe.bytes.slice((start as usize)..=(end as usize));
+				let content_length = slice.len() as u64;
+				return Ok(ResolvedBtsStream {
+					content_type,
+					total_size: total_len,
+					range_start: start,
+					range_end: end,
+					content_length,
+					is_partial: true,
+					accept_ranges: true,
+					stream: Box::pin(stream::once(std::future::ready(Ok(slice)))),
+				});
+			}
 			let Some(total) = probe.total_size else {
 				return Err(ChunkError::InvalidUpstream("missing total size"));
 			};
@@ -549,35 +681,66 @@ pub async fn resolve_bts_stream(
 				stream: Box::pin(stream::once(std::future::ready(Ok(slice)))),
 			});
 		}
-		let (pieces, content_length, accept_ranges) = match (active_metadata, tag_format) {
-			(Some(meta), Some(AudioFormat::Flac)) => {
-				let (head, tail, _) = split_flac_metadata(first_chunk.bytes, meta);
-				let len = head.len() as u64 + tail.as_ref().map_or(0, |t| t.len() as u64);
-				let pieces = match tail {
-					Some(tail) => vec![head, tail],
-					None => vec![head],
-				};
-				(pieces, len, false)
-			}
-			(Some(meta), Some(AudioFormat::Mp4))
-				if (first_chunk.bytes.len() as u64) <= MAX_IN_MEMORY_MP4_TAG_BYTES =>
-			{
-				let (bytes, accept_ranges) = match mp4::tag_vec(Vec::from(first_chunk.bytes), meta)
-				{
-					Ok(tagged) => (Bytes::from(tagged), false),
-					Err((raw, err)) => {
-						tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
-						(Bytes::from(raw), true)
+		let (pieces, content_length, accept_ranges): ([Option<Bytes>; 2], u64, bool) =
+			match (active_metadata, tag_format) {
+				(Some(meta), Some(AudioFormat::Flac)) => {
+					let (head, tail, _) = split_flac_metadata(first_chunk.bytes, meta);
+					let len = head.len() as u64 + tail.as_ref().map_or(0, |t| t.len() as u64);
+					([Some(head), tail], len, false)
+				}
+				(Some(meta), Some(AudioFormat::Mp4)) => {
+					if let Mp4PrefixLayout::MoovReady { moov_end } =
+						mp4::inspect_mp4_prefix(&first_chunk.bytes)
+						&& (moov_end as u64) <= MAX_IN_MEMORY_MP4_TAG_BYTES
+						&& mp4::has_top_level_mdat_after(&first_chunk.bytes, moov_end) == Ok(true)
+					{
+						match tag_mp4_prefix_bytes(first_chunk.bytes, moov_end, meta).await? {
+							Ok((head, tail, _)) => {
+								let len =
+									head.len() as u64 + tail.as_ref().map_or(0, |t| t.len() as u64);
+								([Some(head), tail], len, false)
+							}
+							Err((raw, err)) => {
+								tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
+								let len = raw.len() as u64;
+								([Some(raw), None], len, true)
+							}
+						}
+					} else if (first_chunk.bytes.len() as u64) <= MAX_IN_MEMORY_MP4_TAG_BYTES {
+						let raw = first_chunk.bytes;
+						let extra_hint = mp4::estimated_tag_overhead(meta);
+						let mut buf = Vec::with_capacity(raw.len().saturating_add(extra_hint));
+						buf.extend_from_slice(&raw);
+						drop(raw);
+						let userdata = mp4::build_mp4_userdata(meta);
+						let (bytes, accept_ranges) = match tokio::task::spawn_blocking(move || {
+							mp4::tag_vec_with_userdata(buf, &userdata, extra_hint)
+						})
+						.await
+						{
+							Ok(Ok(tagged)) => (Bytes::from(tagged), false),
+							Ok(Err((raw_buf, err))) => {
+								tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
+								(Bytes::from(raw_buf), true)
+							}
+							Err(err) => {
+								return Err(ChunkError::Network(format!(
+									"MP4 tagging task failed: {err}"
+								)));
+							}
+						};
+						let len = bytes.len() as u64;
+						([Some(bytes), None], len, accept_ranges)
+					} else {
+						let len = first_chunk.bytes.len() as u64;
+						([Some(first_chunk.bytes), None], len, true)
 					}
-				};
-				let len = bytes.len() as u64;
-				(vec![bytes], len, accept_ranges)
-			}
-			_ => {
-				let len = first_chunk.bytes.len() as u64;
-				(vec![first_chunk.bytes], len, true)
-			}
-		};
+				}
+				_ => {
+					let len = first_chunk.bytes.len() as u64;
+					([Some(first_chunk.bytes), None], len, true)
+				}
+			};
 		return Ok(ResolvedBtsStream {
 			content_type,
 			total_size: content_length,
@@ -586,7 +749,7 @@ pub async fn resolve_bts_stream(
 			content_length,
 			is_partial: false,
 			accept_ranges,
-			stream: Box::pin(stream::iter(pieces.into_iter().map(Ok))),
+			stream: Box::pin(stream::iter(pieces.into_iter().flatten().map(Ok))),
 		});
 	}
 
@@ -636,45 +799,49 @@ pub async fn resolve_bts_stream(
 		first_chunk.bytes
 	};
 
-	let remaining_ranges = if first_end < range_end {
-		build_chunk_ranges(first_end + 1, range_end, STREAM_CHUNK_SIZE)
+	let has_remaining = first_end < range_end;
+	let remaining_iter = if has_remaining {
+		Some(chunk_ranges_iter(
+			first_end + 1,
+			range_end,
+			STREAM_CHUNK_SIZE,
+		))
 	} else {
-		Vec::new()
+		None
 	};
 
 	let urls = Arc::new(urls);
-	let mut remaining_stream = stream::iter(remaining_ranges)
-		.map(move |(start, end)| {
-			let client = client.clone();
-			let urls = Arc::clone(&urls);
-			async move {
-				fetch_upstream_hedged(&client, &urls, Some((start, end)), config)
-					.await
-					.map(|chunk| chunk.bytes)
-					.inspect_err(|err| {
-						tracing::error!(start, end, error = %err, "Failed to fetch audio chunk");
-					})
-			}
-		})
-		.buffered(STREAM_CONCURRENCY);
+	let remaining_stream: MediaByteStream = Box::pin(
+		stream::iter(remaining_iter.into_iter().flatten())
+			.map(move |(start, end)| {
+				let client = client.clone();
+				let urls = Arc::clone(&urls);
+				async move {
+					fetch_upstream_hedged_bytes(&client, &urls, Some((start, end)), config)
+						.await
+						.map(|chunk| chunk.bytes)
+						.inspect_err(|err| {
+							tracing::error!(start, end, error = %err, "Failed to fetch audio chunk");
+						})
+				}
+			})
+			.buffered(STREAM_CONCURRENCY),
+	);
+
+	let base_length = range_end.saturating_sub(range_start).saturating_add(1);
 
 	if let Some(meta) = active_metadata
 		&& tag_format == Some(AudioFormat::Mp4)
-		&& total_size <= MAX_IN_MEMORY_MP4_TAG_BYTES
 	{
-		let mut buf = Vec::with_capacity(total_size as usize);
-		buf.extend_from_slice(&raw_first_bytes);
-		while let Some(chunk) = remaining_stream.next().await {
-			buf.extend_from_slice(&chunk?);
-		}
-		let (bytes, accept_ranges) = match mp4::tag_vec(buf, meta) {
-			Ok(tagged) => (Bytes::from(tagged), false),
-			Err((raw, err)) => {
-				tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
-				(Bytes::from(raw), true)
-			}
-		};
-		let content_length = bytes.len() as u64;
+		let (stream, content_length, accept_ranges) = resolve_partial_bts_mp4_stream(
+			raw_first_bytes,
+			remaining_stream,
+			!has_remaining,
+			total_size,
+			base_length,
+			meta,
+		)
+		.await?;
 		return Ok(ResolvedBtsStream {
 			content_type,
 			total_size,
@@ -683,24 +850,21 @@ pub async fn resolve_bts_stream(
 			content_length,
 			is_partial,
 			accept_ranges,
-			stream: Box::pin(stream::once(std::future::ready(Ok(bytes)))),
+			stream,
 		});
 	}
 
-	let (first_pieces, metadata_delta, accept_ranges) = match (active_metadata, tag_format) {
-		(Some(meta), Some(AudioFormat::Flac)) => {
-			let (head, tail, delta) = split_flac_metadata(raw_first_bytes, meta);
-			let pieces = match tail {
-				Some(tail) => vec![head, tail],
-				None => vec![head],
-			};
-			(pieces, delta, false)
-		}
-		_ => (vec![raw_first_bytes], 0, true),
-	};
+	let (first_pieces, metadata_delta, accept_ranges): ([Option<Bytes>; 2], i64, bool) =
+		match (active_metadata, tag_format) {
+			(Some(meta), Some(AudioFormat::Flac)) => {
+				let (head, tail, delta) = split_flac_metadata(raw_first_bytes, meta);
+				([Some(head), tail], delta, false)
+			}
+			_ => ([Some(raw_first_bytes), None], 0, true),
+		};
 
-	let combined_stream = stream::iter(first_pieces.into_iter().map(Ok)).chain(remaining_stream);
-	let base_length = range_end.saturating_sub(range_start).saturating_add(1);
+	let combined_stream =
+		stream::iter(first_pieces.into_iter().flatten().map(Ok)).chain(remaining_stream);
 	let content_length = base_length.saturating_add_signed(metadata_delta);
 
 	Ok(ResolvedBtsStream {
@@ -713,6 +877,215 @@ pub async fn resolve_bts_stream(
 		accept_ranges,
 		stream: Box::pin(combined_stream),
 	})
+}
+
+async fn tag_mp4_prefix_bytes(
+	chunk: Bytes,
+	moov_end: usize,
+	meta: &TrackMetadata,
+) -> Result<Result<(Bytes, Option<Bytes>, i64), (Bytes, String)>, ChunkError> {
+	if moov_end > INLINE_MP4_PREFIX_TAG_THRESHOLD {
+		let prefix = chunk.slice(..moov_end);
+		let userdata = mp4::build_mp4_userdata(meta);
+		let extra_hint = mp4::estimated_tag_overhead(meta);
+		match tokio::task::spawn_blocking(move || {
+			mp4::tag_moov_prefix_with_userdata(&prefix, &userdata, extra_hint)
+		})
+		.await
+		{
+			Ok(Ok(tagged)) => {
+				let delta = tagged.len() as i64 - moov_end as i64;
+				let tail = (moov_end < chunk.len()).then(|| chunk.slice(moov_end..));
+				Ok(Ok((Bytes::from(tagged), tail, delta)))
+			}
+			Ok(Err(err)) => Ok(Err((chunk, err.to_string()))),
+			Err(err) => Err(ChunkError::Network(format!(
+				"MP4 tagging task failed: {err}"
+			))),
+		}
+	} else {
+		Ok(mp4::split_mp4_prefix(chunk, moov_end, meta)
+			.map_err(|(raw, err)| (raw, err.to_string())))
+	}
+}
+
+async fn resolve_partial_bts_mp4_stream(
+	raw_first_bytes: Bytes,
+	mut remaining_stream: MediaByteStream,
+	complete_in_first: bool,
+	total_size: u64,
+	base_length: u64,
+	meta: &TrackMetadata,
+) -> Result<(MediaByteStream, u64, bool), ChunkError> {
+	let initial_layout = mp4::inspect_mp4_prefix(&raw_first_bytes);
+	if let Mp4PrefixLayout::MoovReady { moov_end } = initial_layout
+		&& (moov_end as u64) <= MAX_IN_MEMORY_MP4_TAG_BYTES
+		&& (!complete_in_first
+			|| mp4::has_top_level_mdat_after(&raw_first_bytes, moov_end) == Ok(true))
+	{
+		return match tag_mp4_prefix_bytes(raw_first_bytes, moov_end, meta).await? {
+			Ok((head, tail, delta)) => {
+				let pieces = [Some(head), tail];
+				let combined =
+					stream::iter(pieces.into_iter().flatten().map(Ok)).chain(remaining_stream);
+				Ok((
+					Box::pin(combined),
+					base_length.saturating_add_signed(delta),
+					false,
+				))
+			}
+			Err((raw, err)) => {
+				tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
+				let combined = stream::once(std::future::ready(Ok(raw))).chain(remaining_stream);
+				Ok((Box::pin(combined), base_length, true))
+			}
+		};
+	}
+
+	if matches!(initial_layout, Mp4PrefixLayout::Unsupported) {
+		let combined =
+			stream::once(std::future::ready(Ok(raw_first_bytes))).chain(remaining_stream);
+		return Ok((Box::pin(combined), base_length, true));
+	}
+
+	if matches!(initial_layout, Mp4PrefixLayout::MdatBeforeMoov) {
+		if total_size > MAX_IN_MEMORY_MP4_TAG_BYTES {
+			let combined =
+				stream::once(std::future::ready(Ok(raw_first_bytes))).chain(remaining_stream);
+			return Ok((Box::pin(combined), base_length, true));
+		}
+		let extra_hint = mp4::estimated_tag_overhead(meta);
+		let mut buf = Vec::with_capacity((total_size as usize).saturating_add(extra_hint));
+		buf.extend_from_slice(&raw_first_bytes);
+		drop(raw_first_bytes);
+		while let Some(chunk) = remaining_stream.next().await {
+			buf.extend_from_slice(&chunk?);
+		}
+		let userdata = mp4::build_mp4_userdata(meta);
+		let (bytes, accept_ranges) = match tokio::task::spawn_blocking(move || {
+			mp4::tag_vec_with_userdata(buf, &userdata, extra_hint)
+		})
+		.await
+		{
+			Ok(Ok(tagged)) => (Bytes::from(tagged), false),
+			Ok(Err((raw, err))) => {
+				tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
+				(Bytes::from(raw), true)
+			}
+			Err(err) => {
+				return Err(ChunkError::Network(format!(
+					"MP4 tagging task failed: {err}"
+				)));
+			}
+		};
+		let content_length = bytes.len() as u64;
+		return Ok((
+			Box::pin(stream::once(std::future::ready(Ok(bytes)))),
+			content_length,
+			accept_ranges,
+		));
+	}
+
+	// Mp4PrefixLayout::NeedMoreBytes: accumulate only until `moov` finishes (or fallback).
+	let mut buffered_len = raw_first_bytes.len();
+	let mut chunks = vec![raw_first_bytes];
+	let mut layout = initial_layout;
+
+	while let Some(chunk) = remaining_stream.next().await {
+		let chunk = chunk?;
+		buffered_len = buffered_len.saturating_add(chunk.len());
+		chunks.push(chunk);
+
+		if matches!(layout, Mp4PrefixLayout::NeedMoreBytes) {
+			layout = mp4::inspect_chunks_mp4_prefix(&chunks, buffered_len);
+			if let Mp4PrefixLayout::MoovReady { moov_end } = layout
+				&& (moov_end as u64) <= MAX_IN_MEMORY_MP4_TAG_BYTES
+			{
+				let (prefix, tail_chunks) = mp4::split_chunks_at(chunks, moov_end);
+				let userdata = mp4::build_mp4_userdata(meta);
+				let extra_hint = mp4::estimated_tag_overhead(meta);
+				let tagged = if moov_end > INLINE_MP4_PREFIX_TAG_THRESHOLD {
+					match tokio::task::spawn_blocking(move || {
+						mp4::tag_moov_prefix_with_userdata(&prefix, &userdata, extra_hint)
+							.map_err(|err| (prefix, err.to_string()))
+					})
+					.await
+					{
+						Ok(res) => res,
+						Err(err) => {
+							return Err(ChunkError::Network(format!(
+								"MP4 tagging task failed: {err}"
+							)));
+						}
+					}
+				} else {
+					mp4::tag_moov_prefix_with_userdata(&prefix, &userdata, extra_hint)
+						.map_err(|err| (prefix, err.to_string()))
+				};
+				return match tagged {
+					Ok(head) => {
+						let delta = head.len() as i64 - moov_end as i64;
+						let combined = stream::once(std::future::ready(Ok(Bytes::from(head))))
+							.chain(stream::iter(tail_chunks.into_iter().map(Ok)))
+							.chain(remaining_stream);
+						Ok((
+							Box::pin(combined),
+							base_length.saturating_add_signed(delta),
+							false,
+						))
+					}
+					Err((raw_prefix, err)) => {
+						tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
+						let combined =
+							stream::once(std::future::ready(Ok(Bytes::from(raw_prefix))))
+								.chain(stream::iter(tail_chunks.into_iter().map(Ok)))
+								.chain(remaining_stream);
+						Ok((Box::pin(combined), base_length, true))
+					}
+				};
+			} else if matches!(layout, Mp4PrefixLayout::Unsupported)
+				|| (matches!(layout, Mp4PrefixLayout::MdatBeforeMoov)
+					&& total_size > MAX_IN_MEMORY_MP4_TAG_BYTES)
+			{
+				let combined = stream::iter(chunks.into_iter().map(Ok)).chain(remaining_stream);
+				return Ok((Box::pin(combined), base_length, true));
+			}
+		}
+
+		if buffered_len as u64 > MAX_IN_MEMORY_MP4_TAG_BYTES {
+			let combined = stream::iter(chunks.into_iter().map(Ok)).chain(remaining_stream);
+			return Ok((Box::pin(combined), base_length, true));
+		}
+	}
+
+	let extra_hint = mp4::estimated_tag_overhead(meta);
+	let mut buf = Vec::with_capacity(buffered_len.saturating_add(extra_hint));
+	for chunk in chunks {
+		buf.extend_from_slice(&chunk);
+	}
+	let userdata = mp4::build_mp4_userdata(meta);
+	let (bytes, accept_ranges) = match tokio::task::spawn_blocking(move || {
+		mp4::tag_vec_with_userdata(buf, &userdata, extra_hint)
+	})
+	.await
+	{
+		Ok(Ok(tagged)) => (Bytes::from(tagged), false),
+		Ok(Err((raw, err))) => {
+			tracing::warn!(error = %err, "Failed to tag M4A download; serving untagged");
+			(Bytes::from(raw), true)
+		}
+		Err(err) => {
+			return Err(ChunkError::Network(format!(
+				"MP4 tagging task failed: {err}"
+			)));
+		}
+	};
+	let content_length = bytes.len() as u64;
+	Ok((
+		Box::pin(stream::once(std::future::ready(Ok(bytes)))),
+		content_length,
+		accept_ranges,
+	))
 }
 
 #[cfg(test)]
@@ -800,5 +1173,220 @@ mod tests {
 			.await
 			.is_err()
 		);
+	}
+
+	#[test]
+	fn test_arc_addrs_iter_and_format_range_header() {
+		let a: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+		let b: std::net::SocketAddr = "127.0.0.2:443".parse().unwrap();
+		let mut iter = ArcAddrsIter::new(Arc::from([a, b]));
+		assert_eq!(iter.size_hint(), (2, Some(2)));
+		assert_eq!(iter.next(), Some(a));
+		assert_eq!(iter.size_hint(), (1, Some(1)));
+		assert_eq!(iter.next(), Some(b));
+		assert_eq!(iter.size_hint(), (0, Some(0)));
+		assert_eq!(iter.next(), None);
+
+		assert_eq!(
+			format_range_header(0, 524_287).unwrap().to_str().unwrap(),
+			"bytes=0-524287"
+		);
+		assert_eq!(
+			format_range_header(0, u64::MAX).unwrap().to_str().unwrap(),
+			format!("bytes=0-{}", u64::MAX)
+		);
+	}
+
+	#[tokio::test]
+	async fn test_resolve_bts_stream_suffix_reuses_non_partial_response() {
+		use futures_util::stream::TryStreamExt;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+		let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+		let hits = Arc::new(AtomicUsize::new(0));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+
+		let server_hits = Arc::clone(&hits);
+		let server = tokio::spawn(async move {
+			if let Ok((mut socket, _)) = listener.accept().await {
+				server_hits.fetch_add(1, Ordering::SeqCst);
+				let mut req_buf = [0u8; 1024];
+				let _ = socket.read(&mut req_buf).await;
+				let header = format!(
+					"HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					payload.len()
+				);
+				let _ = socket.write_all(header.as_bytes()).await;
+				let _ = socket.write_all(payload).await;
+			}
+		});
+
+		let url = format!("http://{addr}/track.flac");
+		let resolved = resolve_bts_stream(
+			reqwest::Client::builder().http1_only().build().unwrap(),
+			vec![url],
+			None,
+			Some(ByteRangeRequest::Suffix(10)),
+			None,
+			ChunkFetchConfig::DEFAULT,
+		)
+		.await
+		.unwrap();
+
+		assert!(resolved.is_partial);
+		assert_eq!(resolved.content_length, 10);
+		assert_eq!(resolved.total_size, payload.len() as u64);
+		let body: Vec<u8> = resolved
+			.stream
+			.try_collect::<Vec<_>>()
+			.await
+			.unwrap()
+			.concat();
+		assert_eq!(body, &payload[payload.len() - 10..]);
+		assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+		let _ = server.await;
+	}
+
+	#[tokio::test]
+	async fn test_resolve_bts_stream_fast_start_mp4_streams_without_full_buffering() {
+		use futures_util::stream::TryStreamExt;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+		fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+			let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+			out.extend_from_slice(fourcc);
+			out.extend_from_slice(payload);
+			out
+		}
+		fn full_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+			let mut payload = vec![0u8; 4];
+			payload.extend_from_slice(body);
+			mp4_box(fourcc, &payload)
+		}
+
+		let ftyp = mp4_box(b"ftyp", b"M4A \0\0\0\0M4A mp42isom");
+		let mut mvhd_body = vec![0u8; 96];
+		mvhd_body[8..12].copy_from_slice(&44_100u32.to_be_bytes());
+		mvhd_body[12..16].copy_from_slice(&44_100u32.to_be_bytes());
+		let mvhd = full_box(b"mvhd", &mvhd_body);
+		let mut mdhd_body = vec![0u8; 20];
+		mdhd_body[8..12].copy_from_slice(&44_100u32.to_be_bytes());
+		mdhd_body[12..16].copy_from_slice(&44_100u32.to_be_bytes());
+		let mdhd = full_box(b"mdhd", &mdhd_body);
+		let mut hdlr_body = vec![0u8; 21];
+		hdlr_body[4..8].copy_from_slice(b"soun");
+		let hdlr = full_box(b"hdlr", &hdlr_body);
+		let stsd = full_box(b"stsd", &[0u8; 4]);
+		let stts = full_box(b"stts", &[0u8; 4]);
+		let stsc = full_box(b"stsc", &[0u8; 4]);
+		let stsz = full_box(b"stsz", &[0u8; 8]);
+		let placeholder_stco =
+			full_box(b"stco", &[&1u32.to_be_bytes()[..], &[0u8; 4][..]].concat());
+		let mut tkhd_body = vec![0u8; 80];
+		tkhd_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+		let tkhd = full_box(b"tkhd", &tkhd_body);
+
+		let build_moov = |stco: Vec<u8>| {
+			let stbl = mp4_box(
+				b"stbl",
+				&[stsd.clone(), stts.clone(), stsc.clone(), stsz.clone(), stco].concat(),
+			);
+			let minf = mp4_box(b"minf", &stbl);
+			let mdia = mp4_box(b"mdia", &[mdhd.clone(), hdlr.clone(), minf].concat());
+			let trak = mp4_box(b"trak", &[tkhd.clone(), mdia].concat());
+			mp4_box(b"moov", &[mvhd.clone(), trak].concat())
+		};
+		let moov_placeholder = build_moov(placeholder_stco);
+		let mdat_data_offset = (ftyp.len() + moov_placeholder.len() + 8) as u32;
+		let real_stco = full_box(
+			b"stco",
+			&[&1u32.to_be_bytes()[..], &mdat_data_offset.to_be_bytes()[..]].concat(),
+		);
+		let moov = build_moov(real_stco);
+		let mdat_payload = vec![0x5Au8; (INITIAL_CHUNK_SIZE as usize) + 64 * 1024];
+		let mdat = mp4_box(b"mdat", &mdat_payload);
+		let full_file = Arc::new([ftyp, moov, mdat].concat());
+
+		let hits = Arc::new(AtomicUsize::new(0));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+
+		let server_file = Arc::clone(&full_file);
+		let server_hits = Arc::clone(&hits);
+		let server = tokio::spawn(async move {
+			for _ in 0..2 {
+				let Ok((mut socket, _)) = listener.accept().await else {
+					break;
+				};
+				let file = Arc::clone(&server_file);
+				let hits = Arc::clone(&server_hits);
+				tokio::spawn(async move {
+					hits.fetch_add(1, Ordering::SeqCst);
+					let mut req_buf = [0u8; 2048];
+					let n = socket.read(&mut req_buf).await.unwrap_or(0);
+					let req_str = String::from_utf8_lossy(&req_buf[..n]);
+					let range_line = req_str
+						.lines()
+						.find(|l| l.to_ascii_lowercase().starts_with("range:"))
+						.unwrap_or("");
+					let spec = range_line
+						.split_once("bytes=")
+						.map(|(_, s)| s.trim())
+						.unwrap_or("0-0");
+					let (s, e) = spec.split_once('-').unwrap();
+					let start: usize = s.parse().unwrap();
+					let end: usize = e.parse::<usize>().unwrap().min(file.len() - 1);
+					let slice = &file[start..=end];
+					let header = format!(
+						"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+						file.len(),
+						slice.len()
+					);
+					let _ = socket.write_all(header.as_bytes()).await;
+					let _ = socket.write_all(slice).await;
+				});
+			}
+		});
+
+		let meta = TrackMetadata {
+			title: Some("Fast Start BTS M4A".to_string()),
+			artists: vec!["BTS Artist".to_string()],
+			..Default::default()
+		};
+
+		let url = format!("http://{addr}/track.m4a");
+		let resolved = resolve_bts_stream(
+			reqwest::Client::builder().http1_only().build().unwrap(),
+			vec![url],
+			Some("audio/mp4".to_string()),
+			None,
+			Some(&meta),
+			ChunkFetchConfig::DEFAULT,
+		)
+		.await
+		.unwrap();
+
+		// Only the initial chunk should have been fetched before returning the stream!
+		assert_eq!(hits.load(Ordering::SeqCst), 1);
+		assert!(!resolved.accept_ranges);
+
+		let expected_len = resolved.content_length;
+		let body: Vec<u8> = resolved
+			.stream
+			.try_collect::<Vec<_>>()
+			.await
+			.unwrap()
+			.concat();
+		assert_eq!(body.len() as u64, expected_len);
+		assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+		let expected = mp4::tag_bytes(Bytes::from(full_file.as_ref().clone()), &meta).unwrap();
+		assert_eq!(body, expected.as_ref());
+
+		let _ = server.await;
 	}
 }
