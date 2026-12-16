@@ -1,3 +1,5 @@
 .env
 /target
 .direnv
+.git.backup/
+tidal-api-oas.json

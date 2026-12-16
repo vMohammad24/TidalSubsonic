@@ -7,6 +7,7 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
+ENV SQLX_OFFLINE=true
 COPY --from=planner /app/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -23,8 +24,6 @@ RUN apk add --no-cache ca-certificates \
 WORKDIR /app
 
 COPY --from=builder /app/tss /app/tss
-COPY --from=builder /app/migrations /app/migrations
-COPY --from=builder /app/templates /app/templates
 
 ENV HOME=/tmp
 USER appuser
