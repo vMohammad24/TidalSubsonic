@@ -13,7 +13,7 @@ use serde::ser::{
 use crate::api::error::AppError;
 use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{SubsonicResponse, SubsonicResponseWrapper};
-use crate::util::http_client::MergedQueryString;
+use crate::util::http_client::with_merged_query_string;
 
 const DEFAULT_JSONP_CALLBACK: &str = "subsonicCallback";
 const MAX_JSONP_CALLBACK_LEN: usize = 128;
@@ -866,15 +866,10 @@ impl Responder for SubsonicResponder {
 	type Body = BoxBody;
 
 	fn respond_to(self, req: &HttpRequest) -> HttpResponse<Self::Body> {
-		let extensions = req.extensions();
-		let format: &str = if let Some(ctx) = extensions.get::<SubsonicContext>() {
-			normalize_format(Some(ctx.format.as_str()))
+		let format: &'static str = if let Some(ctx) = req.extensions().get::<SubsonicContext>() {
+			normalize_format(Some(ctx.format))
 		} else {
-			let query = extensions
-				.get::<MergedQueryString>()
-				.map(|m| m.0.as_str())
-				.unwrap_or_else(|| req.query_string());
-			extract_last_format(query)
+			with_merged_query_string(req, extract_last_format)
 		};
 
 		let estimated_cap = estimate_response_capacity(&self.0.response);
@@ -893,30 +888,32 @@ impl Responder for SubsonicResponder {
 		}
 
 		if format == "jsonp" {
-			let query = extensions
-				.get::<MergedQueryString>()
-				.map(|m| m.0.as_str())
-				.unwrap_or_else(|| req.query_string());
-			let Ok(callback) = extract_jsonp_callback(query) else {
-				return HttpResponse::BadRequest()
-					.content_type(ContentType::plaintext())
-					.body("Invalid JSONP callback parameter");
-			};
+			let jsonp_body = with_merged_query_string(req, |query| {
+				let Ok(callback) = extract_jsonp_callback(query) else {
+					return Err(HttpResponse::BadRequest()
+						.content_type(ContentType::plaintext())
+						.body("Invalid JSONP callback parameter"));
+				};
 
-			let mut buf = Vec::with_capacity(estimated_cap + callback.len() + 3);
-			buf.extend_from_slice(callback.as_bytes());
-			buf.push(b'(');
-			if let Err(e) = serialize_subsonic_json_into(&self.0, &mut buf) {
-				return HttpResponse::InternalServerError()
-					.content_type(ContentType::plaintext())
-					.body(format!("JSON Serialization Error: {}", e));
+				let mut buf = Vec::with_capacity(estimated_cap + callback.len() + 3);
+				buf.extend_from_slice(callback.as_bytes());
+				buf.push(b'(');
+				if let Err(e) = serialize_subsonic_json_into(&self.0, &mut buf) {
+					return Err(HttpResponse::InternalServerError()
+						.content_type(ContentType::plaintext())
+						.body(format!("JSON Serialization Error: {}", e)));
+				}
+				buf.extend_from_slice(b");");
+				Ok(buf)
+			});
+
+			match jsonp_body {
+				Ok(buf) => HttpResponse::Ok()
+					.content_type("application/javascript")
+					.insert_header(("X-Content-Type-Options", "nosniff"))
+					.body(buf),
+				Err(err_resp) => err_resp,
 			}
-			buf.extend_from_slice(b");");
-
-			HttpResponse::Ok()
-				.content_type("application/javascript")
-				.insert_header(("X-Content-Type-Options", "nosniff"))
-				.body(buf)
 		} else {
 			let mut buf = Vec::with_capacity(estimated_cap);
 			if let Err(e) = serialize_subsonic_json_into(&self.0, &mut buf) {
@@ -935,6 +932,7 @@ impl Responder for SubsonicResponder {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::util::http_client::MergedQueryString;
 	use actix_web::body::to_bytes;
 	use actix_web::test;
 

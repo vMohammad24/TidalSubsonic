@@ -206,10 +206,6 @@ pub fn client_peer_key_buf(req: &HttpRequest) -> PeerKeyBuf {
 	}
 }
 
-pub fn client_peer_key(req: &HttpRequest) -> String {
-	client_peer_key_buf(req).as_str().to_owned()
-}
-
 fn parse_ip_address(value: &str) -> Option<IpAddr> {
 	value
 		.parse()
@@ -265,7 +261,7 @@ mod tests {
 			.peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080))
 			.insert_header(("X-Forwarded-For", "203.0.113.10"))
 			.to_http_request();
-		assert_eq!(client_peer_key(&request), "127.0.0.1");
+		assert_eq!(client_peer_key_buf(&request).as_str(), "127.0.0.1");
 	}
 
 	#[test]
@@ -277,7 +273,6 @@ mod tests {
 			.insert_header(("X-Forwarded-For", "203.0.113.10"))
 			.app_data(actix_web::web::Data::new(config))
 			.to_http_request();
-		assert_eq!(client_peer_key(&request), "203.0.113.10");
 		assert_eq!(client_peer_key_buf(&request).as_str(), "203.0.113.10");
 	}
 

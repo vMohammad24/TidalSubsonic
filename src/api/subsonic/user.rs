@@ -35,7 +35,7 @@ pub async fn get_user(
 
 	let mut resp = SubsonicResponseWrapper::ok();
 	resp.response.user = Some(User {
-		username: subsonic_ctx.into_inner().user,
+		username: subsonic_ctx.user.clone(),
 		admin_role: false,
 		settings_role: false,
 		download_role: true,
@@ -55,6 +55,7 @@ pub async fn get_user(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::api::subsonic::middleware::SubsonicContextInner;
 	use crate::api::subsonic::visibility::VisibilityPolicy;
 	use crate::tidal::api::TidalApi;
 	use crate::tidal::session::{Session, SessionOptions};
@@ -63,17 +64,17 @@ mod tests {
 	use actix_web::{FromRequest, HttpMessage, dev::Payload, test};
 	use std::sync::Arc;
 
-	fn test_context(username: &str, format: &str) -> SubsonicContext {
+	fn test_context(username: &str, format: &'static str) -> SubsonicContext {
 		let session = Arc::new(Session::new(SessionOptions::default(), None));
-		SubsonicContext {
+		SubsonicContext::new(SubsonicContextInner {
 			user: username.to_string(),
-			format: format.to_string(),
+			format,
 			tidal_api: TidalApi::new(session, false),
 			use_playlists: true,
 			use_favorites: true,
 			use_event_batch: false,
 			visibility: VisibilityPolicy::default(),
-		}
+		})
 	}
 
 	#[actix_web::test]

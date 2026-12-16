@@ -2,11 +2,15 @@ use crate::api::subsonic::models::SubsonicResponseWrapper;
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::DbManager;
 use crate::metrics::Metrics;
+use crate::tidal::favorites::{
+	FavoritesHandle, FavoritesReadGuard, get_favorites_handle, get_local_favorites_handle,
+	has_local_favorites, set_local_favorites_map,
+};
 use crate::tidal::{api::TidalApi, manager::TidalClientManager};
 use crate::util::constant_time_eq;
 use crate::util::crypto;
 use crate::util::http_client::MergedQueryString;
-use crate::util::rate_limit::{RateLimiter, client_peer_key};
+use crate::util::rate_limit::{RateLimiter, client_peer_key_buf};
 use actix_web::body::EitherBody;
 use actix_web::{
 	HttpMessage, Responder,
@@ -18,9 +22,9 @@ use futures_util::{StreamExt, future::LocalBoxFuture};
 use md5;
 use moka::sync::Cache;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::future::{Ready, ready};
-use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard};
+use std::ops::Deref;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tracing::Instrument;
 
@@ -125,23 +129,21 @@ impl BorrowedAuthParams<'_> {
 	}
 }
 
-pub(crate) type FavoritesMap = Arc<RwLock<HashMap<i64, crate::tidal::favorites::CompactDate>>>;
-
 pub(crate) struct StarredLookup {
-	favorites: Option<FavoritesMap>,
+	favorites: Option<FavoritesHandle>,
 }
 
 impl StarredLookup {
 	#[inline]
 	pub(crate) fn read(&self) -> StarredGuard<'_> {
 		StarredGuard {
-			guard: self.favorites.as_ref().and_then(|favs| favs.read().ok()),
+			guard: self.favorites.as_ref().and_then(FavoritesHandle::read),
 		}
 	}
 }
 
 pub(crate) struct StarredGuard<'a> {
-	guard: Option<RwLockReadGuard<'a, HashMap<i64, crate::tidal::favorites::CompactDate>>>,
+	guard: Option<FavoritesReadGuard<'a>>,
 }
 
 impl StarredGuard<'_> {
@@ -153,17 +155,13 @@ impl StarredGuard<'_> {
 
 	#[inline]
 	pub(crate) fn get(&self, item_id: i64) -> Option<&str> {
-		self.guard.as_ref().and_then(|map| {
-			map.get(&item_id)
-				.map(crate::tidal::favorites::CompactDate::as_str)
-		})
+		self.guard.as_ref().and_then(|guard| guard.get(item_id))
 	}
 }
 
-#[derive(Clone)]
-pub struct SubsonicContext {
+pub struct SubsonicContextInner {
 	pub user: String,
-	pub format: String,
+	pub format: &'static str,
 	pub tidal_api: TidalApi,
 	pub use_playlists: bool,
 	pub use_favorites: bool,
@@ -171,16 +169,30 @@ pub struct SubsonicContext {
 	pub visibility: crate::api::subsonic::visibility::VisibilityPolicy,
 }
 
+#[derive(Clone)]
+pub struct SubsonicContext(Arc<SubsonicContextInner>);
+
 impl SubsonicContext {
+	pub fn new(inner: SubsonicContextInner) -> Self {
+		Self(Arc::new(inner))
+	}
+
 	pub(crate) fn starred_lookup(&self) -> StarredLookup {
 		let favorites = if self.use_favorites {
-			crate::tidal::favorites::LOCAL_FAVORITE_CACHE.get(&self.user)
+			get_local_favorites_handle(&self.user)
 		} else {
-			self.tidal_api
-				.user_id()
-				.and_then(|uid| crate::tidal::favorites::FAVORITE_CACHE.get(&uid))
+			self.tidal_api.user_id().and_then(get_favorites_handle)
 		};
 		StarredLookup { favorites }
+	}
+}
+
+impl Deref for SubsonicContext {
+	type Target = SubsonicContextInner;
+
+	#[inline]
+	fn deref(&self) -> &Self::Target {
+		&self.0
 	}
 }
 
@@ -328,6 +340,7 @@ fn format_user_key_heap(peer_key: &str, username: &str) -> String {
 	s
 }
 
+#[cfg(test)]
 fn verify_credentials(
 	plain_password: &str,
 	p: Option<&str>,
@@ -342,40 +355,87 @@ fn verify_credentials(
 		if hex::decode_to_slice(token.as_bytes(), &mut provided_digest).is_err() {
 			return false;
 		}
-		let mut ctx = md5::Context::new();
-		ctx.consume(plain_password.as_bytes());
-		ctx.consume(salt.as_bytes());
-		let expected_digest = ctx.finalize();
-		return constant_time_eq(&expected_digest.0, &provided_digest);
+		return verify_token_digest(plain_password.as_bytes(), &provided_digest, salt);
 	}
 	if let Some(p_val) = p {
-		if let Some(hex_encoded) = p_val.strip_prefix("enc:") {
-			if !hex_encoded.len().is_multiple_of(2) {
-				return false;
-			}
-			let decoded_len = hex_encoded.len() / 2;
-			if decoded_len <= STACK_ENC_PASSWORD_CAP {
-				let mut stack_buf = [0u8; STACK_ENC_PASSWORD_CAP];
-				let out = &mut stack_buf[..decoded_len];
-				if hex::decode_to_slice(hex_encoded.as_bytes(), out).is_err() {
-					return false;
-				}
-				if std::str::from_utf8(out).is_err() {
-					return false;
-				}
-				return constant_time_eq(plain_password.as_bytes(), out);
-			}
-			let Ok(decoded_bytes) = hex::decode(hex_encoded) else {
-				return false;
-			};
-			if std::str::from_utf8(&decoded_bytes).is_err() {
-				return false;
-			}
-			return constant_time_eq(plain_password.as_bytes(), &decoded_bytes);
-		}
-		return constant_time_eq(plain_password.as_bytes(), p_val.as_bytes());
+		return verify_password_with_compare(p_val, |expected| {
+			Ok(constant_time_eq(plain_password.as_bytes(), expected))
+		})
+		.unwrap_or(false);
 	}
 	false
+}
+
+fn verify_token_digest(plain_password: &[u8], provided_digest: &[u8; 16], salt: &str) -> bool {
+	if plain_password.is_empty() || std::str::from_utf8(plain_password).is_err() {
+		return false;
+	}
+	let mut ctx = md5::Context::new();
+	ctx.consume(plain_password);
+	ctx.consume(salt.as_bytes());
+	let expected_digest = ctx.finalize();
+	constant_time_eq(&expected_digest.0, provided_digest)
+}
+
+fn verify_password_with_compare(
+	p_val: &str,
+	compare: impl FnOnce(&[u8]) -> Result<bool, crypto::CryptoError>,
+) -> Result<bool, crypto::CryptoError> {
+	if let Some(hex_encoded) = p_val.strip_prefix("enc:") {
+		if hex_encoded.is_empty() || !hex_encoded.len().is_multiple_of(2) {
+			return Ok(false);
+		}
+		let decoded_len = hex_encoded.len() / 2;
+		if decoded_len <= STACK_ENC_PASSWORD_CAP {
+			let mut stack_buf = [0u8; STACK_ENC_PASSWORD_CAP];
+			let out = &mut stack_buf[..decoded_len];
+			if hex::decode_to_slice(hex_encoded.as_bytes(), out).is_err()
+				|| std::str::from_utf8(out).is_err()
+			{
+				return Ok(false);
+			}
+			let matched = compare(out);
+			out.fill(0);
+			return matched;
+		}
+		let Ok(mut decoded_bytes) = hex::decode(hex_encoded) else {
+			return Ok(false);
+		};
+		if std::str::from_utf8(&decoded_bytes).is_err() {
+			decoded_bytes.fill(0);
+			return Ok(false);
+		}
+		let matched = compare(&decoded_bytes);
+		decoded_bytes.fill(0);
+		return matched;
+	}
+	if p_val.is_empty() {
+		return Ok(false);
+	}
+	compare(p_val.as_bytes())
+}
+
+fn verify_encrypted_credentials(
+	enc_password: &str,
+	p: Option<&str>,
+	t: Option<&str>,
+	s: Option<&str>,
+) -> Result<bool, crypto::CryptoError> {
+	if let (Some(token), Some(salt)) = (t, s) {
+		let mut provided_digest = [0u8; 16];
+		if hex::decode_to_slice(token.as_bytes(), &mut provided_digest).is_err() {
+			return Ok(false);
+		}
+		return crypto::with_decrypted(enc_password, |plain_password| {
+			verify_token_digest(plain_password, &provided_digest, salt)
+		});
+	}
+	if let Some(p_val) = p {
+		return verify_password_with_compare(p_val, |expected| {
+			crypto::decrypt_and_compare(enc_password, expected)
+		});
+	}
+	Ok(false)
 }
 
 impl<S, B> Transform<S, ServiceRequest> for SubsonicAuth
@@ -471,21 +531,22 @@ fn evaluate_auth_sync(
 	);
 	let _entered = span.enter();
 
-	let peer_key = client_peer_key(req.request());
+	let peer_key_buf = client_peer_key_buf(req.request());
+	let peer_key = peer_key_buf.as_str();
 	let mut user_key_stack = [0u8; STACK_USER_KEY_CAP];
 	let user_key: Cow<'_, str> =
-		match format_user_key_stack(&peer_key, username, &mut user_key_stack) {
+		match format_user_key_stack(peer_key, username, &mut user_key_stack) {
 			Some(s) => Cow::Borrowed(s),
-			None => Cow::Owned(format_user_key_heap(&peer_key, username)),
+			None => Cow::Owned(format_user_key_heap(peer_key, username)),
 		};
 
-	if AUTH_IP_LOCKOUT_CACHE.contains_key(peer_key.as_str())
+	if AUTH_IP_LOCKOUT_CACHE.contains_key(peer_key)
 		|| AUTH_USER_LOCKOUT_CACHE.contains_key(user_key.as_ref())
 	{
 		drop(_entered);
 		return FastAuthOutcome::RateLimited {
 			username: username_cow.into_owned(),
-			peer_key,
+			peer_key: peer_key.to_owned(),
 			span,
 		};
 	}
@@ -498,13 +559,13 @@ fn evaluate_auth_sync(
 				SUBSONIC_USER_CACHE.entry_count(),
 			);
 		}
-		let authenticated = match crypto::decrypt_string(&cached.enc_password) {
-			Ok(plain_password) => verify_credentials(
-				&plain_password,
-				parsed.p.as_deref(),
-				parsed.t.as_deref(),
-				parsed.s.as_deref(),
-			),
+		let authenticated = match verify_encrypted_credentials(
+			&cached.enc_password,
+			parsed.p.as_deref(),
+			parsed.t.as_deref(),
+			parsed.s.as_deref(),
+		) {
+			Ok(ok) => ok,
 			Err(error) => {
 				tracing::error!(
 					%error,
@@ -530,7 +591,7 @@ fn evaluate_auth_sync(
 			drop(_entered);
 			FastAuthOutcome::FailedCached {
 				username: username_cow.into_owned(),
-				peer_key,
+				peer_key: peer_key.to_owned(),
 				user_key: user_key.into_owned(),
 				span,
 			}
@@ -550,7 +611,7 @@ fn evaluate_auth_sync(
 			t: parsed.t.map(Cow::into_owned),
 			s: parsed.s.map(Cow::into_owned),
 			format,
-			peer_key,
+			peer_key: peer_key.to_owned(),
 			user_key: user_key.into_owned(),
 			span,
 		}
@@ -763,13 +824,13 @@ where
 						let (authenticated, use_playlists, use_favorites, use_event_batch) = {
 							let _entered = span.enter();
 							if let Some(cached) = cached {
-								let ok = match crypto::decrypt_string(&cached.enc_password) {
-									Ok(plain_password) => verify_credentials(
-										&plain_password,
-										p.as_deref(),
-										t.as_deref(),
-										s.as_deref(),
-									),
+								let ok = match verify_encrypted_credentials(
+									&cached.enc_password,
+									p.as_deref(),
+									t.as_deref(),
+									s.as_deref(),
+								) {
+									Ok(ok) => ok,
 									Err(error) => {
 										tracing::error!(
 											%error,
@@ -808,11 +869,11 @@ where
 
 			async move {
 				if use_favorites
-					&& !crate::tidal::favorites::LOCAL_FAVORITE_CACHE.contains_key(&username)
+					&& !has_local_favorites(&username)
 					&& let Some(db) = req.app_data::<web::Data<DbManager>>().cloned()
 					&& let Ok(favs) = db.get_all_local_favorites_map(&username).await
 				{
-					crate::tidal::favorites::set_local_favorites_map(&username, favs);
+					set_local_favorites_map(&username, favs);
 				}
 
 				let visibility = if let Some(cached) =
@@ -900,15 +961,16 @@ where
 					req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
 					"success",
 				);
-				req.extensions_mut().insert(SubsonicContext {
-					user: username,
-					format: format.to_string(),
-					tidal_api,
-					use_playlists,
-					use_favorites,
-					use_event_batch,
-					visibility,
-				});
+				req.extensions_mut()
+					.insert(SubsonicContext::new(SubsonicContextInner {
+						user: username,
+						format,
+						tidal_api,
+						use_playlists,
+						use_favorites,
+						use_event_batch,
+						visibility,
+					}));
 
 				service
 					.call(req)

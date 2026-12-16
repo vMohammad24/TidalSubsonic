@@ -2,9 +2,9 @@ use actix_web::{Responder, web};
 use serde::Deserialize;
 
 use crate::api::subsonic::mapping::{
-	map_tidal_album_into_subsonic_with_starred, map_tidal_artist_into_subsonic_with_starred,
-	map_tidal_track_into_subsonic_with_starred, spawn_cache_missing_albums,
-	spawn_cache_missing_artists, spawn_cache_missing_tracks,
+	map_tidal_album_into_subsonic_with_starred, map_tidal_album_ref_with_starred,
+	map_tidal_artist_into_subsonic_with_starred, map_tidal_artist_ref_with_starred,
+	map_tidal_track_into_subsonic_with_starred, map_tidal_track_ref_with_starred,
 };
 use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{Starred, SubsonicResponseWrapper};
@@ -38,7 +38,7 @@ pub async fn get_starred(
 					)
 					.ok()?;
 				let track = api
-					.get_track(id)
+					.get_track_arc(id)
 					.await
 					.map_err(
 						|e| tracing::warn!(track_id = %id, error = ?e, "Failed to fetch favorited track"),
@@ -48,8 +48,8 @@ pub async fn get_starred(
 					return None;
 				}
 				let starred = starred_ref.read();
-				Some(map_tidal_track_into_subsonic_with_starred(
-					track, &starred, None, None,
+				Some(map_tidal_track_ref_with_starred(
+					&track, &starred, None, None,
 				))
 			})
 			.await
@@ -68,7 +68,7 @@ pub async fn get_starred(
 					)
 					.ok()?;
 				let album = api
-					.get_album(id)
+					.get_album_arc(id)
 					.await
 					.map_err(
 						|e| tracing::warn!(album_id = %id, error = ?e, "Failed to fetch favorited album"),
@@ -78,9 +78,7 @@ pub async fn get_starred(
 					return None;
 				}
 				let starred = starred_ref.read();
-				Some(map_tidal_album_into_subsonic_with_starred(
-					album, &starred, None,
-				))
+				Some(map_tidal_album_ref_with_starred(&album, &starred, None))
 			})
 			.await
 		};
@@ -98,7 +96,7 @@ pub async fn get_starred(
 					)
 					.ok()?;
 				let artist = api
-					.get_artist(id)
+					.get_artist_arc(id)
 					.await
 					.map_err(
 						|e| tracing::warn!(artist_id = %id, error = ?e, "Failed to fetch favorited artist"),
@@ -108,9 +106,7 @@ pub async fn get_starred(
 					return None;
 				}
 				let starred = starred_ref.read();
-				Some(map_tidal_artist_into_subsonic_with_starred(
-					artist, &starred,
-				))
+				Some(map_tidal_artist_ref_with_starred(&artist, &starred))
 			})
 			.await
 		};
@@ -142,10 +138,6 @@ pub async fn get_starred(
 		let starred_lookup = subsonic_ctx.starred_lookup();
 		let starred = starred_lookup.read();
 
-		let mut missing_tracks = Vec::new();
-		let mut missing_albums = Vec::new();
-		let mut missing_artists = Vec::new();
-
 		let songs = match fav_tracks_res {
 			Ok(mut fav_tracks) => {
 				if !subsonic_ctx.visibility.is_empty() {
@@ -160,11 +152,15 @@ pub async fn get_starred(
 				for fav in fav_tracks.items {
 					let track = fav.item;
 					if !TRACK_CACHE.contains_key(&track.id) {
-						missing_tracks.push(track.clone());
+						let cached = track.into_cached_arc();
+						out.push(map_tidal_track_ref_with_starred(
+							&cached, &starred, None, None,
+						));
+					} else {
+						out.push(map_tidal_track_into_subsonic_with_starred(
+							track, &starred, None, None,
+						));
 					}
-					out.push(map_tidal_track_into_subsonic_with_starred(
-						track, &starred, None, None,
-					));
 				}
 				out
 			}
@@ -187,13 +183,15 @@ pub async fn get_starred(
 						continue;
 					}
 					if !ALBUM_CACHE.contains_key(&tidal_album.id) {
-						missing_albums.push(tidal_album.clone());
+						let cached = tidal_album.into_cached_arc();
+						out.push(map_tidal_album_ref_with_starred(&cached, &starred, None));
+					} else {
+						out.push(map_tidal_album_into_subsonic_with_starred(
+							tidal_album,
+							&starred,
+							None,
+						));
 					}
-					out.push(map_tidal_album_into_subsonic_with_starred(
-						tidal_album,
-						&starred,
-						None,
-					));
 				}
 				out
 			}
@@ -216,12 +214,14 @@ pub async fn get_starred(
 						continue;
 					}
 					if !ARTIST_CACHE.contains_key(&tidal_artist.id) {
-						missing_artists.push(tidal_artist.clone());
+						let cached = tidal_artist.into_cached_arc();
+						out.push(map_tidal_artist_ref_with_starred(&cached, &starred));
+					} else {
+						out.push(map_tidal_artist_into_subsonic_with_starred(
+							tidal_artist,
+							&starred,
+						));
 					}
-					out.push(map_tidal_artist_into_subsonic_with_starred(
-						tidal_artist,
-						&starred,
-					));
 				}
 				out
 			}
@@ -236,9 +236,6 @@ pub async fn get_starred(
 		};
 
 		drop(starred);
-		spawn_cache_missing_tracks(missing_tracks);
-		spawn_cache_missing_albums(missing_albums);
-		spawn_cache_missing_artists(missing_artists);
 
 		let starred_node = Starred {
 			song: songs,
@@ -345,63 +342,50 @@ pub async fn star(
 
 	if subsonic_ctx.use_favorites {
 		let now = chrono::Utc::now().to_rfc3339();
-		for (id_str, id) in &track_ids {
-			match db.star_track_local(&subsonic_ctx.user, id_str).await {
-				Ok(()) => {
-					crate::tidal::favorites::add_local_favorite(
-						&subsonic_ctx.user,
-						*id,
-						now.clone(),
-					);
-				}
-				Err(error) => {
-					tracing::warn!(
-						user = %subsonic_ctx.user,
-						track_id = %id_str,
-						error = %error,
-						"Failed to star local track"
-					);
-				}
-			}
+		let track_refs: Vec<&str> = track_ids.iter().map(|(s, _)| s.as_str()).collect();
+		let album_refs: Vec<&str> = album_ids.iter().map(|(s, _)| s.as_str()).collect();
+		let artist_refs: Vec<&str> = artist_ids.iter().map(|(s, _)| s.as_str()).collect();
+
+		let (tracks_res, albums_res, artists_res) = tokio::join!(
+			db.star_tracks_local_batch(&subsonic_ctx.user, &track_refs),
+			db.star_albums_local_batch(&subsonic_ctx.user, &album_refs),
+			db.star_artists_local_batch(&subsonic_ctx.user, &artist_refs),
+		);
+
+		let mut starred_numeric_ids =
+			Vec::with_capacity(track_ids.len() + album_ids.len() + artist_ids.len());
+		match tracks_res {
+			Ok(()) => starred_numeric_ids.extend(track_ids.iter().map(|&(_, id)| id)),
+			Err(error) => tracing::warn!(
+				user = %subsonic_ctx.user,
+				count = track_ids.len(),
+				error = %error,
+				"Failed to star local tracks"
+			),
 		}
-		for (id_str, id) in &album_ids {
-			match db.star_album_local(&subsonic_ctx.user, id_str).await {
-				Ok(()) => {
-					crate::tidal::favorites::add_local_favorite(
-						&subsonic_ctx.user,
-						*id,
-						now.clone(),
-					);
-				}
-				Err(error) => {
-					tracing::warn!(
-						user = %subsonic_ctx.user,
-						album_id = %id_str,
-						error = %error,
-						"Failed to star local album"
-					);
-				}
-			}
+		match albums_res {
+			Ok(()) => starred_numeric_ids.extend(album_ids.iter().map(|&(_, id)| id)),
+			Err(error) => tracing::warn!(
+				user = %subsonic_ctx.user,
+				count = album_ids.len(),
+				error = %error,
+				"Failed to star local albums"
+			),
 		}
-		for (id_str, id) in &artist_ids {
-			match db.star_artist_local(&subsonic_ctx.user, id_str).await {
-				Ok(()) => {
-					crate::tidal::favorites::add_local_favorite(
-						&subsonic_ctx.user,
-						*id,
-						now.clone(),
-					);
-				}
-				Err(error) => {
-					tracing::warn!(
-						user = %subsonic_ctx.user,
-						artist_id = %id_str,
-						error = %error,
-						"Failed to star local artist"
-					);
-				}
-			}
+		match artists_res {
+			Ok(()) => starred_numeric_ids.extend(artist_ids.iter().map(|&(_, id)| id)),
+			Err(error) => tracing::warn!(
+				user = %subsonic_ctx.user,
+				count = artist_ids.len(),
+				error = %error,
+				"Failed to star local artists"
+			),
 		}
+		crate::tidal::favorites::add_local_favorites_str(
+			&subsonic_ctx.user,
+			&starred_numeric_ids,
+			&now,
+		);
 	} else {
 		let api = &subsonic_ctx.tidal_api;
 
@@ -464,51 +448,46 @@ pub async fn unstar(
 	}
 
 	if subsonic_ctx.use_favorites {
-		for (id_str, id) in &track_ids {
-			match db.unstar_track_local(&subsonic_ctx.user, id_str).await {
-				Ok(()) => {
-					crate::tidal::favorites::remove_local_favorite(&subsonic_ctx.user, *id);
-				}
-				Err(error) => {
-					tracing::warn!(
-						user = %subsonic_ctx.user,
-						track_id = %id_str,
-						error = %error,
-						"Failed to unstar local track"
-					);
-				}
-			}
+		let track_refs: Vec<&str> = track_ids.iter().map(|(s, _)| s.as_str()).collect();
+		let album_refs: Vec<&str> = album_ids.iter().map(|(s, _)| s.as_str()).collect();
+		let artist_refs: Vec<&str> = artist_ids.iter().map(|(s, _)| s.as_str()).collect();
+
+		let (tracks_res, albums_res, artists_res) = tokio::join!(
+			db.unstar_tracks_local_batch(&subsonic_ctx.user, &track_refs),
+			db.unstar_albums_local_batch(&subsonic_ctx.user, &album_refs),
+			db.unstar_artists_local_batch(&subsonic_ctx.user, &artist_refs),
+		);
+
+		let mut unstarred_numeric_ids =
+			Vec::with_capacity(track_ids.len() + album_ids.len() + artist_ids.len());
+		match tracks_res {
+			Ok(()) => unstarred_numeric_ids.extend(track_ids.iter().map(|&(_, id)| id)),
+			Err(error) => tracing::warn!(
+				user = %subsonic_ctx.user,
+				count = track_ids.len(),
+				error = %error,
+				"Failed to unstar local tracks"
+			),
 		}
-		for (id_str, id) in &album_ids {
-			match db.unstar_album_local(&subsonic_ctx.user, id_str).await {
-				Ok(()) => {
-					crate::tidal::favorites::remove_local_favorite(&subsonic_ctx.user, *id);
-				}
-				Err(error) => {
-					tracing::warn!(
-						user = %subsonic_ctx.user,
-						album_id = %id_str,
-						error = %error,
-						"Failed to unstar local album"
-					);
-				}
-			}
+		match albums_res {
+			Ok(()) => unstarred_numeric_ids.extend(album_ids.iter().map(|&(_, id)| id)),
+			Err(error) => tracing::warn!(
+				user = %subsonic_ctx.user,
+				count = album_ids.len(),
+				error = %error,
+				"Failed to unstar local albums"
+			),
 		}
-		for (id_str, id) in &artist_ids {
-			match db.unstar_artist_local(&subsonic_ctx.user, id_str).await {
-				Ok(()) => {
-					crate::tidal::favorites::remove_local_favorite(&subsonic_ctx.user, *id);
-				}
-				Err(error) => {
-					tracing::warn!(
-						user = %subsonic_ctx.user,
-						artist_id = %id_str,
-						error = %error,
-						"Failed to unstar local artist"
-					);
-				}
-			}
+		match artists_res {
+			Ok(()) => unstarred_numeric_ids.extend(artist_ids.iter().map(|&(_, id)| id)),
+			Err(error) => tracing::warn!(
+				user = %subsonic_ctx.user,
+				count = artist_ids.len(),
+				error = %error,
+				"Failed to unstar local artists"
+			),
 		}
+		crate::tidal::favorites::remove_local_favorites(&subsonic_ctx.user, &unstarred_numeric_ids);
 	} else {
 		let api = &subsonic_ctx.tidal_api;
 

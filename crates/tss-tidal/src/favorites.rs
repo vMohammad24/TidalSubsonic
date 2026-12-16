@@ -65,10 +65,39 @@ impl AsRef<str> for CompactDate {
 
 type ItemFavorites = Arc<RwLock<HashMap<i64, CompactDate>>>;
 
+pub struct FavoritesReadGuard<'a>(std::sync::RwLockReadGuard<'a, HashMap<i64, CompactDate>>);
+
+impl FavoritesReadGuard<'_> {
+	#[inline]
+	pub fn get(&self, item_id: i64) -> Option<&str> {
+		self.0.get(&item_id).map(CompactDate::as_str)
+	}
+
+	#[inline]
+	pub fn contains(&self, item_id: i64) -> bool {
+		self.0.contains_key(&item_id)
+	}
+
+	#[inline]
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	#[inline]
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+}
+
 #[derive(Clone)]
 pub struct FavoritesHandle(ItemFavorites);
 
 impl FavoritesHandle {
+	#[inline]
+	pub fn read(&self) -> Option<FavoritesReadGuard<'_>> {
+		self.0.read().ok().map(FavoritesReadGuard)
+	}
+
 	pub fn get_date(&self, item_id: i64) -> Option<String> {
 		self.0
 			.read()
@@ -118,6 +147,10 @@ pub fn get_favorites_handle(user_id: i64) -> Option<FavoritesHandle> {
 
 pub fn get_local_favorites_handle(username: &str) -> Option<FavoritesHandle> {
 	LOCAL_FAVORITE_CACHE.get(username).map(FavoritesHandle)
+}
+
+pub fn has_local_favorites(username: &str) -> bool {
+	LOCAL_FAVORITE_CACHE.contains_key(username)
 }
 
 pub fn with_favorite_date<R>(user_id: i64, item_id: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
@@ -246,6 +279,37 @@ pub fn set_local_favorites_map(username: &str, favorites: HashMap<i64, String>) 
 	);
 }
 
+pub fn add_local_favorites_str(username: &str, item_ids: &[i64], created: &str) {
+	if item_ids.is_empty() {
+		return;
+	}
+	let compact = CompactDate::from_str_slice(created);
+	let user_favorites = LOCAL_FAVORITE_CACHE.get(username).unwrap_or_else(|| {
+		LOCAL_FAVORITE_CACHE.get_with(username.to_string(), || {
+			Arc::new(RwLock::new(HashMap::with_capacity(item_ids.len())))
+		})
+	});
+	if let Ok(mut guard) = user_favorites.write() {
+		guard.reserve(item_ids.len());
+		for &item_id in item_ids {
+			guard.insert(item_id, compact.clone());
+		}
+	}
+}
+
+pub fn remove_local_favorites(username: &str, item_ids: &[i64]) {
+	if item_ids.is_empty() {
+		return;
+	}
+	if let Some(user_favorites) = LOCAL_FAVORITE_CACHE.get(username)
+		&& let Ok(mut guard) = user_favorites.write()
+	{
+		for &item_id in item_ids {
+			guard.remove(&item_id);
+		}
+	}
+}
+
 pub fn remove_favorite(user_id: i64, item_id: i64) {
 	remove_from_cache(&FAVORITE_CACHE, &user_id, item_id);
 }
@@ -357,14 +421,27 @@ mod tests {
 		);
 
 		let local = get_local_favorites_handle(username).expect("local favorites handle");
+		assert!(has_local_favorites(username));
 		assert_eq!(local.len(), 2);
+		{
+			let guard = local.read().expect("read guard");
+			assert_eq!(guard.len(), 2);
+			assert!(!guard.is_empty());
+			assert!(guard.contains(20));
+			assert_eq!(guard.get(20), Some("2025-02-02T00:00:00Z"));
+			assert_eq!(guard.get(21), Some("2025-03-03T00:00:00Z"));
+			assert_eq!(guard.get(99), None);
+		}
 		assert_eq!(
 			with_local_favorite_date(username, 21, str::to_owned),
 			Some("2025-03-03T00:00:00Z".to_string())
 		);
 
+		add_local_favorites_str(username, &[30, 31], "2025-04-04T00:00:00Z");
+		assert_eq!(local.len(), 4);
+		remove_local_favorites(username, &[20, 21, 30, 31]);
+		assert_eq!(local.len(), 0);
+
 		remove_favorite(user_id, 10);
-		remove_local_favorite(username, 20);
-		remove_local_favorite(username, 21);
 	}
 }

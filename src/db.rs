@@ -448,8 +448,7 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-insert scrobbles in a single roundtrip using `UNNEST` (ready for Phase 2 Subsonic callers).
-	#[allow(dead_code)]
+	/// Batch-insert scrobbles in a single roundtrip using `UNNEST`.
 	pub async fn record_scrobbles_batch(
 		&self,
 		username: &str,
@@ -457,6 +456,12 @@ impl DbManager {
 	) -> Result<(), sqlx::Error> {
 		if entries.is_empty() {
 			return Ok(());
+		}
+		if entries.len() == 1 {
+			let (track_id, played_at, submission) = entries[0];
+			return self
+				.record_scrobble(username, track_id, played_at, submission)
+				.await;
 		}
 		let mut track_ids = Vec::with_capacity(entries.len());
 		let mut played_ats = Vec::with_capacity(entries.len());
@@ -915,8 +920,7 @@ impl DbManager {
 		Ok(true)
 	}
 
-	/// Fetch local playlist metadata and ordered track IDs in a single roundtrip (ready for Phase 2).
-	#[allow(dead_code)]
+	/// Fetch local playlist metadata and ordered track IDs in a single roundtrip.
 	pub async fn get_local_playlist_with_tracks(
 		&self,
 		playlist_id: Uuid,
@@ -968,6 +972,7 @@ impl DbManager {
 		}))
 	}
 
+	#[cfg(test)]
 	pub async fn get_local_playlist_tracks(
 		&self,
 		playlist_id: Uuid,
@@ -1076,8 +1081,7 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-star local tracks in a single DB roundtrip (ready for Phase 2 Subsonic callers).
-	#[allow(dead_code)]
+	/// Batch-star local tracks in a single DB roundtrip.
 	pub async fn star_tracks_local_batch(
 		&self,
 		username: &str,
@@ -1085,6 +1089,9 @@ impl DbManager {
 	) -> Result<(), sqlx::Error> {
 		if track_ids.is_empty() {
 			return Ok(());
+		}
+		if track_ids.len() == 1 {
+			return self.star_track_local(username, track_ids[0]).await;
 		}
 		sqlx::query(
 			"INSERT INTO local_favorite_tracks (username, track_id) \
@@ -1097,8 +1104,7 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-unstar local tracks in a single DB roundtrip (ready for Phase 2 Subsonic callers).
-	#[allow(dead_code)]
+	/// Batch-unstar local tracks in a single DB roundtrip.
 	pub async fn unstar_tracks_local_batch(
 		&self,
 		username: &str,
@@ -1106,6 +1112,9 @@ impl DbManager {
 	) -> Result<(), sqlx::Error> {
 		if track_ids.is_empty() {
 			return Ok(());
+		}
+		if track_ids.len() == 1 {
+			return self.unstar_track_local(username, track_ids[0]).await;
 		}
 		sqlx::query("DELETE FROM local_favorite_tracks WHERE username = $1 AND track_id = ANY($2)")
 			.bind(username)
@@ -1115,8 +1124,7 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-star local albums in a single DB roundtrip (ready for Phase 2 Subsonic callers).
-	#[allow(dead_code)]
+	/// Batch-star local albums in a single DB roundtrip.
 	pub async fn star_albums_local_batch(
 		&self,
 		username: &str,
@@ -1124,6 +1132,9 @@ impl DbManager {
 	) -> Result<(), sqlx::Error> {
 		if album_ids.is_empty() {
 			return Ok(());
+		}
+		if album_ids.len() == 1 {
+			return self.star_album_local(username, album_ids[0]).await;
 		}
 		sqlx::query(
 			"INSERT INTO local_favorite_albums (username, album_id) \
@@ -1136,8 +1147,7 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-unstar local albums in a single DB roundtrip (ready for Phase 2 Subsonic callers).
-	#[allow(dead_code)]
+	/// Batch-unstar local albums in a single DB roundtrip.
 	pub async fn unstar_albums_local_batch(
 		&self,
 		username: &str,
@@ -1145,6 +1155,9 @@ impl DbManager {
 	) -> Result<(), sqlx::Error> {
 		if album_ids.is_empty() {
 			return Ok(());
+		}
+		if album_ids.len() == 1 {
+			return self.unstar_album_local(username, album_ids[0]).await;
 		}
 		sqlx::query("DELETE FROM local_favorite_albums WHERE username = $1 AND album_id = ANY($2)")
 			.bind(username)
@@ -1154,8 +1167,7 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-star local artists in a single DB roundtrip (ready for Phase 2 Subsonic callers).
-	#[allow(dead_code)]
+	/// Batch-star local artists in a single DB roundtrip.
 	pub async fn star_artists_local_batch(
 		&self,
 		username: &str,
@@ -1163,6 +1175,9 @@ impl DbManager {
 	) -> Result<(), sqlx::Error> {
 		if artist_ids.is_empty() {
 			return Ok(());
+		}
+		if artist_ids.len() == 1 {
+			return self.star_artist_local(username, artist_ids[0]).await;
 		}
 		sqlx::query(
 			"INSERT INTO local_favorite_artists (username, artist_id) \
@@ -1175,8 +1190,7 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-unstar local artists in a single DB roundtrip (ready for Phase 2 Subsonic callers).
-	#[allow(dead_code)]
+	/// Batch-unstar local artists in a single DB roundtrip.
 	pub async fn unstar_artists_local_batch(
 		&self,
 		username: &str,
@@ -1184,6 +1198,9 @@ impl DbManager {
 	) -> Result<(), sqlx::Error> {
 		if artist_ids.is_empty() {
 			return Ok(());
+		}
+		if artist_ids.len() == 1 {
+			return self.unstar_artist_local(username, artist_ids[0]).await;
 		}
 		sqlx::query(
 			"DELETE FROM local_favorite_artists WHERE username = $1 AND artist_id = ANY($2)",

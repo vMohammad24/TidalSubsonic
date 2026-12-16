@@ -6,7 +6,7 @@ use crate::tidal::models::entities::{
 	Album as TidalAlbum, Artist as TidalArtist, Playlist as TidalPlaylist, Track as TidalTrack,
 };
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 
 #[inline]
@@ -230,39 +230,6 @@ fn cache_track_if_missing(track: &TidalTrack) {
 	}
 }
 
-pub(crate) fn spawn_cache_missing_tracks(tracks: Vec<TidalTrack>) {
-	if tracks.is_empty() {
-		return;
-	}
-	tokio::spawn(async move {
-		for track in tracks {
-			TRACK_CACHE.insert(track.id, track).await;
-		}
-	});
-}
-
-pub(crate) fn spawn_cache_missing_albums(albums: Vec<TidalAlbum>) {
-	if albums.is_empty() {
-		return;
-	}
-	tokio::spawn(async move {
-		for album in albums {
-			ALBUM_CACHE.insert(album.id, album).await;
-		}
-	});
-}
-
-pub(crate) fn spawn_cache_missing_artists(artists: Vec<TidalArtist>) {
-	if artists.is_empty() {
-		return;
-	}
-	tokio::spawn(async move {
-		for artist in artists {
-			ARTIST_CACHE.insert(artist.id, artist).await;
-		}
-	});
-}
-
 #[cfg(test)]
 pub fn map_tidal_artist_to_subsonic(
 	artist: &TidalArtist,
@@ -277,8 +244,10 @@ pub fn map_tidal_artist_to_subsonic(
 	map_tidal_artist_ref_with_starred(artist, &starred_guard)
 }
 
-#[cfg(test)]
-fn map_tidal_artist_ref_with_starred(artist: &TidalArtist, starred: &StarredGuard<'_>) -> Artist {
+pub(crate) fn map_tidal_artist_ref_with_starred(
+	artist: &TidalArtist,
+	starred: &StarredGuard<'_>,
+) -> Artist {
 	let cover_art = artist
 		.picture
 		.as_deref()
@@ -333,20 +302,17 @@ pub(crate) fn map_tidal_artists_batch(
 ) -> Vec<Artist> {
 	let iter = artists.into_iter();
 	let mut result = Vec::with_capacity(iter.size_hint().0);
-	let mut missing = Vec::new();
 	let starred_lookup = subsonic_ctx.starred_lookup();
 	let starred = starred_lookup.read();
 	for artist in iter {
 		if cache_missing && !ARTIST_CACHE.contains_key(&artist.id) {
-			missing.push(artist.clone());
+			let cached = artist.into_cached_arc();
+			result.push(map_tidal_artist_ref_with_starred(&cached, &starred));
+		} else {
+			result.push(map_tidal_artist_into_subsonic_with_starred(
+				artist, &starred,
+			));
 		}
-		result.push(map_tidal_artist_into_subsonic_with_starred(
-			artist, &starred,
-		));
-	}
-	drop(starred);
-	if !missing.is_empty() {
-		spawn_cache_missing_artists(missing);
 	}
 	result
 }
@@ -366,8 +332,7 @@ pub fn map_tidal_album_to_subsonic(
 	map_tidal_album_ref_with_starred(album, &starred_guard, artists)
 }
 
-#[cfg(test)]
-fn map_tidal_album_ref_with_starred(
+pub(crate) fn map_tidal_album_ref_with_starred(
 	album: &TidalAlbum,
 	starred: &StarredGuard<'_>,
 	artists: Option<&[TidalArtist]>,
@@ -482,20 +447,36 @@ pub(crate) fn map_tidal_albums_batch(
 ) -> Vec<Album> {
 	let iter = albums.into_iter();
 	let mut result = Vec::with_capacity(iter.size_hint().0);
-	let mut missing = Vec::new();
 	let starred_lookup = subsonic_ctx.starred_lookup();
 	let starred = starred_lookup.read();
 	for album in iter {
 		if cache_missing && !ALBUM_CACHE.contains_key(&album.id) {
-			missing.push(album.clone());
+			let cached = album.into_cached_arc();
+			result.push(map_tidal_album_ref_with_starred(&cached, &starred, artists));
+		} else {
+			result.push(map_tidal_album_into_subsonic_with_starred(
+				album, &starred, artists,
+			));
 		}
-		result.push(map_tidal_album_into_subsonic_with_starred(
-			album, &starred, artists,
-		));
 	}
-	drop(starred);
-	if !missing.is_empty() {
-		spawn_cache_missing_albums(missing);
+	result
+}
+
+pub(crate) fn map_tidal_albums_ref_batch<A: Borrow<TidalAlbum>>(
+	albums: impl IntoIterator<Item = A>,
+	subsonic_ctx: &SubsonicContext,
+	artists: Option<&[TidalArtist]>,
+) -> Vec<Album> {
+	let iter = albums.into_iter();
+	let mut result = Vec::with_capacity(iter.size_hint().0);
+	let starred_lookup = subsonic_ctx.starred_lookup();
+	let starred = starred_lookup.read();
+	for album in iter {
+		result.push(map_tidal_album_ref_with_starred(
+			album.borrow(),
+			&starred,
+			artists,
+		));
 	}
 	result
 }
@@ -516,8 +497,7 @@ pub fn map_tidal_track_to_subsonic(
 	map_tidal_track_ref_with_starred(track, &starred_guard, album_attrs, artists)
 }
 
-#[cfg(test)]
-fn map_tidal_track_ref_with_starred(
+pub(crate) fn map_tidal_track_ref_with_starred(
 	track: &TidalTrack,
 	starred: &StarredGuard<'_>,
 	album_attrs: Option<&TidalAlbum>,
@@ -698,23 +678,45 @@ pub(crate) fn map_tidal_tracks_batch(
 ) -> Vec<Song> {
 	let iter = tracks.into_iter();
 	let mut result = Vec::with_capacity(iter.size_hint().0);
-	let mut missing = Vec::new();
 	let starred_lookup = subsonic_ctx.starred_lookup();
 	let starred = starred_lookup.read();
 	for track in iter {
 		if cache_missing && !TRACK_CACHE.contains_key(&track.id) {
-			missing.push(track.clone());
+			let cached = track.into_cached_arc();
+			result.push(map_tidal_track_ref_with_starred(
+				&cached,
+				&starred,
+				album_attrs,
+				None,
+			));
+		} else {
+			result.push(map_tidal_track_into_subsonic_with_starred(
+				track,
+				&starred,
+				album_attrs,
+				None,
+			));
 		}
-		result.push(map_tidal_track_into_subsonic_with_starred(
-			track,
+	}
+	result
+}
+
+pub(crate) fn map_tidal_tracks_ref_batch<T: Borrow<TidalTrack>>(
+	tracks: impl IntoIterator<Item = T>,
+	subsonic_ctx: &SubsonicContext,
+	album_attrs: Option<&TidalAlbum>,
+) -> Vec<Song> {
+	let iter = tracks.into_iter();
+	let mut result = Vec::with_capacity(iter.size_hint().0);
+	let starred_lookup = subsonic_ctx.starred_lookup();
+	let starred = starred_lookup.read();
+	for track in iter {
+		result.push(map_tidal_track_ref_with_starred(
+			track.borrow(),
 			&starred,
 			album_attrs,
 			None,
 		));
-	}
-	drop(starred);
-	if !missing.is_empty() {
-		spawn_cache_missing_tracks(missing);
 	}
 	result
 }

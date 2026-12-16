@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::api::listenbrainz::{LISTENBRAINZ_CLIENT, ScrobbleTrack};
-use crate::api::subsonic::mapping::map_tidal_track_into_subsonic_with_starred;
+use crate::api::subsonic::mapping::map_tidal_track_ref_with_starred;
 use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{PlayQueue, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
@@ -79,18 +79,6 @@ fn non_empty_trimmed_str(value: &str) -> Option<&str> {
 	}
 }
 
-#[inline]
-fn into_non_empty_trimmed(value: String) -> Option<String> {
-	let trimmed = value.trim();
-	if trimmed.is_empty() {
-		None
-	} else if trimmed.len() == value.len() {
-		Some(value)
-	} else {
-		Some(trimmed.to_string())
-	}
-}
-
 fn resolve_track_artist_name(track: &crate::tidal::models::entities::Track) -> Option<&str> {
 	non_empty_trimmed_str(&track.artist.name)
 		.or_else(|| {
@@ -123,7 +111,7 @@ async fn resolve_scrobble_artist(
 		return Some(artist.to_string());
 	}
 	if track.album.id > 0
-		&& let Ok(album) = api.get_album(track.album.id).await
+		&& let Ok(album) = api.get_album_arc(track.album.id).await
 	{
 		return album
 			.artist
@@ -193,7 +181,7 @@ pub async fn scrobble(
 
 	if !submission {
 		if let Ok(tid) = ids[0].parse::<i64>()
-			&& let Ok(track) = subsonic_ctx.tidal_api.get_track(tid).await
+			&& let Ok(track) = subsonic_ctx.tidal_api.get_track_arc(tid).await
 		{
 			let played_at = times
 				.first()
@@ -211,12 +199,13 @@ pub async fn scrobble(
 				} else {
 					None
 				};
-				if let (Some(artist), Some(title)) =
-					(artist_opt, into_non_empty_trimmed(track.title))
-				{
-					let album_title = into_non_empty_trimmed(track.album.title);
+				if let (Some(artist), Some(title)) = (
+					artist_opt,
+					non_empty_trimmed_str(&track.title).map(str::to_owned),
+				) {
+					let album_title = non_empty_trimmed_str(&track.album.title).map(str::to_owned);
 					let duration = track.duration;
-					let user = subsonic_ctx.into_inner().user;
+					let user = subsonic_ctx.user.clone();
 					let span = tracing::Span::current();
 					tokio::spawn(
 						async move {
@@ -249,6 +238,7 @@ pub async fn scrobble(
 		}
 	} else {
 		let max_items = ids.len().min(50);
+		let mut db_entries = Vec::with_capacity(max_items);
 		let mut scrobbles = if listenbrainz_token.is_some() {
 			Vec::with_capacity(max_items)
 		} else {
@@ -266,7 +256,7 @@ pub async fn scrobble(
 				break;
 			}
 			if let Ok(tid) = id_str.parse::<i64>()
-				&& let Ok(track) = subsonic_ctx.tidal_api.get_track(tid).await
+				&& let Ok(track) = subsonic_ctx.tidal_api.get_track_arc(tid).await
 			{
 				let now = chrono::Utc::now();
 				let timestamp = times
@@ -276,9 +266,7 @@ pub async fn scrobble(
 					.unwrap_or_else(|| now.timestamp() - (ids.len() - i) as i64 * 180);
 
 				let played_at = chrono::DateTime::from_timestamp(timestamp, 0).unwrap_or(now);
-				let _ = db
-					.record_scrobble(&subsonic_ctx.user, id_str, played_at, true)
-					.await;
+				db_entries.push((id_str.as_str(), played_at, true));
 
 				let track_id = track.id;
 				let duration = track.duration;
@@ -307,17 +295,16 @@ pub async fn scrobble(
 						.min(now.timestamp_millis());
 					let quality = track
 						.audio_quality
-						.unwrap_or_else(|| "LOSSLESS".to_string());
+						.as_deref()
+						.unwrap_or("LOSSLESS")
+						.to_owned();
 					let audio_mode = track
 						.audio_modes
-						.and_then(|mut modes| {
-							if modes.is_empty() {
-								None
-							} else {
-								Some(modes.swap_remove(0))
-							}
-						})
-						.unwrap_or_else(|| "STEREO".to_string());
+						.as_deref()
+						.and_then(|modes| modes.first())
+						.map(String::as_str)
+						.unwrap_or("STEREO")
+						.to_owned();
 
 					event_batch.push(PlaybackEvent {
 						track_id,
@@ -329,12 +316,12 @@ pub async fn scrobble(
 				}
 
 				if let Some(artist) = artist_opt
-					&& let Some(title) = into_non_empty_trimmed(track.title)
+					&& let Some(title) = non_empty_trimmed_str(&track.title)
 				{
 					scrobbles.push(ScrobbleTrack {
-						track: title,
+						track: title.to_owned(),
 						artist,
-						album: into_non_empty_trimmed(track.album.title),
+						album: non_empty_trimmed_str(&track.album.title).map(str::to_owned),
 						duration: Some(duration),
 						timestamp,
 					});
@@ -345,11 +332,14 @@ pub async fn scrobble(
 			}
 		}
 
-		let SubsonicContext {
-			user, tidal_api, ..
-		} = subsonic_ctx.into_inner();
+		if !db_entries.is_empty() {
+			let _ = db
+				.record_scrobbles_batch(&subsonic_ctx.user, &db_entries)
+				.await;
+		}
 
 		if !event_batch.is_empty() {
+			let tidal_api = subsonic_ctx.tidal_api.clone();
 			let span = tracing::Span::current();
 			tokio::spawn(
 				async move {
@@ -362,6 +352,7 @@ pub async fn scrobble(
 		if !scrobbles.is_empty()
 			&& let Some(token) = listenbrainz_token
 		{
+			let user = subsonic_ctx.user.clone();
 			let span = tracing::Span::current();
 			tokio::spawn(
 				async move {
@@ -431,7 +422,7 @@ async fn save_play_queue_impl(
 	let updated_at = chrono::Utc::now();
 
 	let queue = DbPlayQueue {
-		username: subsonic_ctx.into_inner().user,
+		username: subsonic_ctx.user.clone(),
 		current_track_id,
 		position_ms,
 		track_ids,
@@ -464,13 +455,13 @@ async fn get_play_queue_impl(
 				let starred_ref = &starred_lookup;
 				crate::util::fetch_concurrently(db_queue.track_ids, 25, |id_str| async move {
 					let tid = id_str.parse::<i64>().ok()?;
-					let track = api.get_track(tid).await.ok()?;
+					let track = api.get_track_arc(tid).await.ok()?;
 					if !ctx_ref.visibility.allows_track(&track) {
 						return None;
 					}
 					let starred = starred_ref.read();
-					Some(map_tidal_track_into_subsonic_with_starred(
-						track, &starred, None, None,
+					Some(map_tidal_track_ref_with_starred(
+						&track, &starred, None, None,
 					))
 				})
 				.await
@@ -486,7 +477,7 @@ async fn get_play_queue_impl(
 			let play_queue = PlayQueue {
 				current,
 				position,
-				username: ctx.user,
+				username: ctx.user.clone(),
 				changed,
 				changed_schema: db_queue.updated_at.timestamp_millis(),
 				entry,
@@ -501,7 +492,7 @@ async fn get_play_queue_impl(
 			resp.response.play_queue = Some(PlayQueue {
 				current: None,
 				position: None,
-				username: ctx.user,
+				username: ctx.user.clone(),
 				changed: Cow::Borrowed(UNIX_EPOCH_RFC3339),
 				changed_schema: 0,
 				entry: Some(Vec::new()),

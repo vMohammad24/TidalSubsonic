@@ -66,28 +66,36 @@ pub async fn get_cover_art(
 			.map(|ctx| ctx.tidal_api.clone());
 
 		if let Some(api) = api {
-			let mut cover_ref = None;
+			let mut image_url = None;
 
-			if let Ok(track) = api.get_track(numeric_id).await {
-				cover_ref = track.album.cover;
+			if let Ok(track) = api.get_track_arc(numeric_id).await {
+				image_url = track
+					.album
+					.cover
+					.as_deref()
+					.and_then(|reference| resolve_tidal_cover_art_url(reference, cover_size));
 			}
 
-			if cover_ref.is_none()
-				&& let Ok(album) = api.get_album(numeric_id).await
+			if image_url.is_none()
+				&& let Ok(album) = api.get_album_arc(numeric_id).await
 			{
-				cover_ref = album.cover;
+				image_url = album
+					.cover
+					.as_deref()
+					.and_then(|reference| resolve_tidal_cover_art_url(reference, cover_size));
 			}
 
-			if cover_ref.is_none()
-				&& let Ok(artist) = api.get_artist(numeric_id).await
+			if image_url.is_none()
+				&& let Ok(artist) = api.get_artist_arc(numeric_id).await
 			{
-				cover_ref = artist.picture.or(artist.selected_album_cover_fallback);
+				image_url = artist
+					.picture
+					.as_deref()
+					.or(artist.selected_album_cover_fallback.as_deref())
+					.and_then(|reference| resolve_tidal_cover_art_url(reference, cover_size));
 			}
 
-			if let Some(image_url) = cover_ref
-				.as_deref()
-				.and_then(|reference| resolve_tidal_cover_art_url(reference, cover_size))
-			{
+			if let Some(image_url) = image_url {
 				return HttpResponse::Found()
 					.append_header((header::LOCATION, image_url))
 					.finish();
@@ -510,17 +518,17 @@ fn assemble_download_metadata(
 	resolved_album: &Album,
 	playback_info: &PlaybackInfo,
 	cover_art: Option<Bytes>,
-	lyrics: Option<crate::tidal::models::Lyrics>,
-	contributors: Option<Vec<crate::tidal::models::TrackContributor>>,
+	lyrics: Option<&crate::tidal::models::Lyrics>,
+	contributors: Option<&[crate::tidal::models::TrackContributor]>,
 ) -> TrackMetadata {
 	let mut metadata =
 		TrackMetadata::from_track_and_album(track, resolved_album, playback_info, cover_art)
 			.with_vendor("tss");
 	if let Some(lyrics) = lyrics {
-		metadata = metadata.with_lyrics_owned(lyrics);
+		metadata = metadata.with_lyrics(lyrics);
 	}
 	if let Some(contributors) = contributors {
-		metadata = metadata.with_contributors(&contributors);
+		metadata = metadata.with_contributors(contributors);
 	}
 	metadata
 }
@@ -537,7 +545,7 @@ async fn build_download_metadata(
 		if prefetched_album.is_some() || track.album.id <= 0 {
 			None
 		} else {
-			api.get_album(track.album.id).await.ok()
+			api.get_album_arc(track.album.id).await.ok()
 		}
 	};
 	let cover_fut = async {
@@ -553,20 +561,22 @@ async fn build_download_metadata(
 	let (fetched_album, cover_art, lyrics, contributors) = tokio::join!(
 		album_fut,
 		cover_fut,
-		api.get_lyrics(track.id),
-		api.get_track_contributors(track.id),
+		api.get_lyrics_arc(track.id),
+		api.get_track_contributors_arc(track.id),
 	);
 
 	let resolved_album = prefetched_album
-		.or(fetched_album.as_ref())
+		.or(fetched_album.as_deref())
 		.unwrap_or(&track.album);
+	let lyrics = lyrics.ok();
+	let contributors = contributors.ok();
 	assemble_download_metadata(
 		track,
 		resolved_album,
 		playback_info,
 		cover_art,
-		lyrics.ok(),
-		contributors.ok(),
+		lyrics.as_deref(),
+		contributors.as_deref(),
 	)
 }
 
@@ -637,7 +647,7 @@ pub async fn download(
 	let visibility_restricted = !subsonic_ctx.visibility.is_empty();
 	let client = default_media_client();
 
-	let (prefetched_album, album_tracks) = match api.get_track(id).await {
+	let (prefetched_album, album_tracks) = match api.get_track_arc(id).await {
 		Ok(track) => {
 			if visibility_restricted && !subsonic_ctx.visibility.allows_track(&track) {
 				return HttpResponse::NotFound().finish();
@@ -662,7 +672,7 @@ pub async fn download(
 		}
 		Err(track_err) => {
 			let prefetched_album = if visibility_restricted {
-				match api.get_album(id).await {
+				match api.get_album_arc(id).await {
 					Ok(album) if subsonic_ctx.visibility.allows_album(&album) => Some(album),
 					_ => return HttpResponse::NotFound().finish(),
 				}
@@ -726,7 +736,7 @@ pub async fn download(
 			first_playback_info,
 			fallback_id,
 			Some(&first_track),
-			prefetched_album.as_ref(),
+			prefetched_album.as_deref(),
 		)
 		.await;
 	}
@@ -752,7 +762,7 @@ pub async fn download(
 	tokio::spawn(async move {
 		let mut zip = ZipFileWriter::with_tokio(zip_writer);
 
-		let mut albums: HashMap<i64, Album> = HashMap::new();
+		let mut albums: HashMap<i64, Arc<Album>> = HashMap::new();
 		if let Some(album) = prefetched_album {
 			albums.insert(album.id, album);
 		}
@@ -772,10 +782,15 @@ pub async fn download(
 		}
 
 		if !unique_album_ids.is_empty() {
-			let fetched_albums: Vec<(i64, Album)> = stream::iter(unique_album_ids)
+			let fetched_albums: Vec<(i64, Arc<Album>)> = stream::iter(unique_album_ids)
 				.map(|album_id| {
 					let api = api.clone();
-					async move { api.get_album(album_id).await.ok().map(|a| (album_id, a)) }
+					async move {
+						api.get_album_arc(album_id)
+							.await
+							.ok()
+							.map(|a| (album_id, a))
+					}
 				})
 				.buffered(4)
 				.filter_map(std::future::ready)
@@ -819,20 +834,23 @@ pub async fn download(
 				.cover
 				.as_deref()
 				.and_then(|cover_ref| covers.get(cover_ref).cloned());
-			let resolved_album = albums.get(&track.album.id).unwrap_or(&track.album);
+			let resolved_album = albums
+				.get(&track.album.id)
+				.map(Arc::as_ref)
+				.unwrap_or(&track.album);
 			let (playback_info, lyrics, contributors) = match prefetched_info {
 				Some(info) => {
 					let (lyrics, contributors) = tokio::join!(
-						api.get_lyrics(track.id),
-						api.get_track_contributors(track.id),
+						api.get_lyrics_arc(track.id),
+						api.get_track_contributors_arc(track.id),
 					);
 					(info, lyrics.ok(), contributors.ok())
 				}
 				None => {
 					let (info_res, lyrics, contributors) = tokio::join!(
 						api.get_stream_url(track.id, Quality::HiRes),
-						api.get_lyrics(track.id),
-						api.get_track_contributors(track.id),
+						api.get_lyrics_arc(track.id),
+						api.get_track_contributors_arc(track.id),
 					);
 					let Ok(info) = info_res else {
 						continue;
@@ -849,8 +867,8 @@ pub async fn download(
 				resolved_album,
 				&playback_info,
 				cover_art,
-				lyrics,
-				contributors,
+				lyrics.as_deref(),
+				contributors.as_deref(),
 			);
 			let safe_title =
 				sanitize_filename_or(metadata.title.as_deref().unwrap_or(&track.title), "track");
@@ -932,7 +950,7 @@ pub async fn stream(
 		}
 	};
 	if !subsonic_ctx.visibility.is_empty() {
-		let track = match api.get_track(id).await {
+		let track = match api.get_track_arc(id).await {
 			Ok(track) if subsonic_ctx.visibility.allows_track(&track) => track,
 			_ => {
 				metrics.record_playback_outcome("not_found");
@@ -1015,8 +1033,8 @@ pub async fn get_lyrics(
 		&& let (Some(artist), Some(title)) = (&query.artist, &query.title)
 	{
 		let search_query = format!("{} {}", artist, title);
-		if let Ok(res) = api.search(&search_query, 10, 0).await
-			&& let Some(tracks) = res.tracks
+		if let Ok(res) = api.search_arc(&search_query, 10, 0).await
+			&& let Some(tracks) = res.tracks.as_ref()
 			&& let Some(first) = tracks.items.first()
 		{
 			track_id = Some(first.id);
@@ -1036,15 +1054,15 @@ pub async fn get_lyrics(
 		} else if !subsonic_ctx.visibility.allows_track_id(id) {
 			false
 		} else {
-			api.get_track(id)
+			api.get_track_arc(id)
 				.await
 				.is_ok_and(|track| subsonic_ctx.visibility.allows_track(&track))
 		};
-		if allowed && let Ok(lyrics) = api.get_lyrics(id).await {
+		if allowed && let Ok(lyrics) = api.get_lyrics_arc(id).await {
 			subsonic_lyrics.value = if !lyrics.subtitles.is_empty() {
-				lyrics.subtitles
+				lyrics.subtitles.clone()
 			} else {
-				lyrics.lyrics
+				lyrics.lyrics.clone()
 			};
 		}
 	}
@@ -1146,16 +1164,17 @@ pub async fn get_lyrics_by_song_id(
 			if !subsonic_ctx.visibility.allows_track_id(id) {
 				(None, None)
 			} else {
-				match api.get_track(id).await {
+				match api.get_track_arc(id).await {
 					Ok(track) if subsonic_ctx.visibility.allows_track(&track) => {
-						let lyrics = api.get_lyrics(id).await.ok();
+						let lyrics = api.get_lyrics_arc(id).await.ok();
 						(Some(track), lyrics)
 					}
 					_ => (None, None),
 				}
 			}
 		} else {
-			let (track_res, lyrics_res) = tokio::join!(api.get_track(id), api.get_lyrics(id));
+			let (track_res, lyrics_res) =
+				tokio::join!(api.get_track_arc(id), api.get_lyrics_arc(id));
 			(track_res.ok(), lyrics_res.ok())
 		}
 	} else {
@@ -1163,8 +1182,8 @@ pub async fn get_lyrics_by_song_id(
 	};
 
 	let structured_lyrics = lyrics_opt
-		.as_ref()
-		.map(|lyrics| build_structured_lyrics(lyrics, track_opt.as_ref()))
+		.as_deref()
+		.map(|lyrics| build_structured_lyrics(lyrics, track_opt.as_deref()))
 		.unwrap_or_default();
 
 	SubsonicResponder(
@@ -1879,7 +1898,7 @@ mod tests {
 
 	#[actix_web::test]
 	async fn test_get_lyrics_by_song_id_empty_and_blocked_returns_empty_list() {
-		use crate::api::subsonic::middleware::SubsonicContext;
+		use crate::api::subsonic::middleware::{SubsonicContext, SubsonicContextInner};
 		use crate::api::subsonic::visibility::VisibilityPolicy;
 		use crate::tidal::session::{Session, SessionOptions};
 		use crate::util::http_client::MergedQueryString;
@@ -1897,15 +1916,17 @@ mod tests {
 		let post_req = test::TestRequest::post()
 			.uri("/rest/getLyricsBySongId")
 			.to_http_request();
-		post_req.extensions_mut().insert(SubsonicContext {
-			user: "alice".to_string(),
-			format: "json".to_string(),
-			tidal_api: TidalApi::new(Arc::clone(&session), false),
-			use_playlists: true,
-			use_favorites: true,
-			use_event_batch: false,
-			visibility: VisibilityPolicy::new([], [], [42]),
-		});
+		post_req
+			.extensions_mut()
+			.insert(SubsonicContext::new(SubsonicContextInner {
+				user: "alice".to_string(),
+				format: "json",
+				tidal_api: TidalApi::new(Arc::clone(&session), false),
+				use_playlists: true,
+				use_favorites: true,
+				use_event_batch: false,
+				visibility: VisibilityPolicy::new([], [], [42]),
+			}));
 		post_req
 			.extensions_mut()
 			.insert(MergedQueryString("id=42&f=json".to_string()));
@@ -1937,15 +1958,17 @@ mod tests {
 		let xml_req = test::TestRequest::get()
 			.uri("/rest/getLyricsBySongId?id=not-a-number&f=xml")
 			.to_http_request();
-		xml_req.extensions_mut().insert(SubsonicContext {
-			user: "alice".to_string(),
-			format: "xml".to_string(),
-			tidal_api: TidalApi::new(session, false),
-			use_playlists: true,
-			use_favorites: true,
-			use_event_batch: false,
-			visibility: VisibilityPolicy::default(),
-		});
+		xml_req
+			.extensions_mut()
+			.insert(SubsonicContext::new(SubsonicContextInner {
+				user: "alice".to_string(),
+				format: "xml",
+				tidal_api: TidalApi::new(session, false),
+				use_playlists: true,
+				use_favorites: true,
+				use_event_batch: false,
+				visibility: VisibilityPolicy::default(),
+			}));
 		let query_xml = QsQuery::<GetLyricsQuery>::from_request(&xml_req, &mut payload)
 			.await
 			.expect("XML query extraction");

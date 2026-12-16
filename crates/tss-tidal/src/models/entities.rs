@@ -666,21 +666,33 @@ macro_rules! impl_cacheable {
 				if $cache_static.contains_key(&self.id) {
 					return;
 				}
-				if let Ok(handle) = tokio::runtime::Handle::try_current() {
-					let mut item = self.clone();
-					item.shrink_for_cache();
-					handle.spawn(async move {
-						$cache_static.insert(item.id, item).await;
-					});
-				}
+				let mut item = self.clone();
+				item.shrink_for_cache();
+				$cache_static.insert(item.id, std::sync::Arc::new(item));
 			}
 
-			pub(crate) async fn cache_owned(mut self) {
+			pub fn cache_owned(mut self) {
 				if $cache_static.contains_key(&self.id) {
 					return;
 				}
 				self.shrink_for_cache();
-				$cache_static.insert(self.id, self).await;
+				$cache_static.insert(self.id, std::sync::Arc::new(self));
+			}
+
+			pub fn cache_arc(item: std::sync::Arc<Self>) {
+				if $cache_static.contains_key(&item.id) {
+					return;
+				}
+				$cache_static.insert(item.id, item);
+			}
+
+			pub fn into_cached_arc(mut self) -> std::sync::Arc<Self> {
+				self.shrink_for_cache();
+				let item = std::sync::Arc::new(self);
+				if !$cache_static.contains_key(&item.id) {
+					$cache_static.insert(item.id, std::sync::Arc::clone(&item));
+				}
+				item
 			}
 		}
 	};
@@ -862,19 +874,15 @@ mod tests {
 		assert!(track.estimated_bytes() < before_bytes);
 	}
 
-	#[tokio::test]
-	async fn test_cache_skips_existing_entries() {
+	#[test]
+	fn test_cache_skips_existing_entries_and_accepts_arc() {
 		let id = 999_888_777;
-		ALBUM_CACHE
-			.insert(
-				id,
-				Album {
-					id,
-					title: "Original".to_string(),
-					..Default::default()
-				},
-			)
-			.await;
+		let original = std::sync::Arc::new(Album {
+			id,
+			title: "Original".to_string(),
+			..Default::default()
+		});
+		Album::cache_arc(std::sync::Arc::clone(&original));
 
 		let duplicate = Album {
 			id,
@@ -882,11 +890,23 @@ mod tests {
 			..Default::default()
 		};
 		duplicate.cache();
-		duplicate.cache_owned().await;
-		tokio::task::yield_now().await;
+		Album::cache_arc(std::sync::Arc::new(duplicate.clone()));
+		duplicate.cache_owned();
 
-		let cached = ALBUM_CACHE.get(&id).await.expect("album cached");
+		let cached = ALBUM_CACHE.get(&id).expect("album cached");
+		assert!(std::sync::Arc::ptr_eq(&original, &cached));
 		assert_eq!(cached.title, "Original");
-		ALBUM_CACHE.invalidate(&id).await;
+		ALBUM_CACHE.invalidate(&id);
+
+		let id2 = 999_888_778;
+		let inserted = Album {
+			id: id2,
+			title: "Inserted".to_string(),
+			..Default::default()
+		}
+		.into_cached_arc();
+		let cached2 = ALBUM_CACHE.get(&id2).expect("second album cached");
+		assert!(std::sync::Arc::ptr_eq(&inserted, &cached2));
+		ALBUM_CACHE.invalidate(&id2);
 	}
 }

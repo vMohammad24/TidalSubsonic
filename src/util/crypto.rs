@@ -129,7 +129,11 @@ impl CryptoCipher {
 			.map_err(|_| CryptoError::DecryptionFailed("Invalid UTF-8".into()))
 	}
 
-	pub fn decrypt_eq(&self, encrypted_b64: &str, expected: &[u8]) -> Result<bool, CryptoError> {
+	pub fn with_decrypted<R>(
+		&self,
+		encrypted_b64: &str,
+		f: impl FnOnce(&[u8]) -> R,
+	) -> Result<R, CryptoError> {
 		if base64::decoded_len_estimate(encrypted_b64.len()) <= STACK_BUF_LEN {
 			let mut stack_buf = [0u8; STACK_BUF_LEN];
 			match base64::engine::general_purpose::STANDARD
@@ -137,9 +141,9 @@ impl CryptoCipher {
 			{
 				Ok(decoded_len) => {
 					let payload = self.decrypt_in_place(&mut stack_buf[..decoded_len])?;
-					let matched = crate::util::constant_time_eq(payload, expected);
+					let out = f(payload);
 					payload.fill(0);
-					return Ok(matched);
+					return Ok(out);
 				}
 				Err(base64::DecodeSliceError::DecodeError(err)) => {
 					return Err(CryptoError::Base64Decode(err));
@@ -150,9 +154,15 @@ impl CryptoCipher {
 
 		let mut combined = base64::engine::general_purpose::STANDARD.decode(encrypted_b64)?;
 		let payload = self.decrypt_in_place(&mut combined)?;
-		let matched = crate::util::constant_time_eq(payload, expected);
+		let out = f(payload);
 		payload.fill(0);
-		Ok(matched)
+		Ok(out)
+	}
+
+	pub fn decrypt_eq(&self, encrypted_b64: &str, expected: &[u8]) -> Result<bool, CryptoError> {
+		self.with_decrypted(encrypted_b64, |payload| {
+			crate::util::constant_time_eq(payload, expected)
+		})
 	}
 }
 
@@ -223,6 +233,13 @@ pub fn decrypt_string(encrypted_b64: &str) -> Result<String, CryptoError> {
 
 pub fn decrypt_and_compare(encrypted_b64: &str, expected: &[u8]) -> Result<bool, CryptoError> {
 	global_cipher()?.decrypt_eq(encrypted_b64, expected)
+}
+
+pub fn with_decrypted<R>(
+	encrypted_b64: &str,
+	f: impl FnOnce(&[u8]) -> R,
+) -> Result<R, CryptoError> {
+	global_cipher()?.with_decrypted(encrypted_b64, f)
 }
 
 #[cfg(test)]

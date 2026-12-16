@@ -126,62 +126,69 @@ struct PortalItem {
 }
 
 impl PortalItem {
-	fn artist(api: &TidalApi, artist: Artist) -> Self {
+	fn artist(api: &TidalApi, artist: &Artist) -> Self {
 		Self {
 			kind: BlockedEntityKind::Artist,
 			id: artist.id,
-			title: artist.name,
+			title: artist.name.clone(),
 			subtitle: String::new(),
 			image_url: image_url(api, artist.picture.as_deref()),
 			blocked: false,
 		}
 	}
 
-	fn album(api: &TidalApi, album: Album) -> Self {
+	fn album(api: &TidalApi, album: &Album) -> Self {
 		let artist_name = album
 			.artist
-			.map(|artist| artist.name)
+			.as_ref()
+			.map(|artist| artist.name.as_str())
 			.filter(|name| !name.is_empty())
 			.or_else(|| {
-				album.artists.and_then(|mut artists| {
-					if artists.is_empty() {
-						None
-					} else {
-						Some(artists.swap_remove(0).name)
-					}
-				})
+				album
+					.artists
+					.as_deref()
+					.and_then(|artists| artists.first())
+					.map(|artist| artist.name.as_str())
 			})
-			.unwrap_or_default();
+			.unwrap_or_default()
+			.to_owned();
 		let img = image_url(api, album.cover.as_deref());
 		Self {
 			kind: BlockedEntityKind::Album,
 			id: album.id,
-			title: album.title,
+			title: album.title.clone(),
 			subtitle: artist_name,
 			image_url: img,
 			blocked: false,
 		}
 	}
 
-	fn track(api: &TidalApi, mut track: Track) -> Self {
+	fn track(api: &TidalApi, track: &Track) -> Self {
 		let artist_name = if !track.artist.name.is_empty() {
-			std::mem::take(&mut track.artist.name)
-		} else if !track.artists.is_empty() {
-			track.artists.swap_remove(0).name
+			track.artist.name.as_str()
+		} else if let Some(first) = track.artists.first() {
+			first.name.as_str()
 		} else {
-			String::new()
+			""
 		};
-		let subtitle = match (artist_name.is_empty(), track.album.title.is_empty()) {
-			(false, false) => format!("{artist_name} · {}", track.album.title),
-			(false, true) => artist_name,
-			(true, false) => track.album.title,
+		let album_title = track.album.title.as_str();
+		let subtitle = match (artist_name.is_empty(), album_title.is_empty()) {
+			(false, false) => {
+				let mut out = String::with_capacity(artist_name.len() + 3 + album_title.len());
+				out.push_str(artist_name);
+				out.push_str(" · ");
+				out.push_str(album_title);
+				out
+			}
+			(false, true) => artist_name.to_owned(),
+			(true, false) => album_title.to_owned(),
 			(true, true) => String::new(),
 		};
 		let img = image_url(api, track.album.cover.as_deref());
 		Self {
 			kind: BlockedEntityKind::Track,
 			id: track.id,
-			title: track.title,
+			title: track.title.clone(),
 			subtitle,
 			image_url: img,
 			blocked: false,
@@ -232,7 +239,7 @@ struct RecentItem {
 }
 
 impl RecentItem {
-	fn new(api: &TidalApi, track: Track, played_at: DateTime<Utc>) -> Self {
+	fn new(api: &TidalApi, track: &Track, played_at: DateTime<Utc>) -> Self {
 		let album_id = track.album.id;
 		let artist_id = track.artist.id;
 		Self {
@@ -474,7 +481,7 @@ async fn dashboard(
 		if search_query.is_empty() {
 			None
 		} else {
-			Some(api.search(search_query, 12, 0).await)
+			Some(api.search_arc(search_query, 12, 0).await)
 		}
 	};
 	let db_fut = async {
@@ -500,20 +507,20 @@ async fn dashboard(
 			Ok(search) => {
 				results.artists = search
 					.artists
-					.into_iter()
-					.flat_map(|v| v.items)
+					.iter()
+					.flat_map(|v| &v.items)
 					.map(|artist| PortalItem::artist(&api, artist))
 					.collect();
 				results.albums = search
 					.albums
-					.into_iter()
-					.flat_map(|v| v.items)
+					.iter()
+					.flat_map(|v| &v.items)
 					.map(|album| PortalItem::album(&api, album))
 					.collect();
 				results.tracks = search
 					.tracks
-					.into_iter()
-					.flat_map(|v| v.items)
+					.iter()
+					.flat_map(|v| &v.items)
 					.map(|track| PortalItem::track(&api, track))
 					.collect();
 			}
@@ -540,10 +547,10 @@ async fn dashboard(
 	let mut recent = crate::util::fetch_concurrently_iter(recent_ids, 12, |(id, played_at)| {
 		let api = &api;
 		async move {
-			api.get_track(id)
+			api.get_track_arc(id)
 				.await
 				.ok()
-				.map(|track| RecentItem::new(api, track, played_at))
+				.map(|track| RecentItem::new(api, &track, played_at))
 		}
 	})
 	.await;
@@ -597,17 +604,17 @@ async fn block(
 	let api = TidalApi::new(session, true);
 	let canonical = match kind {
 		BlockedEntityKind::Artist => api
-			.get_artist(form.id)
+			.get_artist_arc(form.id)
 			.await
-			.map(|artist| PortalItem::artist(&api, artist)),
+			.map(|artist| PortalItem::artist(&api, &artist)),
 		BlockedEntityKind::Album => api
-			.get_album(form.id)
+			.get_album_arc(form.id)
 			.await
-			.map(|album| PortalItem::album(&api, album)),
+			.map(|album| PortalItem::album(&api, &album)),
 		BlockedEntityKind::Track => api
-			.get_track(form.id)
+			.get_track_arc(form.id)
 			.await
-			.map(|track| PortalItem::track(&api, track)),
+			.map(|track| PortalItem::track(&api, &track)),
 	};
 	let Ok(canonical) = canonical else {
 		return redirect("/portal?error=not_found");

@@ -113,24 +113,24 @@ impl Equivalent<SearchCacheKey> for SearchCacheKeyRef<'_> {
 	}
 }
 
-pub static ALBUM_CACHE: LazyLock<Cache<i64, Album>> = LazyLock::new(|| {
-	Cache::builder()
+pub static ALBUM_CACHE: LazyLock<SyncCache<i64, Arc<Album>>> = LazyLock::new(|| {
+	SyncCache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.weigher(|_k, v: &Album| clamp_weight(v.estimated_bytes()))
+		.weigher(|_k, v: &Arc<Album>| clamp_weight(v.estimated_bytes()))
 		.max_capacity(ALBUM_CACHE_MAX_BYTES)
 		.build()
 });
-pub static TRACK_CACHE: LazyLock<Cache<i64, Track>> = LazyLock::new(|| {
-	Cache::builder()
+pub static TRACK_CACHE: LazyLock<SyncCache<i64, Arc<Track>>> = LazyLock::new(|| {
+	SyncCache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.weigher(|_k, v: &Track| clamp_weight(v.estimated_bytes()))
+		.weigher(|_k, v: &Arc<Track>| clamp_weight(v.estimated_bytes()))
 		.max_capacity(TRACK_CACHE_MAX_BYTES)
 		.build()
 });
-pub static ARTIST_CACHE: LazyLock<Cache<i64, Artist>> = LazyLock::new(|| {
-	Cache::builder()
+pub static ARTIST_CACHE: LazyLock<SyncCache<i64, Arc<Artist>>> = LazyLock::new(|| {
+	SyncCache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.weigher(|_k, v: &Artist| clamp_weight(v.estimated_bytes()))
+		.weigher(|_k, v: &Arc<Artist>| clamp_weight(v.estimated_bytes()))
 		.max_capacity(ARTIST_CACHE_MAX_BYTES)
 		.build()
 });
@@ -331,7 +331,7 @@ impl TidalApi {
 				if let Ok(albums) = albums_res {
 					for album in albums.items {
 						let id = album.item.id;
-						album.item.cache_owned().await;
+						album.item.cache_owned();
 						favorites.insert(id, CompactDate::from_string(album.created));
 					}
 				}
@@ -339,7 +339,7 @@ impl TidalApi {
 				if let Ok(tracks) = tracks_res {
 					for track in tracks.items {
 						let id = track.item.id;
-						track.item.cache_owned().await;
+						track.item.cache_owned();
 						favorites.insert(id, CompactDate::from_string(track.created));
 						if favorite_track_ids.len() < 5 {
 							favorite_track_ids.push(id);
@@ -350,7 +350,7 @@ impl TidalApi {
 				if let Ok(artists) = artists_res {
 					for artist in artists.items {
 						let id = artist.item.id;
-						artist.item.cache_owned().await;
+						artist.item.cache_owned();
 						favorites.insert(id, CompactDate::from_string(artist.created));
 						if favorite_artist_ids.len() < 20 {
 							favorite_artist_ids.push(id);
@@ -372,7 +372,7 @@ impl TidalApi {
 									Ok(page) => {
 										let count = page.items.len();
 										for track in page.items {
-											track.cache_owned().await;
+											track.cache_owned();
 										}
 
 										if count < limit as usize {
@@ -410,7 +410,7 @@ impl TidalApi {
 								api.get_track_recommendations(*fav_track_id, 20, 0).await
 							{
 								for rec in recs.items {
-									rec.track.cache_owned().await;
+									rec.track.cache_owned();
 								}
 							}
 						}
@@ -421,7 +421,7 @@ impl TidalApi {
 								api.get_artist_top_tracks(*fav_artist_id, 20, 0).await
 							{
 								for track in tracks.items {
-									track.cache_owned().await;
+									track.cache_owned();
 								}
 							}
 						}
@@ -433,20 +433,20 @@ impl TidalApi {
 		}
 	}
 
-	async fn get_cached_entity<T, F, Fut>(
+	async fn get_cached_entity_arc<T, F, Fut>(
 		&self,
 		cache_name: &'static str,
-		cache: &moka::future::Cache<i64, T>,
+		cache: &SyncCache<i64, Arc<T>>,
 		id: i64,
 		shrink: fn(&mut T),
 		fetch: F,
-	) -> Result<T, TidalError>
+	) -> Result<Arc<T>, TidalError>
 	where
-		T: Clone + Send + Sync + 'static,
+		T: Send + Sync + 'static,
 		F: FnOnce() -> Fut,
 		Fut: std::future::Future<Output = Result<T, TidalError>>,
 	{
-		if let Some(entity) = cache.get(&id).await {
+		if let Some(entity) = cache.get(&id) {
 			self.session
 				.observe_cache_access(cache_name, "hit", cache.entry_count());
 			return Ok(entity);
@@ -455,14 +455,15 @@ impl TidalApi {
 			.observe_cache_access(cache_name, "miss", cache.entry_count());
 		let mut entity = fetch().await?;
 		shrink(&mut entity);
-		cache.insert(id, entity.clone()).await;
+		let entity = Arc::new(entity);
+		cache.insert(id, Arc::clone(&entity));
 		self.session
 			.observe_cache_access(cache_name, "insert", cache.entry_count());
 		Ok(entity)
 	}
 
-	pub async fn get_album(&self, album_id: i64) -> Result<Album, TidalError> {
-		self.get_cached_entity(
+	pub async fn get_album_arc(&self, album_id: i64) -> Result<Arc<Album>, TidalError> {
+		self.get_cached_entity_arc(
 			"album",
 			&ALBUM_CACHE,
 			album_id,
@@ -479,8 +480,14 @@ impl TidalApi {
 		.await
 	}
 
-	pub async fn get_track(&self, track_id: i64) -> Result<Track, TidalError> {
-		self.get_cached_entity(
+	pub async fn get_album(&self, album_id: i64) -> Result<Album, TidalError> {
+		self.get_album_arc(album_id)
+			.await
+			.map(|album| (*album).clone())
+	}
+
+	pub async fn get_track_arc(&self, track_id: i64) -> Result<Arc<Track>, TidalError> {
+		self.get_cached_entity_arc(
 			"track",
 			&TRACK_CACHE,
 			track_id,
@@ -495,6 +502,12 @@ impl TidalApi {
 			},
 		)
 		.await
+	}
+
+	pub async fn get_track(&self, track_id: i64) -> Result<Track, TidalError> {
+		self.get_track_arc(track_id)
+			.await
+			.map(|track| (*track).clone())
 	}
 
 	pub async fn get_track_recommendations(
@@ -529,8 +542,8 @@ impl TidalApi {
 			.await
 	}
 
-	pub async fn get_artist(&self, artist_id: i64) -> Result<Artist, TidalError> {
-		self.get_cached_entity(
+	pub async fn get_artist_arc(&self, artist_id: i64) -> Result<Arc<Artist>, TidalError> {
+		self.get_cached_entity_arc(
 			"artist",
 			&ARTIST_CACHE,
 			artist_id,
@@ -545,6 +558,12 @@ impl TidalApi {
 			},
 		)
 		.await
+	}
+
+	pub async fn get_artist(&self, artist_id: i64) -> Result<Artist, TidalError> {
+		self.get_artist_arc(artist_id)
+			.await
+			.map(|artist| (*artist).clone())
 	}
 
 	pub async fn get_artist_bio_arc(&self, artist_id: i64) -> Result<Arc<ArtistBio>, TidalError> {
@@ -962,32 +981,29 @@ impl TidalApi {
 		self.session
 			.observe_cache_access("search", "insert", SEARCH_CACHE.entry_count());
 
-		let res_for_cache = Arc::clone(&result);
-		tokio::spawn(async move {
-			if let Some(ref tracks) = res_for_cache.tracks {
-				for track in &tracks.items {
-					if !TRACK_CACHE.contains_key(&track.id) {
-						TRACK_CACHE.insert(track.id, track.clone()).await;
-					}
+		if let Some(ref tracks) = result.tracks {
+			for track in &tracks.items {
+				if !TRACK_CACHE.contains_key(&track.id) {
+					TRACK_CACHE.insert(track.id, Arc::new(track.clone()));
 				}
 			}
+		}
 
-			if let Some(ref albums) = res_for_cache.albums {
-				for album in &albums.items {
-					if !ALBUM_CACHE.contains_key(&album.id) {
-						ALBUM_CACHE.insert(album.id, album.clone()).await;
-					}
+		if let Some(ref albums) = result.albums {
+			for album in &albums.items {
+				if !ALBUM_CACHE.contains_key(&album.id) {
+					ALBUM_CACHE.insert(album.id, Arc::new(album.clone()));
 				}
 			}
+		}
 
-			if let Some(ref artists) = res_for_cache.artists {
-				for artist in &artists.items {
-					if !ARTIST_CACHE.contains_key(&artist.id) {
-						ARTIST_CACHE.insert(artist.id, artist.clone()).await;
-					}
+		if let Some(ref artists) = result.artists {
+			for artist in &artists.items {
+				if !ARTIST_CACHE.contains_key(&artist.id) {
+					ARTIST_CACHE.insert(artist.id, Arc::new(artist.clone()));
 				}
 			}
-		});
+		}
 
 		Ok(result)
 	}
@@ -1466,13 +1482,24 @@ impl TidalApi {
 			.await
 	}
 
-	pub async fn add_tracks_to_playlist(
+	pub async fn add_tracks_to_playlist<S: AsRef<str>>(
 		&self,
 		playlist_id: &str,
-		track_ids: &[&str],
+		track_ids: &[S],
 	) -> Result<(), TidalError> {
 		let playlist_id = encode_path_segment(playlist_id)?;
-		let joined = track_ids.join(",");
+		let joined_cap: usize = track_ids
+			.iter()
+			.map(|id| id.as_ref().len())
+			.sum::<usize>()
+			.saturating_add(track_ids.len().saturating_sub(1));
+		let mut joined = String::with_capacity(joined_cap);
+		for (i, id) in track_ids.iter().enumerate() {
+			if i > 0 {
+				joined.push(',');
+			}
+			joined.push_str(id.as_ref());
+		}
 		let body = [
 			("trackIds", joined.as_str()),
 			("onArtifactNotFound", "FAIL"),
@@ -2108,5 +2135,83 @@ mod tests {
 		let paths = seen_paths.lock().unwrap();
 		assert_eq!(paths.len(), 1);
 		assert!(paths[0].starts_with("/genres/R%26B/tracks?"));
+	}
+
+	#[tokio::test]
+	async fn test_entity_arc_caches_and_generic_add_tracks_to_playlist() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let calls_srv = Arc::clone(&calls);
+		let posted_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+		let posted_bodies_srv = Arc::clone(&posted_bodies);
+
+		let server = MockServer::start(move |req: MockRequest| {
+			let calls = Arc::clone(&calls_srv);
+			let posted = Arc::clone(&posted_bodies_srv);
+			async move {
+				calls.fetch_add(1, Ordering::SeqCst);
+				if req.path.starts_with("/albums/") {
+					MockResponse::json(200, r#"{"id":66001,"title":"Arc Album"}"#)
+				} else if req.path.starts_with("/tracks/") {
+					MockResponse::json(200, r#"{"id":66002,"title":"Arc Track"}"#)
+				} else if req.path.starts_with("/artists/") {
+					MockResponse::json(200, r#"{"id":66003,"name":"Arc Artist"}"#)
+				} else if req.path.starts_with("/playlists/") && req.path.contains("/items") {
+					posted.lock().unwrap().push(req.body);
+					MockResponse::json(200, "")
+				} else {
+					MockResponse::json(404, r#"{"error":"not_found"}"#)
+				}
+			}
+		})
+		.await;
+
+		ALBUM_CACHE.invalidate(&66001);
+		TRACK_CACHE.invalidate(&66002);
+		ARTIST_CACHE.invalidate(&66003);
+
+		let creds = TidalCredentials::new("api-tok", "cid", "csec");
+		let session = Arc::new(
+			Session::new(
+				SessionOptions {
+					country_code: Some("US".to_string()),
+					access_token: Some("tok".to_string()),
+					credentials: Some(creds),
+					..Default::default()
+				},
+				None,
+			)
+			.with_test_endpoints(server.base_url.clone(), server.base_url.clone()),
+		);
+		let api = TidalApi::new(session, false);
+
+		let a1 = api.get_album_arc(66001).await.expect("album1");
+		let a2 = api.get_album_arc(66001).await.expect("album2");
+		assert!(Arc::ptr_eq(&a1, &a2));
+
+		let t1 = api.get_track_arc(66002).await.expect("track1");
+		let t2 = api.get_track_arc(66002).await.expect("track2");
+		assert!(Arc::ptr_eq(&t1, &t2));
+
+		let ar1 = api.get_artist_arc(66003).await.expect("artist1");
+		let ar2 = api.get_artist_arc(66003).await.expect("artist2");
+		assert!(Arc::ptr_eq(&ar1, &ar2));
+		assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+		let owned_ids = vec!["101".to_string(), "202".to_string()];
+		api.add_tracks_to_playlist("pl-1", &owned_ids)
+			.await
+			.expect("add String slice");
+		api.add_tracks_to_playlist("pl-1", &["303", "404"])
+			.await
+			.expect("add &str slice");
+
+		let bodies = posted_bodies.lock().unwrap();
+		assert_eq!(bodies.len(), 2);
+		assert!(bodies[0].contains("trackIds=101%2C202"));
+		assert!(bodies[1].contains("trackIds=303%2C404"));
+
+		ALBUM_CACHE.invalidate(&66001);
+		TRACK_CACHE.invalidate(&66002);
+		ARTIST_CACHE.invalidate(&66003);
 	}
 }

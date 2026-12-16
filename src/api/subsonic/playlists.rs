@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::api::subsonic::mapping::{
 	map_local_playlist_into_subsonic, map_tidal_playlist_into_subsonic,
-	map_tidal_track_into_subsonic_with_starred, map_tidal_tracks_batch,
+	map_tidal_track_ref_with_starred, map_tidal_tracks_batch,
 };
 use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{
@@ -379,16 +379,14 @@ pub async fn create_playlist(
 
 			if let Some(ids) = query.song_ids.as_deref()
 				&& !ids.is_empty()
+				&& let Err(e) = api.add_tracks_to_playlist(playlist_id, ids).await
 			{
-				let ids_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-				if let Err(e) = api.add_tracks_to_playlist(playlist_id, &ids_refs).await {
-					tracing::error!(
-						playlist_id = %playlist_id,
-						error = %e,
-						"Failed to add tracks to Tidal playlist during replacement"
-					);
-					return SubsonicResponder(map_tidal_playlist_error(&e));
-				}
+				tracing::error!(
+					playlist_id = %playlist_id,
+					error = %e,
+					"Failed to add tracks to Tidal playlist during replacement"
+				);
+				return SubsonicResponder(map_tidal_playlist_error(&e));
 			}
 		}
 
@@ -464,9 +462,8 @@ pub async fn create_playlist(
 			if let Some(ids) = &query.song_ids
 				&& !ids.is_empty()
 			{
-				let ids_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
 				if let Err(e) = api
-					.add_tracks_to_playlist(&returned_playlist.uuid, &ids_refs)
+					.add_tracks_to_playlist(&returned_playlist.uuid, ids)
 					.await
 				{
 					tracing::error!(
@@ -719,19 +716,14 @@ pub async fn update_playlist(
 
 		if let Some(ids) = &query.song_id_to_add
 			&& !ids.is_empty()
+			&& let Err(e) = api.add_tracks_to_playlist(&query.playlist_id, ids).await
 		{
-			let ids_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-			if let Err(e) = api
-				.add_tracks_to_playlist(&query.playlist_id, &ids_refs)
-				.await
-			{
-				tracing::error!(
-					playlist_id = %query.playlist_id,
-					error = %e,
-					"Failed to add tracks to Tidal playlist"
-				);
-				return SubsonicResponder(map_tidal_playlist_error(&e));
-			}
+			tracing::error!(
+				playlist_id = %query.playlist_id,
+				error = %e,
+				"Failed to add tracks to Tidal playlist"
+			);
+			return SubsonicResponder(map_tidal_playlist_error(&e));
 		}
 	}
 
@@ -765,7 +757,7 @@ pub async fn get_playlists(
 				None
 			}
 		};
-		let (playlists_opt, mixes_res) = tokio::join!(user_playlists_fut, api.get_user_mixes());
+		let (playlists_opt, mixes_res) = tokio::join!(user_playlists_fut, api.get_user_mixes_arc());
 
 		if let Some(playlists_result) = playlists_opt {
 			all_playlists.reserve(playlists_result.items.len());
@@ -834,7 +826,7 @@ pub async fn get_playlist(
 						.map_err(|e| tracing::error!(track_id = %track_id, error = ?e, "Failed to parse mix track ID"))
 						.ok()?;
 					let track = api
-						.get_track(track_id_i64)
+						.get_track_arc(track_id_i64)
 						.await
 						.map_err(|e| tracing::warn!(track_id = %track_id_i64, error = ?e, "Failed to fetch track for mix playlist"))
 						.ok()?;
@@ -842,8 +834,8 @@ pub async fn get_playlist(
 						return None;
 					}
 					let starred = starred_ref.read();
-					Some(map_tidal_track_into_subsonic_with_starred(
-						track, &starred, None, None,
+					Some(map_tidal_track_ref_with_starred(
+						&track, &starred, None, None,
 					))
 				})
 				.await;
@@ -885,38 +877,39 @@ pub async fn get_playlist(
 			}
 		};
 
-		match db.get_local_playlist(id, &subsonic_ctx.user).await {
-			Ok(Some(playlist)) => {
+		match db
+			.get_local_playlist_with_tracks(id, &subsonic_ctx.user)
+			.await
+		{
+			Ok(Some((playlist, track_ids))) => {
 				let mut sub_playlist = map_local_playlist_into_subsonic(playlist);
 
-				if let Ok(track_ids) = db.get_local_playlist_tracks(id, &subsonic_ctx.user).await {
-					let ctx = &*subsonic_ctx;
-					let starred_lookup = ctx.starred_lookup();
-					let starred_ref = &starred_lookup;
+				let ctx = &*subsonic_ctx;
+				let starred_lookup = ctx.starred_lookup();
+				let starred_ref = &starred_lookup;
 
-					let songs = crate::util::fetch_concurrently(track_ids, 50, |track_id| async move {
-						let track_id_i64 = track_id
-							.parse::<i64>()
-							.map_err(|e| tracing::error!(track_id = %track_id, error = ?e, "Failed to parse track ID"))
-							.ok()?;
-						let track = api
-							.get_track(track_id_i64)
-							.await
-							.map_err(|e| tracing::warn!(track_id = %track_id_i64, error = ?e, "Failed to fetch track for playlist"))
-							.ok()?;
-						if !ctx.visibility.allows_track(&track) {
-							return None;
-						}
-						let starred = starred_ref.read();
-						Some(map_tidal_track_into_subsonic_with_starred(
-							track, &starred, None, None,
-						))
-					})
-					.await;
+				let songs = crate::util::fetch_concurrently(track_ids, 50, |track_id| async move {
+					let track_id_i64 = track_id
+						.parse::<i64>()
+						.map_err(|e| tracing::error!(track_id = %track_id, error = ?e, "Failed to parse track ID"))
+						.ok()?;
+					let track = api
+						.get_track_arc(track_id_i64)
+						.await
+						.map_err(|e| tracing::warn!(track_id = %track_id_i64, error = ?e, "Failed to fetch track for playlist"))
+						.ok()?;
+					if !ctx.visibility.allows_track(&track) {
+						return None;
+					}
+					let starred = starred_ref.read();
+					Some(map_tidal_track_ref_with_starred(
+						&track, &starred, None, None,
+					))
+				})
+				.await;
 
-					sub_playlist.entry = Some(songs);
-					set_playlist_entries(&mut sub_playlist);
-				}
+				sub_playlist.entry = Some(songs);
+				set_playlist_entries(&mut sub_playlist);
 
 				let mut resp = SubsonicResponseWrapper::ok();
 				resp.response.playlist = Some(sub_playlist);

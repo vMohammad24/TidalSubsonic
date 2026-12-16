@@ -21,14 +21,6 @@ pub fn with_merged_query_string<R>(req: &HttpRequest, f: impl FnOnce(&str) -> R)
 	}
 }
 
-pub fn merged_query_string(req: &HttpRequest) -> Cow<'_, str> {
-	if let Some(merged) = req.extensions().get::<MergedQueryString>() {
-		Cow::Owned(merged.0.clone())
-	} else {
-		Cow::Borrowed(req.query_string())
-	}
-}
-
 pub fn deserialize_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
 where
 	D: Deserializer<'de>,
@@ -162,11 +154,14 @@ mod tests {
 		let req = actix_test::TestRequest::get()
 			.uri("/rest/test?id=from_url")
 			.to_http_request();
-		assert_eq!(merged_query_string(&req), "id=from_url");
+		assert_eq!(with_merged_query_string(&req, str::to_owned), "id=from_url");
 
 		req.extensions_mut()
 			.insert(MergedQueryString("id=from_body&size=300".to_string()));
-		assert_eq!(merged_query_string(&req), "id=from_body&size=300");
+		assert_eq!(
+			with_merged_query_string(&req, str::to_owned),
+			"id=from_body&size=300"
+		);
 	}
 
 	#[actix_web::test]
