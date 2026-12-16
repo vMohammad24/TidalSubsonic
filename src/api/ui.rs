@@ -1,20 +1,91 @@
 use actix_session::Session;
+use actix_web::http::header;
 use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use askama::Template;
 use serde::Deserialize;
 
+use crate::api::users::{check_create_user_rate_limit, validate_new_user_credentials};
 use crate::tidal::manager::TidalClientManager;
 use crate::util::crypto;
 use crate::util::session::{
-	StatusMessage, UserInfo, extract_user_id, get_flash, get_users_info, set_flash,
+	StatusMessage, UserInfo, extract_user_id, extract_web_session, get_flash, get_users_info,
+	set_flash,
 };
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HomeNotice {
+	LoggedOut,
+	AccountDeleted,
+}
+
+impl HomeNotice {
+	pub(crate) fn from_code(code: &str) -> Option<Self> {
+		match code {
+			"logged_out" => Some(Self::LoggedOut),
+			"account_deleted" => Some(Self::AccountDeleted),
+			_ => None,
+		}
+	}
+
+	pub(crate) fn message(self) -> &'static str {
+		match self {
+			Self::LoggedOut => "You have been logged out successfully.",
+			Self::AccountDeleted => "Your account has been deleted successfully.",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HomeError {
+	DataRequestCooldown,
+}
+
+impl HomeError {
+	pub(crate) fn from_code(code: &str) -> Option<Self> {
+		match code {
+			"data_request_cooldown" => Some(Self::DataRequestCooldown),
+			_ => None,
+		}
+	}
+
+	pub(crate) fn message(self) -> &'static str {
+		match self {
+			Self::DataRequestCooldown => {
+				"You have already requested your data recently. You can request it again after the 30-day cooldown."
+			}
+		}
+	}
+}
+
+#[derive(Deserialize, Default)]
 pub struct HomeQuery {
 	pub logged_out: Option<String>,
 	pub account_deleted: Option<String>,
+	pub notice: Option<String>,
 	pub error: Option<String>,
-	pub success: Option<String>,
+}
+
+fn resolve_home_status(query: &HomeQuery, flash: Option<StatusMessage>) -> Option<StatusMessage> {
+	if let Some(msg) = flash {
+		return Some(msg);
+	}
+	if let Some(err) = query.error.as_deref().and_then(HomeError::from_code) {
+		return Some(StatusMessage::Error(err.message().to_string()));
+	}
+	if let Some(notice) = query.notice.as_deref().and_then(HomeNotice::from_code) {
+		return Some(StatusMessage::Success(notice.message().to_string()));
+	}
+	if query.logged_out.is_some() {
+		return Some(StatusMessage::Success(
+			HomeNotice::LoggedOut.message().to_string(),
+		));
+	}
+	if query.account_deleted.is_some() {
+		return Some(StatusMessage::Success(
+			HomeNotice::AccountDeleted.message().to_string(),
+		));
+	}
+	None
 }
 
 #[derive(Deserialize)]
@@ -103,7 +174,7 @@ pub(crate) async fn render_user_update(
 					.body(response_body)
 			}
 			Err(e) => {
-				tracing::error!("Template error: {}", e);
+				tracing::error!(error = %e, "Template error");
 				HttpResponse::InternalServerError().body("Internal Server Error")
 			}
 		}
@@ -127,34 +198,17 @@ pub async fn home(
 	manager: web::Data<TidalClientManager>,
 ) -> impl Responder {
 	let mut is_authenticated = false;
-	let mut tidal_username = "".to_string();
+	let mut tidal_username = String::new();
 	let mut tidal_user_id = None;
 
-	if let Some(cookie) = req.cookie("tidal_subsonic_wsid") {
-		let session_id = cookie.value();
-		if let Ok(Some((uid, username))) = manager.db.get_web_session(session_id).await {
-			is_authenticated = true;
-			tidal_username = username;
-			tidal_user_id = Some(uid);
-		}
+	if let Some((uid, username)) = extract_web_session(&req, &manager.db).await {
+		is_authenticated = true;
+		tidal_username = username;
+		tidal_user_id = Some(uid);
 	}
 
 	let q = query.into_inner();
-	let status_message = if let Some(err) = q.error {
-		Some(StatusMessage::Error(err))
-	} else if let Some(succ) = q.success {
-		Some(StatusMessage::Success(succ))
-	} else if q.logged_out.is_some() {
-		Some(StatusMessage::Success(
-			"You have been logged out successfully.".to_string(),
-		))
-	} else if q.account_deleted.is_some() {
-		Some(StatusMessage::Success(
-			"Your account has been deleted successfully.".to_string(),
-		))
-	} else {
-		get_flash(&session)
-	};
+	let status_message = resolve_home_status(&q, get_flash(&session));
 
 	let server_url = format!(
 		"{}://{}",
@@ -175,9 +229,12 @@ pub async fn home(
 		users,
 	};
 	match template.render() {
-		Ok(html) => HttpResponse::Ok().content_type("text/html").body(html),
+		Ok(html) => HttpResponse::Ok()
+			.content_type("text/html; charset=utf-8")
+			.insert_header((header::CACHE_CONTROL, "no-store"))
+			.body(html),
 		Err(e) => {
-			tracing::error!("Template error: {}", e);
+			tracing::error!(error = %e, "Template error");
 			HttpResponse::InternalServerError().body("Internal Server Error")
 		}
 	}
@@ -193,17 +250,25 @@ async fn create_user_form(
 		return HttpResponse::Unauthorized().finish();
 	};
 
-	let status = if form.username.trim().is_empty() || form.password.is_empty() {
-		Some(StatusMessage::Error(
-			"Username and password are required".into(),
-		))
-	} else {
-		match crypto::encrypt_string(&form.password) {
+	if !check_create_user_rate_limit(&tidal_user_id) {
+		if req.headers().contains_key("HX-Request") {
+			return HttpResponse::TooManyRequests()
+				.content_type("text/html")
+				.body(
+					r#"<div id="notification" hx-swap-oob="true" class="notification error">Error: Too many requests. Please try again later.</div>"#,
+				);
+		}
+		return HttpResponse::TooManyRequests().body("Too many requests. Please try again later.");
+	}
+
+	let status = match validate_new_user_credentials(&form.username, &form.password) {
+		Err(msg) => Some(StatusMessage::Error(msg.into())),
+		Ok(username) => match crypto::encrypt_string(&form.password) {
 			Ok(encrypted_password) => {
 				if manager
 					.db
 					.create_user(
-						&form.username,
+						username,
 						&tidal_user_id,
 						Some(&encrypted_password),
 						true,
@@ -219,10 +284,10 @@ async fn create_user_form(
 				}
 			}
 			Err(e) => {
-				tracing::error!("Failed to encrypt user password: {}", e);
+				tracing::error!(error = %e, "Failed to encrypt user password");
 				Some(StatusMessage::Error("Failed to create user".into()))
 			}
-		}
+		},
 	};
 
 	render_user_update(&req, &session, &manager, &tidal_user_id, status).await
@@ -300,4 +365,82 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 		.route("/users/create", web::post().to(create_user_form))
 		.route("/users/delete", web::post().to(delete_user_form))
 		.route("/users/features", web::post().to(update_features_form));
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn resolve_home_status_rejects_arbitrary_query_strings() {
+		let injected_error = HomeQuery {
+			error: Some("Click evil.example to reset your password".to_string()),
+			..Default::default()
+		};
+		assert_eq!(resolve_home_status(&injected_error, None), None);
+
+		let unknown_notice = HomeQuery {
+			notice: Some("arbitrary_success_message".to_string()),
+			..Default::default()
+		};
+		assert_eq!(resolve_home_status(&unknown_notice, None), None);
+
+		// Verify arbitrary `?success=...` query parameters are ignored on deserialization.
+		let parsed: HomeQuery =
+			serde_qs::from_str("success=Spoofed+message&error=Spoofed+error").expect("parse");
+		assert_eq!(resolve_home_status(&parsed, None), None);
+	}
+
+	#[test]
+	fn resolve_home_status_maps_fixed_codes_and_prefers_flash() {
+		let logged_out = HomeQuery {
+			notice: Some("logged_out".to_string()),
+			..Default::default()
+		};
+		assert_eq!(
+			resolve_home_status(&logged_out, None),
+			Some(StatusMessage::Success(
+				HomeNotice::LoggedOut.message().to_string()
+			))
+		);
+
+		let deleted = HomeQuery {
+			notice: Some("account_deleted".to_string()),
+			..Default::default()
+		};
+		assert_eq!(
+			resolve_home_status(&deleted, None),
+			Some(StatusMessage::Success(
+				HomeNotice::AccountDeleted.message().to_string()
+			))
+		);
+
+		let legacy_logged_out = HomeQuery {
+			logged_out: Some("true".to_string()),
+			..Default::default()
+		};
+		assert_eq!(
+			resolve_home_status(&legacy_logged_out, None),
+			Some(StatusMessage::Success(
+				HomeNotice::LoggedOut.message().to_string()
+			))
+		);
+
+		let cooldown = HomeQuery {
+			error: Some("data_request_cooldown".to_string()),
+			..Default::default()
+		};
+		assert_eq!(
+			resolve_home_status(&cooldown, None),
+			Some(StatusMessage::Error(
+				HomeError::DataRequestCooldown.message().to_string()
+			))
+		);
+
+		let flash = Some(StatusMessage::Error(
+			"You requested your data on 01/12/2026. You can request it again in 15 days."
+				.to_string(),
+		));
+		assert_eq!(resolve_home_status(&cooldown, flash.clone()), flash);
+	}
 }

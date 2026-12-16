@@ -1,9 +1,39 @@
-use crate::tidal::manager::TidalClientManager;
-use crate::util::crypto;
-use crate::util::session::extract_user_id;
+use std::sync::LazyLock;
+
 use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
+
+use crate::tidal::manager::TidalClientManager;
+use crate::util::crypto;
+use crate::util::rate_limit::RateLimiter;
+use crate::util::session::extract_user_id;
+
+pub const MAX_USERNAME_LEN: usize = 64;
+pub const MAX_PASSWORD_LEN: usize = 128;
+
+static CREATE_USER_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(10, 60));
+
+pub(crate) fn check_create_user_rate_limit(tidal_user_id: &str) -> bool {
+	CREATE_USER_LIMITER.check_and_increment(tidal_user_id)
+}
+
+pub(crate) fn validate_new_user_credentials<'a>(
+	username: &'a str,
+	password: &str,
+) -> Result<&'a str, &'static str> {
+	let trimmed_username = username.trim();
+	if trimmed_username.is_empty() || password.is_empty() {
+		return Err("Username and password are required");
+	}
+	if trimmed_username.chars().count() > MAX_USERNAME_LEN {
+		return Err("Username must be at most 64 characters");
+	}
+	if password.chars().count() > MAX_PASSWORD_LEN {
+		return Err("Password must be at most 128 characters");
+	}
+	Ok(trimmed_username)
+}
 
 pub fn config(cfg: &mut web::ServiceConfig) {
 	cfg.route("/api/users", web::get().to(get_users))
@@ -68,33 +98,28 @@ async fn get_users(req: HttpRequest, manager: web::Data<TidalClientManager>) -> 
 	HttpResponse::Ok().json(serde_json::json!({ "users": users_with_details }))
 }
 
-use crate::util::rate_limit::RateLimiter;
-use std::sync::LazyLock;
-
-static CREATE_USER_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(10, 60));
-
 async fn create_user(
 	req_body: web::Json<CreateUserReq>,
 	req: HttpRequest,
 	manager: web::Data<TidalClientManager>,
 ) -> impl Responder {
+	let Some(tidal_user_id) = extract_user_id(&req, &manager).await else {
+		return HttpResponse::Unauthorized()
+			.json(serde_json::json!({ "error": "User ID not found" }));
+	};
+	if !check_create_user_rate_limit(&tidal_user_id) {
+		return HttpResponse::TooManyRequests().json(serde_json::json!({
+			"error": "Rate limit exceeded"
+		}));
+	}
 	if let Err(errors) = req_body.validate() {
 		return HttpResponse::BadRequest().json(serde_json::json!({
 			"error": "Input validation failed",
 			"details": errors.to_string()
 		}));
 	}
-	let Some(tidal_user_id) = extract_user_id(&req, &manager).await else {
-		return HttpResponse::Unauthorized()
-			.json(serde_json::json!({ "error": "User ID not found" }));
-	};
-	if !CREATE_USER_LIMITER.check_and_increment(&tidal_user_id) {
-		return HttpResponse::TooManyRequests().json(serde_json::json!({
-			"error": "Rate limit exceeded"
-		}));
-	}
 
-	let Some(username) = &req_body.username else {
+	let Some(raw_username) = &req_body.username else {
 		return HttpResponse::BadRequest()
 			.json(serde_json::json!({ "error": "Username and password are required" }));
 	};
@@ -102,6 +127,13 @@ async fn create_user(
 	let Some(password) = &req_body.password else {
 		return HttpResponse::BadRequest()
 			.json(serde_json::json!({ "error": "Username and password are required" }));
+	};
+
+	let username = match validate_new_user_credentials(raw_username, password) {
+		Ok(username) => username,
+		Err(msg) => {
+			return HttpResponse::BadRequest().json(serde_json::json!({ "error": msg }));
+		}
 	};
 
 	let encrypted_password = match crypto::encrypt_string(password) {
@@ -226,4 +258,35 @@ async fn delete_user(
 
 	let success = manager.db.delete_user(username).await.is_ok();
 	HttpResponse::Ok().json(serde_json::json!({ "success": success }))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn validate_new_user_credentials_enforces_length_bounds() {
+		assert_eq!(
+			validate_new_user_credentials("  alice  ", "secret"),
+			Ok("alice")
+		);
+		assert!(validate_new_user_credentials("   ", "secret").is_err());
+		assert!(validate_new_user_credentials("alice", "").is_err());
+
+		let max_user = "a".repeat(MAX_USERNAME_LEN);
+		let over_user = "a".repeat(MAX_USERNAME_LEN + 1);
+		assert_eq!(
+			validate_new_user_credentials(&max_user, "pass"),
+			Ok(max_user.as_str())
+		);
+		assert!(validate_new_user_credentials(&over_user, "pass").is_err());
+
+		let max_pass = "p".repeat(MAX_PASSWORD_LEN);
+		let over_pass = "p".repeat(MAX_PASSWORD_LEN + 1);
+		assert_eq!(
+			validate_new_user_credentials("alice", &max_pass),
+			Ok("alice")
+		);
+		assert!(validate_new_user_credentials("alice", &over_pass).is_err());
+	}
 }

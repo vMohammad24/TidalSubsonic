@@ -2,8 +2,12 @@ use crate::db::DbManager;
 use crate::tidal::manager::TidalClientManager;
 use actix_session::Session;
 use actix_web::HttpRequest;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
-#[derive(Clone)]
+pub const WEB_SESSION_COOKIE: &str = "tidal_subsonic_wsid";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatusMessage {
 	Success(String),
 	Error(String),
@@ -16,6 +20,18 @@ pub struct UserInfo {
 	pub use_favorites: bool,
 	pub use_event_batch: bool,
 	pub scrobbles: i64,
+}
+
+pub fn generate_session_token() -> String {
+	format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+pub fn hash_session_token(token: &str) -> String {
+	hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+pub fn is_secure_request(req: &HttpRequest) -> bool {
+	req.connection_info().scheme().eq_ignore_ascii_case("https")
 }
 
 pub fn set_flash(session: &Session, kind: &str, msg: &str) {
@@ -40,14 +56,22 @@ pub fn get_flash(session: &Session) -> Option<StatusMessage> {
 	}
 }
 
-pub async fn extract_user_id(req: &HttpRequest, manager: &TidalClientManager) -> Option<String> {
-	if let Some(cookie) = req.cookie("tidal_subsonic_wsid") {
-		let session_id = cookie.value();
-		if let Ok(Some((tidal_user_id, _username))) = manager.db.get_web_session(session_id).await {
-			return Some(tidal_user_id);
+pub async fn extract_web_session(req: &HttpRequest, db: &DbManager) -> Option<(String, String)> {
+	let cookie = req.cookie(WEB_SESSION_COOKIE)?;
+	let token_hash = hash_session_token(cookie.value());
+	match db.get_web_session(&token_hash).await {
+		Ok(session) => session,
+		Err(error) => {
+			tracing::error!(%error, "Failed to load web session");
+			None
 		}
 	}
-	None
+}
+
+pub async fn extract_user_id(req: &HttpRequest, manager: &TidalClientManager) -> Option<String> {
+	extract_web_session(req, &manager.db)
+		.await
+		.map(|(tidal_user_id, _username)| tidal_user_id)
 }
 
 pub async fn get_users_info(tidal_user_id: &str, db: &DbManager) -> Vec<UserInfo> {
@@ -92,30 +116,62 @@ pub async fn get_users_info(tidal_user_id: &str, db: &DbManager) -> Vec<UserInfo
 mod tests {
 	use super::*;
 	use actix_session::SessionExt;
-	use actix_web::test;
+	use actix_web::test as actix_test;
 
 	#[actix_web::test]
 	async fn test_flash_messages() {
-		let req = test::TestRequest::default().to_http_request();
+		let req = actix_test::TestRequest::default().to_http_request();
 		let session = req.get_session();
 
 		set_flash(&session, "success", "Operation completed!");
 		let flash = get_flash(&session);
-		assert!(flash.is_some());
+		assert_eq!(
+			flash,
+			Some(StatusMessage::Success("Operation completed!".to_string()))
+		);
 
-		match flash.unwrap() {
-			StatusMessage::Success(msg) => assert_eq!(msg, "Operation completed!"),
-			_ => panic!("Expected Success status message"),
-		}
 		let flash_after = get_flash(&session);
 		assert!(flash_after.is_none());
 
 		set_flash(&session, "error", "Operation failed!");
 		let flash_err = get_flash(&session);
-		assert!(flash_err.is_some());
-		match flash_err.unwrap() {
-			StatusMessage::Error(msg) => assert_eq!(msg, "Operation failed!"),
-			_ => panic!("Expected Error status message"),
-		}
+		assert_eq!(
+			flash_err,
+			Some(StatusMessage::Error("Operation failed!".to_string()))
+		);
+	}
+
+	#[test]
+	fn test_generate_session_token_is_random_hex() {
+		let first = generate_session_token();
+		let second = generate_session_token();
+		assert_eq!(first.len(), 64);
+		assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+		assert_ne!(first, second);
+	}
+
+	#[test]
+	fn test_hash_session_token_is_sha256_hex() {
+		let raw = "example-session-token";
+		let hashed = hash_session_token(raw);
+		assert_eq!(hashed.len(), 64);
+		assert_ne!(hashed, raw);
+		assert_eq!(hashed, hash_session_token(raw));
+		assert_eq!(
+			hash_session_token("abc"),
+			"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+		);
+	}
+
+	#[test]
+	fn test_is_secure_request_detects_https_and_forwarded_proto() {
+		let http_req = actix_test::TestRequest::get().uri("/").to_http_request();
+		assert!(!is_secure_request(&http_req));
+
+		let https_req = actix_test::TestRequest::get()
+			.uri("/")
+			.insert_header(("X-Forwarded-Proto", "https"))
+			.to_http_request();
+		assert!(is_secure_request(&https_req));
 	}
 }

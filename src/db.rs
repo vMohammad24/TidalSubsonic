@@ -366,22 +366,43 @@ impl DbManager {
 		.await
 	}
 
+	// Consumed by Subsonic getAlbumList?type=frequent fallback once wired during integration.
+	#[allow(dead_code)]
+	pub async fn list_frequent_scrobbles(
+		&self,
+		username: &str,
+		limit: i64,
+	) -> Result<Vec<RecentScrobble>, sqlx::Error> {
+		sqlx::query_as::<_, RecentScrobble>(
+			"SELECT track_id, MAX(played_at) AS played_at FROM scrobbles \
+			 WHERE username = $1 GROUP BY track_id \
+			 ORDER BY COUNT(*) FILTER (WHERE submission) DESC, MAX(played_at) DESC LIMIT $2",
+		)
+		.bind(username)
+		.bind(limit.max(0))
+		.fetch_all(&self.pool)
+		.await
+	}
+
 	pub async fn save_web_session(
 		&self,
-		session_id: &str,
+		token_hash: &str,
 		tidal_user_id: &str,
 		username: &str,
+		expires_at: DateTime<Utc>,
 	) -> Result<(), sqlx::Error> {
-		sqlx::query!(
-			"INSERT INTO web_sessions (session_id, tidal_user_id, username)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (session_id) DO UPDATE SET
-                 tidal_user_id = EXCLUDED.tidal_user_id,
-                 username = EXCLUDED.username",
-			session_id,
-			tidal_user_id,
-			username
+		sqlx::query(
+			"INSERT INTO web_sessions (session_id, tidal_user_id, username, expires_at) \
+			 VALUES ($1, $2, $3, $4) \
+			 ON CONFLICT (session_id) DO UPDATE SET \
+			 tidal_user_id = EXCLUDED.tidal_user_id, \
+			 username = EXCLUDED.username, \
+			 expires_at = EXCLUDED.expires_at",
 		)
+		.bind(token_hash)
+		.bind(tidal_user_id)
+		.bind(username)
+		.bind(expires_at)
 		.execute(&self.pool)
 		.await?;
 
@@ -390,23 +411,41 @@ impl DbManager {
 
 	pub async fn get_web_session(
 		&self,
-		session_id: &str,
+		token_hash: &str,
 	) -> Result<Option<(String, String)>, sqlx::Error> {
-		let row = sqlx::query!(
-			"SELECT tidal_user_id, username FROM web_sessions WHERE session_id = $1",
-			session_id
+		sqlx::query_as::<_, (String, String)>(
+			"SELECT tidal_user_id, username FROM web_sessions \
+			 WHERE session_id = $1 AND expires_at > NOW()",
 		)
+		.bind(token_hash)
 		.fetch_optional(&self.pool)
-		.await?;
-
-		Ok(row.map(|r| (r.tidal_user_id, r.username)))
+		.await
 	}
 
-	pub async fn delete_web_session(&self, session_id: &str) -> Result<(), sqlx::Error> {
-		sqlx::query!("DELETE FROM web_sessions WHERE session_id = $1", session_id)
+	pub async fn delete_web_session(&self, token_hash: &str) -> Result<(), sqlx::Error> {
+		sqlx::query("DELETE FROM web_sessions WHERE session_id = $1")
+			.bind(token_hash)
 			.execute(&self.pool)
 			.await?;
 		Ok(())
+	}
+
+	pub async fn delete_web_sessions_for_tidal_user(
+		&self,
+		tidal_user_id: &str,
+	) -> Result<u64, sqlx::Error> {
+		let result = sqlx::query("DELETE FROM web_sessions WHERE tidal_user_id = $1")
+			.bind(tidal_user_id)
+			.execute(&self.pool)
+			.await?;
+		Ok(result.rows_affected())
+	}
+
+	pub async fn delete_expired_web_sessions(&self) -> Result<u64, sqlx::Error> {
+		let result = sqlx::query("DELETE FROM web_sessions WHERE expires_at <= NOW()")
+			.execute(&self.pool)
+			.await?;
+		Ok(result.rows_affected())
 	}
 
 	pub async fn save_play_queue(&self, queue: &PlayQueue) -> Result<(), sqlx::Error> {
@@ -530,32 +569,35 @@ impl DbManager {
 	pub async fn get_local_playlist(
 		&self,
 		id: Uuid,
+		username: &str,
 	) -> Result<Option<LocalPlaylistWithCount>, sqlx::Error> {
-		sqlx::query_as!(
-			LocalPlaylistWithCount,
-			r#"SELECT
-                p.id, p.username, p.name, p.comment, p.created_at, p.updated_at,
-                COUNT(t.track_id) as "song_count!",
-                0::bigint as "duration!"
-            FROM local_playlists p
-            LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id
-            WHERE p.id = $1
-            GROUP BY p.id"#,
-			id
+		sqlx::query_as::<_, LocalPlaylistWithCount>(
+			"SELECT \
+				p.id, p.username, p.name, p.comment, p.created_at, p.updated_at, \
+				COUNT(t.track_id) AS song_count, \
+				0::bigint AS duration \
+			 FROM local_playlists p \
+			 LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id \
+			 WHERE p.id = $1 AND p.username = $2 \
+			 GROUP BY p.id",
 		)
+		.bind(id)
+		.bind(username)
 		.fetch_optional(&self.pool)
 		.await
 	}
 
-	pub async fn delete_local_playlist(&self, id: Uuid, username: &str) -> Result<(), sqlx::Error> {
-		sqlx::query!(
-			"DELETE FROM local_playlists WHERE id = $1 AND username = $2",
-			id,
-			username
-		)
-		.execute(&self.pool)
-		.await?;
-		Ok(())
+	pub async fn delete_local_playlist(
+		&self,
+		id: Uuid,
+		username: &str,
+	) -> Result<bool, sqlx::Error> {
+		let result = sqlx::query("DELETE FROM local_playlists WHERE id = $1 AND username = $2")
+			.bind(id)
+			.bind(username)
+			.execute(&self.pool)
+			.await?;
+		Ok(result.rows_affected() > 0)
 	}
 
 	pub async fn update_local_playlist(
@@ -564,108 +606,224 @@ impl DbManager {
 		username: &str,
 		name: Option<&str>,
 		comment: Option<&str>,
-	) -> Result<(), sqlx::Error> {
-		sqlx::query!(
-            "UPDATE local_playlists SET name = COALESCE($1, name), comment = COALESCE($2, comment), updated_at = NOW() WHERE id = $3 AND username = $4",
-            name,
-            comment,
-            id,
-            username
-        )
-        .execute(&self.pool)
-        .await?;
-		Ok(())
+	) -> Result<bool, sqlx::Error> {
+		let result = sqlx::query(
+			"UPDATE local_playlists \
+			 SET name = COALESCE($1, name), comment = COALESCE($2, comment), updated_at = NOW() \
+			 WHERE id = $3 AND username = $4",
+		)
+		.bind(name)
+		.bind(comment)
+		.bind(id)
+		.bind(username)
+		.execute(&self.pool)
+		.await?;
+		Ok(result.rows_affected() > 0)
 	}
 
 	pub async fn add_tracks_to_local_playlist(
 		&self,
 		playlist_id: Uuid,
+		username: &str,
 		track_ids: &[String],
-	) -> Result<(), sqlx::Error> {
-		if track_ids.is_empty() {
-			return Ok(());
-		}
-
+	) -> Result<bool, sqlx::Error> {
 		let mut tx = self.pool.begin().await?;
 
-		sqlx::query!(
-			r#"SELECT 1 as "locked!" FROM local_playlists WHERE id = $1 FOR UPDATE"#,
-			playlist_id
+		let owned: Option<i32> = sqlx::query_scalar(
+			"SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2 FOR UPDATE",
 		)
-		.fetch_one(&mut *tx)
+		.bind(playlist_id)
+		.bind(username)
+		.fetch_optional(&mut *tx)
 		.await?;
 
-		let max_pos: i32 = sqlx::query_scalar!(
+		if owned.is_none() {
+			return Ok(false);
+		}
+
+		if track_ids.is_empty() {
+			tx.commit().await?;
+			return Ok(true);
+		}
+
+		let max_pos: i32 = sqlx::query_scalar::<_, Option<i32>>(
 			"SELECT MAX(position) FROM local_playlist_tracks WHERE playlist_id = $1",
-			playlist_id
 		)
+		.bind(playlist_id)
 		.fetch_one(&mut *tx)
 		.await?
 		.unwrap_or(-1);
 
-		let mut builder = sqlx::QueryBuilder::new(
-			"INSERT INTO local_playlist_tracks (playlist_id, track_id, position) ",
-		);
+		let mut next_pos = max_pos + 1;
+		for chunk in track_ids.chunks(5000) {
+			let mut builder = sqlx::QueryBuilder::new(
+				"INSERT INTO local_playlist_tracks (playlist_id, track_id, position) ",
+			);
 
-		builder.push_values(track_ids.iter().enumerate(), |mut b, (i, track_id)| {
-			b.push_bind(playlist_id)
-				.push_bind(track_id)
-				.push_bind(max_pos + 1 + i as i32);
-		});
+			builder.push_values(chunk.iter(), |mut b, track_id| {
+				b.push_bind(playlist_id)
+					.push_bind(track_id)
+					.push_bind(next_pos);
+				next_pos += 1;
+			});
 
-		let query = builder.build();
-		query.execute(&mut *tx).await?;
+			builder.build().execute(&mut *tx).await?;
+		}
+
+		sqlx::query(
+			"UPDATE local_playlists SET updated_at = NOW() WHERE id = $1 AND username = $2",
+		)
+		.bind(playlist_id)
+		.bind(username)
+		.execute(&mut *tx)
+		.await?;
 
 		tx.commit().await?;
-		Ok(())
+		Ok(true)
+	}
+
+	pub async fn replace_local_playlist_tracks(
+		&self,
+		playlist_id: Uuid,
+		username: &str,
+		track_ids: &[String],
+	) -> Result<bool, sqlx::Error> {
+		let mut tx = self.pool.begin().await?;
+
+		let owned: Option<i32> = sqlx::query_scalar(
+			"SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2 FOR UPDATE",
+		)
+		.bind(playlist_id)
+		.bind(username)
+		.fetch_optional(&mut *tx)
+		.await?;
+
+		if owned.is_none() {
+			return Ok(false);
+		}
+
+		sqlx::query("DELETE FROM local_playlist_tracks WHERE playlist_id = $1")
+			.bind(playlist_id)
+			.execute(&mut *tx)
+			.await?;
+
+		let mut next_pos: i32 = 0;
+		for chunk in track_ids.chunks(5000) {
+			let mut builder = sqlx::QueryBuilder::new(
+				"INSERT INTO local_playlist_tracks (playlist_id, track_id, position) ",
+			);
+
+			builder.push_values(chunk.iter(), |mut b, track_id| {
+				b.push_bind(playlist_id)
+					.push_bind(track_id)
+					.push_bind(next_pos);
+				next_pos += 1;
+			});
+
+			builder.build().execute(&mut *tx).await?;
+		}
+
+		sqlx::query(
+			"UPDATE local_playlists SET updated_at = NOW() WHERE id = $1 AND username = $2",
+		)
+		.bind(playlist_id)
+		.bind(username)
+		.execute(&mut *tx)
+		.await?;
+
+		tx.commit().await?;
+		Ok(true)
 	}
 
 	pub async fn remove_tracks_from_local_playlist(
 		&self,
 		playlist_id: Uuid,
-		position: i32,
-	) -> Result<(), sqlx::Error> {
+		username: &str,
+		positions: &[i32],
+	) -> Result<bool, sqlx::Error> {
 		let mut tx = self.pool.begin().await?;
 
-		sqlx::query!(
-			r#"SELECT 1 as "locked!" FROM local_playlists WHERE id = $1 FOR UPDATE"#,
-			playlist_id
+		let owned: Option<i32> = sqlx::query_scalar(
+			"SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2 FOR UPDATE",
 		)
-		.fetch_one(&mut *tx)
+		.bind(playlist_id)
+		.bind(username)
+		.fetch_optional(&mut *tx)
 		.await?;
 
-		sqlx::query!(
-			"DELETE FROM local_playlist_tracks WHERE playlist_id = $1 AND position = $2",
-			playlist_id,
-			position
+		if owned.is_none() {
+			return Ok(false);
+		}
+
+		let sorted_positions = normalize_removal_positions_desc(positions);
+		if sorted_positions.is_empty() {
+			tx.commit().await?;
+			return Ok(true);
+		}
+
+		let deleted = sqlx::query(
+			"DELETE FROM local_playlist_tracks WHERE playlist_id = $1 AND position = ANY($2)",
 		)
+		.bind(playlist_id)
+		.bind(&sorted_positions)
 		.execute(&mut *tx)
 		.await?;
 
-		sqlx::query!(
-            "UPDATE local_playlist_tracks SET position = position - 1 WHERE playlist_id = $1 AND position > $2",
-            playlist_id,
-            position
-        )
-        .execute(&mut *tx)
-        .await?;
+		if deleted.rows_affected() > 0 {
+			sqlx::query(
+				"UPDATE local_playlist_tracks \
+				 SET position = -(position + 1) \
+				 WHERE playlist_id = $1 AND position >= 0",
+			)
+			.bind(playlist_id)
+			.execute(&mut *tx)
+			.await?;
+
+			sqlx::query(
+				"WITH renumbered AS ( \
+					SELECT position AS old_pos, \
+						(ROW_NUMBER() OVER (ORDER BY position DESC) - 1)::INT AS new_pos \
+					FROM local_playlist_tracks \
+					WHERE playlist_id = $1 \
+				 ) \
+				 UPDATE local_playlist_tracks t \
+				 SET position = r.new_pos \
+				 FROM renumbered r \
+				 WHERE t.playlist_id = $1 AND t.position = r.old_pos",
+			)
+			.bind(playlist_id)
+			.execute(&mut *tx)
+			.await?;
+
+			sqlx::query(
+				"UPDATE local_playlists SET updated_at = NOW() WHERE id = $1 AND username = $2",
+			)
+			.bind(playlist_id)
+			.bind(username)
+			.execute(&mut *tx)
+			.await?;
+		}
 
 		tx.commit().await?;
-		Ok(())
+		Ok(true)
 	}
 
 	pub async fn get_local_playlist_tracks(
 		&self,
 		playlist_id: Uuid,
+		username: &str,
 	) -> Result<Vec<String>, sqlx::Error> {
-		let rows = sqlx::query!(
-			"SELECT track_id FROM local_playlist_tracks WHERE playlist_id = $1 ORDER BY position",
-			playlist_id
+		sqlx::query_scalar(
+			"SELECT t.track_id \
+			 FROM local_playlist_tracks t \
+			 JOIN local_playlists p ON p.id = t.playlist_id \
+			 WHERE t.playlist_id = $1 AND p.username = $2 \
+			 ORDER BY t.position",
 		)
+		.bind(playlist_id)
+		.bind(username)
 		.fetch_all(&self.pool)
-		.await?;
-
-		Ok(rows.into_iter().map(|r| r.track_id).collect())
+		.await
 	}
 
 	pub async fn star_track_local(
@@ -942,6 +1100,13 @@ impl DbManager {
 	}
 }
 
+pub(crate) fn normalize_removal_positions_desc(positions: &[i32]) -> Vec<i32> {
+	let mut sorted: Vec<i32> = positions.iter().copied().filter(|&p| p >= 0).collect();
+	sorted.sort_unstable_by(|a, b| b.cmp(a));
+	sorted.dedup();
+	sorted
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1030,32 +1195,98 @@ mod tests {
 		assert!(fetched_deleted.is_none());
 	}
 
+	#[test]
+	fn test_normalize_removal_positions_desc() {
+		assert_eq!(
+			normalize_removal_positions_desc(&[1, 3, 1, -2, 0, 3]),
+			vec![3, 1, 0]
+		);
+		assert!(normalize_removal_positions_desc(&[-1, -5]).is_empty());
+		assert!(normalize_removal_positions_desc(&[]).is_empty());
+	}
+
 	#[sqlx::test]
 	async fn test_db_web_session_crud(pool: sqlx::PgPool) {
 		let db = DbManager { pool };
+		let (username, tidal_user) = setup_test_user(&db).await;
 
-		let session_id = format!("ws_{}", uuid::Uuid::new_v4());
-		let tidal_user = "123456";
-		let username = "session_test_user";
+		let active_hash = format!("ws_active_{}", uuid::Uuid::new_v4());
+		let expired_hash = format!("ws_expired_{}", uuid::Uuid::new_v4());
+		let second_hash = format!("ws_second_{}", uuid::Uuid::new_v4());
 
-		db.save_web_session(&session_id, tidal_user, username)
-			.await
-			.expect("Save web session");
+		db.save_web_session(
+			&active_hash,
+			&tidal_user,
+			&username,
+			Utc::now() + chrono::Duration::days(30),
+		)
+		.await
+		.expect("Save active web session");
 
 		let session = db
-			.get_web_session(&session_id)
+			.get_web_session(&active_hash)
 			.await
-			.expect("Get web session");
-		assert!(session.is_some());
-		let (tu, u) = session.unwrap();
-		assert_eq!(tu, tidal_user);
-		assert_eq!(u, username);
+			.expect("Get active web session");
+		assert_eq!(session, Some((tidal_user.clone(), username.clone())));
 
-		db.delete_web_session(&session_id)
+		db.save_web_session(
+			&expired_hash,
+			&tidal_user,
+			&username,
+			Utc::now() - chrono::Duration::hours(1),
+		)
+		.await
+		.expect("Save expired web session");
+		assert!(
+			db.get_web_session(&expired_hash)
+				.await
+				.expect("Expired session ignored")
+				.is_none()
+		);
+		assert_eq!(
+			db.delete_expired_web_sessions()
+				.await
+				.expect("Delete expired web sessions"),
+			1
+		);
+
+		db.save_web_session(
+			&second_hash,
+			&tidal_user,
+			&username,
+			Utc::now() + chrono::Duration::days(30),
+		)
+		.await
+		.expect("Save second web session");
+
+		db.delete_web_session(&active_hash)
 			.await
-			.expect("Delete web session");
-		let deleted = db.get_web_session(&session_id).await.expect("Get deleted");
-		assert!(deleted.is_none());
+			.expect("Delete single web session");
+		assert!(
+			db.get_web_session(&active_hash)
+				.await
+				.expect("Get deleted")
+				.is_none()
+		);
+		assert!(
+			db.get_web_session(&second_hash)
+				.await
+				.expect("Second session still present")
+				.is_some()
+		);
+
+		assert_eq!(
+			db.delete_web_sessions_for_tidal_user(&tidal_user)
+				.await
+				.expect("Delete all sessions for tidal user"),
+			1
+		);
+		assert!(
+			db.get_web_session(&second_hash)
+				.await
+				.expect("Second session removed")
+				.is_none()
+		);
 	}
 
 	#[sqlx::test]
@@ -1063,6 +1294,7 @@ mod tests {
 		let db = DbManager { pool };
 
 		let (username, _) = setup_test_user(&db).await;
+		let (other_user, _) = setup_test_user(&db).await;
 		let created_pl = db
 			.create_local_playlist(&username, "My Test Playlist", Some("Cool songs"))
 			.await
@@ -1075,21 +1307,81 @@ mod tests {
 		assert_eq!(playlists.len(), 1);
 		assert_eq!(playlists[0].name, "My Test Playlist");
 
-		let track_ids = vec!["1056708".to_string()];
-		db.add_tracks_to_local_playlist(created_pl.id, &track_ids)
-			.await
-			.expect("Add tracks");
+		assert!(
+			db.get_local_playlist(created_pl.id, &other_user)
+				.await
+				.expect("Get playlist as other user")
+				.is_none()
+		);
+		assert!(
+			!db.update_local_playlist(created_pl.id, &other_user, Some("Hijacked"), None)
+				.await
+				.expect("Update playlist as other user")
+		);
+		assert!(
+			!db.add_tracks_to_local_playlist(created_pl.id, &other_user, &["999".into()])
+				.await
+				.expect("Add tracks as other user")
+		);
+		assert!(
+			!db.delete_local_playlist(created_pl.id, &other_user)
+				.await
+				.expect("Delete playlist as other user")
+		);
+
+		let track_ids = vec![
+			"100".to_string(),
+			"200".to_string(),
+			"300".to_string(),
+			"400".to_string(),
+		];
+		assert!(
+			db.add_tracks_to_local_playlist(created_pl.id, &username, &track_ids)
+				.await
+				.expect("Add tracks")
+		);
+
+		assert!(
+			db.get_local_playlist_tracks(created_pl.id, &other_user)
+				.await
+				.expect("Get tracks as other user")
+				.is_empty()
+		);
+
+		assert!(
+			!db.remove_tracks_from_local_playlist(created_pl.id, &other_user, &[0, 2])
+				.await
+				.expect("Remove tracks as other user")
+		);
+		assert!(
+			db.remove_tracks_from_local_playlist(created_pl.id, &username, &[1, 3, 1])
+				.await
+				.expect("Remove multiple tracks")
+		);
 
 		let tracks = db
-			.get_local_playlist_tracks(created_pl.id)
+			.get_local_playlist_tracks(created_pl.id, &username)
 			.await
-			.expect("Get tracks");
-		assert_eq!(tracks.len(), 1);
-		assert_eq!(tracks[0], "1056708");
+			.expect("Get remaining tracks");
+		assert_eq!(tracks, vec!["100", "300"]);
 
-		db.delete_local_playlist(created_pl.id, &username)
-			.await
-			.expect("Delete playlist");
+		assert!(
+			db.replace_local_playlist_tracks(created_pl.id, &username, &["500".into()])
+				.await
+				.expect("Replace tracks")
+		);
+		assert_eq!(
+			db.get_local_playlist_tracks(created_pl.id, &username)
+				.await
+				.expect("Get replaced tracks"),
+			vec!["500"]
+		);
+
+		assert!(
+			db.delete_local_playlist(created_pl.id, &username)
+				.await
+				.expect("Delete playlist")
+		);
 		let playlists_after = db
 			.get_local_playlists(&username)
 			.await
@@ -1374,6 +1666,48 @@ mod tests {
 	}
 
 	#[sqlx::test]
+	async fn test_db_frequent_scrobbles_ordering(pool: sqlx::PgPool) {
+		let db = DbManager { pool };
+		let (username, _) = setup_test_user(&db).await;
+		let now = DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros())
+			.expect("Current timestamp");
+
+		for mins_ago in [10, 9, 8] {
+			db.record_scrobble(
+				&username,
+				"most-played",
+				now - chrono::Duration::minutes(mins_ago),
+				true,
+			)
+			.await
+			.expect("Record frequent track");
+		}
+		db.record_scrobble(
+			&username,
+			"tie-newer",
+			now - chrono::Duration::minutes(1),
+			true,
+		)
+		.await
+		.expect("Record tie-newer");
+		db.record_scrobble(
+			&username,
+			"tie-older",
+			now - chrono::Duration::minutes(5),
+			true,
+		)
+		.await
+		.expect("Record tie-older");
+
+		let frequent = db
+			.list_frequent_scrobbles(&username, 10)
+			.await
+			.expect("List frequent scrobbles");
+		let ids: Vec<&str> = frequent.iter().map(|s| s.track_id.as_str()).collect();
+		assert_eq!(ids, vec!["most-played", "tie-newer", "tie-older"]);
+	}
+
+	#[sqlx::test]
 	async fn test_db_portal_session_expiry_and_deletion(pool: sqlx::PgPool) {
 		let db = DbManager { pool };
 		let (username, _) = setup_test_user(&db).await;
@@ -1440,12 +1774,15 @@ mod tests {
 		let mut handles = Vec::new();
 		for i in 0..5 {
 			let db_clone = db_arc.clone();
+			let user_clone = username.clone();
 			handles.push(tokio::spawn(async move {
 				let track_id = format!("{}", 90000 + i);
-				db_clone
-					.add_tracks_to_local_playlist(playlist_id, &[track_id])
-					.await
-					.expect("Add track concurrently");
+				assert!(
+					db_clone
+						.add_tracks_to_local_playlist(playlist_id, &user_clone, &[track_id])
+						.await
+						.expect("Add track concurrently")
+				);
 			}));
 		}
 
@@ -1454,7 +1791,7 @@ mod tests {
 		}
 
 		let tracks = db_arc
-			.get_local_playlist_tracks(playlist_id)
+			.get_local_playlist_tracks(playlist_id, &username)
 			.await
 			.expect("Get tracks");
 		assert_eq!(tracks.len(), 5);
