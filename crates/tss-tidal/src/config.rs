@@ -1,5 +1,5 @@
 use std::env;
-use std::sync::LazyLock;
+use std::fmt;
 
 pub const API_URL: &str = "https://api.tidal.com/v1";
 pub const API_V2_URL: &str = "https://api.tidal.com/v2";
@@ -14,47 +14,86 @@ pub const CLIENT_USER_AGENT: &str = concat!(
 	"Electron/31.2.1 Safari/537.36"
 );
 
-pub static API_TOKEN: LazyLock<&'static str> = LazyLock::new(|| {
-	env::var("TIDAL_API_TOKEN")
-		.expect("FATAL: TIDAL_API_TOKEN environment variable is missing")
-		.leak()
-});
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Missing env vars: {missing:?}")]
+pub struct CredentialsError {
+	pub missing: Vec<&'static str>,
+}
 
-pub static CLIENT_ID: LazyLock<&'static str> = LazyLock::new(|| {
-	env::var("TIDAL_CLIENT_ID")
-		.expect("FATAL: TIDAL_CLIENT_ID environment variable is missing")
-		.leak()
-});
-
-pub static CLIENT_SECRET: LazyLock<&'static str> = LazyLock::new(|| {
-	env::var("TIDAL_CLIENT_SECRET")
-		.expect("FATAL: TIDAL_CLIENT_SECRET environment variable is missing")
-		.leak()
-});
-
-#[derive(Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TidalCredentials {
 	pub api_token: String,
 	pub client_id: String,
 	pub client_secret: String,
 }
 
-impl TidalCredentials {
-	pub fn from_env() -> Result<Self, String> {
-		let mut missing_iter = ["TIDAL_API_TOKEN", "TIDAL_CLIENT_ID", "TIDAL_CLIENT_SECRET"]
-			.into_iter()
-			.filter(|&key| env::var(key).is_err());
+impl fmt::Debug for TidalCredentials {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("TidalCredentials")
+			.field("api_token", &"<redacted>")
+			.field("client_id", &self.client_id)
+			.field("client_secret", &"<redacted>")
+			.finish()
+	}
+}
 
-		if let Some(first) = missing_iter.next() {
-			let missing: Vec<_> = std::iter::once(first).chain(missing_iter).collect();
-			return Err(format!("Missing env vars: {:?}", missing));
+fn read_non_empty_env(key: &'static str) -> Result<String, CredentialsError> {
+	env::var(key)
+		.ok()
+		.map(|value| value.trim().to_string())
+		.filter(|value| !value.is_empty())
+		.ok_or_else(|| CredentialsError { missing: vec![key] })
+}
+
+pub fn api_token_from_env() -> Result<String, CredentialsError> {
+	read_non_empty_env("TIDAL_API_TOKEN")
+}
+
+pub fn client_id_from_env() -> Result<String, CredentialsError> {
+	read_non_empty_env("TIDAL_CLIENT_ID")
+}
+
+pub fn client_secret_from_env() -> Result<String, CredentialsError> {
+	read_non_empty_env("TIDAL_CLIENT_SECRET")
+}
+
+impl TidalCredentials {
+	pub fn new(
+		api_token: impl Into<String>,
+		client_id: impl Into<String>,
+		client_secret: impl Into<String>,
+	) -> Self {
+		Self {
+			api_token: api_token.into(),
+			client_id: client_id.into(),
+			client_secret: client_secret.into(),
+		}
+	}
+
+	pub fn from_env() -> Result<Self, CredentialsError> {
+		let api_token = api_token_from_env();
+		let client_id = client_id_from_env();
+		let client_secret = client_secret_from_env();
+
+		let mut missing = Vec::new();
+		if api_token.is_err() {
+			missing.push("TIDAL_API_TOKEN");
+		}
+		if client_id.is_err() {
+			missing.push("TIDAL_CLIENT_ID");
+		}
+		if client_secret.is_err() {
+			missing.push("TIDAL_CLIENT_SECRET");
 		}
 
-		Ok(Self {
-			api_token: env::var("TIDAL_API_TOKEN").unwrap(),
-			client_id: env::var("TIDAL_CLIENT_ID").unwrap(),
-			client_secret: env::var("TIDAL_CLIENT_SECRET").unwrap(),
-		})
+		match (api_token, client_id, client_secret) {
+			(Ok(api_token), Ok(client_id), Ok(client_secret)) => Ok(Self {
+				api_token,
+				client_id,
+				client_secret,
+			}),
+			_ => Err(CredentialsError { missing }),
+		}
 	}
 }
 
@@ -66,9 +105,9 @@ mod tests {
 	fn test_tidal_credentials_from_env() {
 		dotenvy::dotenv().ok();
 		let result = TidalCredentials::from_env();
-		let has_all_vars = env::var("TIDAL_API_TOKEN").is_ok()
-			&& env::var("TIDAL_CLIENT_ID").is_ok()
-			&& env::var("TIDAL_CLIENT_SECRET").is_ok();
+		let has_all_vars = api_token_from_env().is_ok()
+			&& client_id_from_env().is_ok()
+			&& client_secret_from_env().is_ok();
 
 		if has_all_vars {
 			assert!(result.is_ok(), "Expected valid credentials from env");
@@ -78,8 +117,17 @@ mod tests {
 			assert!(!creds.client_secret.is_empty());
 		} else {
 			assert!(result.is_err(), "Expected error when env vars are missing");
-			let err_msg = result.unwrap_err();
+			let err_msg = result.unwrap_err().to_string();
 			assert!(err_msg.contains("Missing env vars"));
 		}
+	}
+
+	#[test]
+	fn test_tidal_credentials_debug_redacts_secrets() {
+		let creds = TidalCredentials::new("secret-api-token", "public-client-id", "secret-val");
+		let debug_output = format!("{creds:?}");
+		assert!(debug_output.contains("public-client-id"));
+		assert!(!debug_output.contains("secret-api-token"));
+		assert!(!debug_output.contains("secret-val"));
 	}
 }

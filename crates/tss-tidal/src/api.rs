@@ -8,51 +8,89 @@ use crate::tidal::{
 	session::{ApiVersion, Session},
 };
 use chrono::Utc;
+use moka::Expiry;
 use moka::future::Cache;
 use moka::sync::Cache as SyncCache;
 use reqwest::Method;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use std::{collections::HashMap, sync::Arc};
+
+pub const DEFAULT_CACHE_TTL_SECS: u64 = 3600;
+
+static CONFIGURED_CACHE_TTL_SECS: AtomicU64 = AtomicU64::new(DEFAULT_CACHE_TTL_SECS);
+
+pub fn set_cache_ttl(ttl: Duration) {
+	CONFIGURED_CACHE_TTL_SECS.store(ttl.as_secs().max(1), Ordering::Relaxed);
+}
+
+pub fn cache_ttl() -> Duration {
+	Duration::from_secs(CONFIGURED_CACHE_TTL_SECS.load(Ordering::Relaxed))
+}
+
+struct ConfigurableTtlExpiry {
+	multiplier: u32,
+}
+
+impl<K, V> Expiry<K, V> for ConfigurableTtlExpiry {
+	fn expire_after_create(&self, _key: &K, _value: &V, _created_at: Instant) -> Option<Duration> {
+		Some(cache_ttl().saturating_mul(self.multiplier))
+	}
+
+	fn expire_after_update(
+		&self,
+		_key: &K,
+		_value: &V,
+		_updated_at: Instant,
+		_duration_until_expiry: Option<Duration>,
+	) -> Option<Duration> {
+		Some(cache_ttl().saturating_mul(self.multiplier))
+	}
+}
 
 pub static ALBUM_CACHE: LazyLock<Cache<i64, Album>> = LazyLock::new(|| {
 	Cache::builder()
-		.time_to_live(Duration::from_secs(3600))
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
 		.max_capacity(100000)
 		.build()
 });
 pub static TRACK_CACHE: LazyLock<Cache<i64, Track>> = LazyLock::new(|| {
 	Cache::builder()
-		.time_to_live(Duration::from_secs(3600))
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
 		.max_capacity(100000)
 		.build()
 });
 pub static ARTIST_CACHE: LazyLock<Cache<i64, Artist>> = LazyLock::new(|| {
 	Cache::builder()
-		.time_to_live(Duration::from_secs(3600))
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
 		.max_capacity(100000)
 		.build()
 });
 pub static SEARCH_CACHE: LazyLock<Cache<String, SearchResult>> = LazyLock::new(|| {
 	Cache::builder()
-		.time_to_live(Duration::from_secs(3600))
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
 		.max_capacity(1000)
 		.build()
 });
 
 pub static MISC_CACHE: LazyLock<Cache<String, serde_json::Value>> = LazyLock::new(|| {
 	Cache::builder()
-		.time_to_live(Duration::from_secs(3600))
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
 		.max_capacity(1000)
 		.build()
 });
 
 pub static ARTIST_ALBUM_COUNT_CACHE: LazyLock<SyncCache<i64, i32>> = LazyLock::new(|| {
 	SyncCache::builder()
-		.time_to_live(Duration::from_secs(7200))
+		.expire_after(ConfigurableTtlExpiry { multiplier: 2 })
 		.max_capacity(100000)
 		.build()
 });
+
+fn search_cache_key(country_code: &str, query: &str, limit: u32, offset: u32) -> String {
+	format!("{country_code}:{limit}:{offset}:{query}")
+}
 
 // id : etag
 // pub static PLAYLIST_CACHE: LazyLock<Cache<String, String>> = LazyLock::new(|| {
@@ -89,6 +127,10 @@ impl TidalApi {
 			api.preload();
 		}
 		api
+	}
+
+	pub fn configure_cache_ttl(ttl: Duration) {
+		set_cache_ttl(ttl);
 	}
 
 	pub fn user_id(&self) -> Option<i64> {
@@ -587,6 +629,18 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<crate::tidal::models::SearchResult, TidalError> {
+		let country_code = self.session.country_code();
+		let cache_key = search_cache_key(&country_code, query, limit, offset);
+		if let Some(cached) = SEARCH_CACHE.get(&cache_key).await {
+			self.session
+				.observe_cache_access("search", "hit", SEARCH_CACHE.entry_count());
+			return Ok(cached);
+		}
+		self.session
+			.observe_cache_access("search", "miss", SEARCH_CACHE.entry_count());
+
+		let limit_str = limit.to_string();
+		let offset_str = offset.to_string();
 		let result = self
 			.session
 			.request::<crate::tidal::models::SearchResult>(
@@ -594,42 +648,40 @@ impl TidalApi {
 				"/search",
 				Some(&[
 					("query", query),
-					("limit", &limit.to_string()),
-					("offset", &offset.to_string()),
+					("limit", limit_str.as_str()),
+					("offset", offset_str.as_str()),
 				]),
 				None,
 				crate::tidal::session::ApiVersion::V1,
 			)
-			.await;
+			.await?;
 
-		if let Ok(ref res) = result {
-			let query_key = query.to_string();
-			let res_for_cache = res.clone();
+		SEARCH_CACHE.insert(cache_key, result.clone()).await;
+		self.session
+			.observe_cache_access("search", "insert", SEARCH_CACHE.entry_count());
 
-			tokio::spawn(async move {
-				if let Some(ref tracks) = res_for_cache.tracks {
-					for track in &tracks.items {
-						TRACK_CACHE.insert(track.id, track.clone()).await;
-					}
+		let res_for_cache = result.clone();
+		tokio::spawn(async move {
+			if let Some(ref tracks) = res_for_cache.tracks {
+				for track in &tracks.items {
+					TRACK_CACHE.insert(track.id, track.clone()).await;
 				}
+			}
 
-				if let Some(ref albums) = res_for_cache.albums {
-					for album in &albums.items {
-						ALBUM_CACHE.insert(album.id, album.clone()).await;
-					}
+			if let Some(ref albums) = res_for_cache.albums {
+				for album in &albums.items {
+					ALBUM_CACHE.insert(album.id, album.clone()).await;
 				}
+			}
 
-				if let Some(ref artists) = res_for_cache.artists {
-					for artist in &artists.items {
-						ARTIST_CACHE.insert(artist.id, artist.clone()).await;
-					}
+			if let Some(ref artists) = res_for_cache.artists {
+				for artist in &artists.items {
+					ARTIST_CACHE.insert(artist.id, artist.clone()).await;
 				}
+			}
+		});
 
-				SEARCH_CACHE.insert(query_key, res_for_cache).await;
-			});
-		}
-
-		result
+		Ok(result)
 	}
 
 	pub async fn get_album_tracks(
@@ -1133,6 +1185,47 @@ impl TidalApi {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::observability::TidalObserver;
+	use crate::tidal::config::TidalCredentials;
+	use crate::tidal::session::SessionOptions;
+	use crate::tidal::session::test_http::{MockRequest, MockResponse, MockServer};
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	struct SearchCacheObserver {
+		hits: AtomicUsize,
+		misses: AtomicUsize,
+		inserts: AtomicUsize,
+	}
+
+	impl SearchCacheObserver {
+		fn new() -> Self {
+			Self {
+				hits: AtomicUsize::new(0),
+				misses: AtomicUsize::new(0),
+				inserts: AtomicUsize::new(0),
+			}
+		}
+	}
+
+	impl TidalObserver for SearchCacheObserver {
+		fn cache_access(&self, cache: &'static str, result: &'static str, _entries: u64) {
+			if cache != "search" {
+				return;
+			}
+			match result {
+				"hit" => {
+					self.hits.fetch_add(1, Ordering::SeqCst);
+				}
+				"miss" => {
+					self.misses.fetch_add(1, Ordering::SeqCst);
+				}
+				"insert" => {
+					self.inserts.fetch_add(1, Ordering::SeqCst);
+				}
+				_ => {}
+			}
+		}
+	}
 
 	#[test]
 	fn test_parse_iso_duration_variations() {
@@ -1141,5 +1234,121 @@ mod tests {
 		assert_eq!(TidalApi::parse_iso_duration("PT45S"), (0, 45));
 		assert_eq!(TidalApi::parse_iso_duration("PT10M"), (10, 0));
 		assert_eq!(TidalApi::parse_iso_duration("invalid_string"), (0, 0));
+	}
+
+	static CACHE_TTL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+	#[tokio::test]
+	async fn test_configurable_cache_ttl() {
+		let _lock = CACHE_TTL_TEST_LOCK.lock().await;
+		let original = cache_ttl();
+		TidalApi::configure_cache_ttl(Duration::from_secs(420));
+		assert_eq!(cache_ttl(), Duration::from_secs(420));
+		TidalApi::configure_cache_ttl(Duration::from_secs(0));
+		assert_eq!(cache_ttl(), Duration::from_secs(1));
+		TidalApi::configure_cache_ttl(original);
+	}
+
+	#[tokio::test]
+	async fn test_search_cache_hits_and_keys_by_country_query_limit_offset() {
+		let _lock = CACHE_TTL_TEST_LOCK.lock().await;
+		let upstream_calls = Arc::new(AtomicUsize::new(0));
+		let upstream_calls_srv = Arc::clone(&upstream_calls);
+
+		let server = MockServer::start(move |_req: MockRequest| {
+			let calls = Arc::clone(&upstream_calls_srv);
+			async move {
+				let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+				MockResponse::json(
+					200,
+					format!(
+						r#"{{"artists":{{"limit":10,"offset":0,"totalNumberOfItems":1,"items":[{{"id":{n},"name":"Artist {n}"}}]}}}}"#
+					),
+				)
+			}
+		})
+		.await;
+
+		let observer = Arc::new(SearchCacheObserver::new());
+		let creds = TidalCredentials::new("api-tok", "cid", "csec");
+
+		let session_us = Arc::new(
+			Session::new(
+				SessionOptions {
+					country_code: Some("US".to_string()),
+					access_token: Some("tok".to_string()),
+					credentials: Some(creds.clone()),
+					..Default::default()
+				},
+				None,
+			)
+			.with_observer(Arc::clone(&observer) as Arc<dyn TidalObserver>)
+			.with_test_endpoints(server.base_url.clone(), server.base_url.clone()),
+		);
+		let api_us = TidalApi::new(session_us, false);
+
+		let unique_query = format!("daft punk {}", uuid::Uuid::new_v4());
+
+		let first = api_us
+			.search(&unique_query, 10, 0)
+			.await
+			.expect("first search");
+		let second = api_us
+			.search(&unique_query, 10, 0)
+			.await
+			.expect("cached search");
+		assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+		assert_eq!(
+			first.artists.as_ref().unwrap().items[0].id,
+			second.artists.as_ref().unwrap().items[0].id
+		);
+		assert_eq!(observer.misses.load(Ordering::SeqCst), 1);
+		assert_eq!(observer.inserts.load(Ordering::SeqCst), 1);
+		assert_eq!(observer.hits.load(Ordering::SeqCst), 1);
+
+		// Different limit -> cache miss.
+		let _ = api_us
+			.search(&unique_query, 20, 0)
+			.await
+			.expect("different limit");
+		assert_eq!(upstream_calls.load(Ordering::SeqCst), 2);
+
+		// Different offset -> cache miss.
+		let _ = api_us
+			.search(&unique_query, 10, 5)
+			.await
+			.expect("different offset");
+		assert_eq!(upstream_calls.load(Ordering::SeqCst), 3);
+
+		// Different country_code -> cache miss, then hit on repeat.
+		let session_gb = Arc::new(
+			Session::new(
+				SessionOptions {
+					country_code: Some("GB".to_string()),
+					access_token: Some("tok".to_string()),
+					credentials: Some(creds),
+					..Default::default()
+				},
+				None,
+			)
+			.with_observer(Arc::clone(&observer) as Arc<dyn TidalObserver>)
+			.with_test_endpoints(server.base_url.clone(), server.base_url.clone()),
+		);
+		let api_gb = TidalApi::new(session_gb, false);
+
+		let gb_first = api_gb
+			.search(&unique_query, 10, 0)
+			.await
+			.expect("GB search");
+		let gb_second = api_gb
+			.search(&unique_query, 10, 0)
+			.await
+			.expect("GB cached search");
+		assert_eq!(upstream_calls.load(Ordering::SeqCst), 4);
+		assert_eq!(
+			gb_first.artists.as_ref().unwrap().items[0].id,
+			gb_second.artists.as_ref().unwrap().items[0].id
+		);
+		assert_eq!(observer.hits.load(Ordering::SeqCst), 2);
 	}
 }

@@ -10,7 +10,6 @@ fn env_flag_enabled(value: Option<&str>) -> bool {
 	})
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
 	pub database_url: String,
@@ -24,6 +23,17 @@ pub struct AppConfig {
 	pub prometheus_enabled: bool,
 	pub prometheus_port: u16,
 	pub trusted_proxy_ips: Vec<IpAddr>,
+}
+
+fn parse_positive_env<T>(key: &str, default: T) -> T
+where
+	T: std::str::FromStr + PartialOrd + Default,
+{
+	std::env::var(key)
+		.ok()
+		.and_then(|value| value.trim().parse::<T>().ok())
+		.filter(|value| *value > T::default())
+		.unwrap_or(default)
 }
 
 fn parse_trusted_proxy_ips(value: Option<&str>) -> Vec<IpAddr> {
@@ -40,35 +50,20 @@ impl AppConfig {
 			database_url: std::env::var("DATABASE_URL")
 				.unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/tss".into()),
 			host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into()),
-			port: std::env::var("PORT")
-				.unwrap_or_else(|_| "3000".into())
-				.parse()
-				.unwrap_or(3000),
+			port: parse_positive_env("PORT", 3000),
 			default_country_code: std::env::var("DEFAULT_COUNTRY_CODE")
 				.unwrap_or_else(|_| "US".into()),
-			request_timeout_secs: std::env::var("REQUEST_TIMEOUT_SECS")
-				.unwrap_or_else(|_| "15".into())
-				.parse()
-				.unwrap_or(15),
+			request_timeout_secs: parse_positive_env("REQUEST_TIMEOUT_SECS", 15),
 			max_http_retries: std::env::var("MAX_HTTP_RETRIES")
 				.unwrap_or_else(|_| "3".into())
 				.parse()
 				.unwrap_or(3),
-			dash_stream_concurrency: std::env::var("DASH_STREAM_CONCURRENCY")
-				.unwrap_or_else(|_| "15".into())
-				.parse()
-				.unwrap_or(15),
-			cache_ttl_secs: std::env::var("CACHE_TTL_SECS")
-				.unwrap_or_else(|_| "300".into())
-				.parse()
-				.unwrap_or(300),
+			dash_stream_concurrency: parse_positive_env("DASH_STREAM_CONCURRENCY", 15),
+			cache_ttl_secs: parse_positive_env("CACHE_TTL_SECS", 300),
 			prometheus_enabled: env_flag_enabled(
 				std::env::var("PROMETHEUS_ENABLED").ok().as_deref(),
 			),
-			prometheus_port: std::env::var("PROMETHEUS_PORT")
-				.unwrap_or_else(|_| "9090".into())
-				.parse()
-				.unwrap_or(9090),
+			prometheus_port: parse_positive_env("PROMETHEUS_PORT", 9090),
 			trusted_proxy_ips: parse_trusted_proxy_ips(
 				std::env::var("TRUSTED_PROXY_IPS").ok().as_deref(),
 			),
@@ -87,6 +82,8 @@ mod tests {
 		assert!(config.port > 0);
 		assert!(!config.default_country_code.is_empty());
 		assert!(config.request_timeout_secs > 0);
+		assert!(config.dash_stream_concurrency > 0);
+		assert!(config.cache_ttl_secs > 0);
 		assert!(config.prometheus_port > 0);
 	}
 

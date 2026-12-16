@@ -7,7 +7,10 @@ pub mod upstream;
 
 pub use bytes::Bytes;
 pub use cover::{CoverArtSize, fetch_cover_art, resolve_tidal_cover_art_url};
-pub use dash::{DashManifest, DashManifestParser, open_dash_stream};
+pub use dash::{
+	DashManifest, DashManifestParser, default_dash_concurrency, open_dash_stream,
+	open_dash_stream_with_concurrency, set_default_dash_concurrency,
+};
 pub use manifest::{FlacRemux, ManifestError, ParsedManifest, parse_playback_manifest};
 pub use remux::{Fmp4ToFlacRemuxer, RemuxError, remux_mp4_to_flac};
 pub use tagging::{

@@ -33,19 +33,26 @@ async fn main() -> std::io::Result<()> {
 
 	let app_config = config::AppConfig::from_env();
 
-	match tidal::config::TidalCredentials::from_env() {
+	if let Err(error) = util::crypto::init_from_env() {
+		tracing::error!(%error, "Invalid or missing ENCRYPTION_KEY");
+		std::process::exit(1);
+	}
+
+	let tidal_credentials = match tidal::config::TidalCredentials::from_env() {
 		Ok(creds) => {
 			info!(
-				"Tidal credentials validated (API Token len: {}, Client ID: {}, Client Secret len: {})",
-				creds.api_token.len(),
-				creds.client_id,
-				creds.client_secret.len()
+				api_token_len = creds.api_token.len(),
+				client_id = %creds.client_id,
+				client_secret_len = creds.client_secret.len(),
+				"Tidal credentials validated"
 			);
+			creds
 		}
-		Err(e) => {
-			tracing::warn!("Tidal credentials warning: {}", e);
+		Err(error) => {
+			tracing::error!(%error, "Invalid or missing Tidal credentials");
+			std::process::exit(1);
 		}
-	}
+	};
 
 	info!("Connecting to database...");
 	let db_manager = match db::DbManager::new(&app_config.database_url).await {
@@ -67,10 +74,11 @@ async fn main() -> std::io::Result<()> {
 	let secret_key = match env::var("SESSION_SECRET") {
 		Ok(s) => {
 			if s.len() < 64 {
-				panic!(
-					"SESSION_SECRET is too short ({} chars), it should be at least 64 characters for security.",
-					s.len()
+				tracing::error!(
+					length = s.len(),
+					"SESSION_SECRET is too short; must be at least 64 characters"
 				);
+				std::process::exit(1);
 			}
 			let mut hasher = Sha512::new();
 			hasher.update(s.as_bytes());
@@ -81,9 +89,10 @@ async fn main() -> std::io::Result<()> {
 				info!("No SESSION_SECRET found, generating temporary key for development");
 				Key::generate()
 			} else {
-				panic!(
-					"SESSION_SECRET environment variable is required in production (min 64 chars recommended)"
+				tracing::error!(
+					"SESSION_SECRET environment variable is required in production (min 64 chars)"
 				);
+				std::process::exit(1);
 			}
 		}
 	};
@@ -92,7 +101,8 @@ async fn main() -> std::io::Result<()> {
 	let metrics = metrics::Metrics::new(app_config.prometheus_enabled)
 		.map_err(|error| std::io::Error::other(format!("failed to initialize metrics: {error}")))?;
 	let (tidal_manager, token_drain_handle) = tidal::manager::TidalClientManager::new(
-		&app_config.default_country_code,
+		&app_config,
+		Some(tidal_credentials),
 		Arc::new(db_manager.clone()),
 		cancel_token.clone(),
 		metrics.clone(),

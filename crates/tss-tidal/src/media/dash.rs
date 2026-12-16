@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use quick_xml::Reader;
@@ -27,6 +29,16 @@ impl DashManifestParser {
 	}
 }
 
+static DEFAULT_DASH_CONCURRENCY: AtomicUsize = AtomicUsize::new(STREAM_CONCURRENCY);
+
+pub fn set_default_dash_concurrency(concurrency: usize) {
+	DEFAULT_DASH_CONCURRENCY.store(concurrency.max(1), Ordering::Relaxed);
+}
+
+pub fn default_dash_concurrency() -> usize {
+	DEFAULT_DASH_CONCURRENCY.load(Ordering::Relaxed).max(1)
+}
+
 pub async fn open_dash_stream(
 	urls: Vec<String>,
 	client: reqwest::Client,
@@ -34,10 +46,29 @@ pub async fn open_dash_stream(
 	remux_flac: Option<FlacRemux>,
 	metadata: Option<&TrackMetadata>,
 ) -> Result<MediaByteStream, ChunkError> {
+	open_dash_stream_with_concurrency(
+		urls,
+		client,
+		default_dash_concurrency(),
+		config,
+		remux_flac,
+		metadata,
+	)
+	.await
+}
+
+pub async fn open_dash_stream_with_concurrency(
+	urls: Vec<String>,
+	client: reqwest::Client,
+	concurrency: usize,
+	config: ChunkFetchConfig,
+	remux_flac: Option<FlacRemux>,
+	metadata: Option<&TrackMetadata>,
+) -> Result<MediaByteStream, ChunkError> {
 	let stream: MediaByteStream = Box::pin(build_dash_chunk_stream(
 		urls,
 		client,
-		STREAM_CONCURRENCY,
+		concurrency.max(1),
 		config,
 	));
 	match remux_flac {
@@ -116,7 +147,7 @@ pub fn build_dash_chunk_stream(
 					})
 			}
 		})
-		.buffered(concurrency)
+		.buffered(concurrency.max(1))
 }
 
 fn parse_dash_manifest(xml: &str) -> Result<DashManifest, String> {
@@ -301,5 +332,15 @@ mod tests {
 	fn test_parse_dash_manifest_invalid_xml() {
 		let result = DashManifestParser::parse("<invalid>xml");
 		assert!(result.is_err() || result.unwrap().urls.is_empty());
+	}
+
+	#[test]
+	fn test_default_dash_concurrency_clamps_and_updates() {
+		let original = default_dash_concurrency();
+		set_default_dash_concurrency(12);
+		assert_eq!(default_dash_concurrency(), 12);
+		set_default_dash_concurrency(0);
+		assert_eq!(default_dash_concurrency(), 1);
+		set_default_dash_concurrency(original);
 	}
 }
