@@ -1,4 +1,8 @@
+use std::borrow::Cow;
+
 use crate::api::listenbrainz::{LISTENBRAINZ_CLIENT, ScrobbleTrack};
+use crate::api::subsonic::mapping::map_tidal_track_into_subsonic_with_starred;
+use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{PlayQueue, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::{DbManager, PlayQueue as DbPlayQueue};
@@ -7,6 +11,8 @@ use crate::util::http_client::QsQuery;
 use actix_web::{Responder, web};
 use serde::Deserialize;
 use tracing::Instrument;
+
+const UNIX_EPOCH_RFC3339: &str = "1970-01-01T00:00:00+00:00";
 
 #[derive(Deserialize)]
 pub struct SetRatingQuery {
@@ -63,35 +69,48 @@ fn normalize_scrobble_timestamp(ts: i64) -> i64 {
 	}
 }
 
-fn non_empty_trimmed(value: &str) -> Option<String> {
+#[inline]
+fn non_empty_trimmed_str(value: &str) -> Option<&str> {
 	let trimmed = value.trim();
 	if trimmed.is_empty() {
 		None
+	} else {
+		Some(trimmed)
+	}
+}
+
+#[inline]
+fn into_non_empty_trimmed(value: String) -> Option<String> {
+	let trimmed = value.trim();
+	if trimmed.is_empty() {
+		None
+	} else if trimmed.len() == value.len() {
+		Some(value)
 	} else {
 		Some(trimmed.to_string())
 	}
 }
 
-fn resolve_track_artist_name(track: &crate::tidal::models::entities::Track) -> Option<String> {
-	non_empty_trimmed(&track.artist.name)
+fn resolve_track_artist_name(track: &crate::tidal::models::entities::Track) -> Option<&str> {
+	non_empty_trimmed_str(&track.artist.name)
 		.or_else(|| {
 			track
 				.artists
 				.iter()
-				.find_map(|artist| non_empty_trimmed(&artist.name))
+				.find_map(|artist| non_empty_trimmed_str(&artist.name))
 		})
 		.or_else(|| {
 			track
 				.album
 				.artist
 				.as_ref()
-				.and_then(|artist| non_empty_trimmed(&artist.name))
+				.and_then(|artist| non_empty_trimmed_str(&artist.name))
 		})
 		.or_else(|| {
 			track.album.artists.as_ref().and_then(|artists| {
 				artists
 					.iter()
-					.find_map(|artist| non_empty_trimmed(&artist.name))
+					.find_map(|artist| non_empty_trimmed_str(&artist.name))
 			})
 		})
 }
@@ -101,7 +120,7 @@ async fn resolve_scrobble_artist(
 	track: &crate::tidal::models::entities::Track,
 ) -> Option<String> {
 	if let Some(artist) = resolve_track_artist_name(track) {
-		return Some(artist);
+		return Some(artist.to_string());
 	}
 	if track.album.id > 0
 		&& let Ok(album) = api.get_album(track.album.id).await
@@ -109,14 +128,15 @@ async fn resolve_scrobble_artist(
 		return album
 			.artist
 			.as_ref()
-			.and_then(|artist| non_empty_trimmed(&artist.name))
+			.and_then(|artist| non_empty_trimmed_str(&artist.name))
 			.or_else(|| {
 				album.artists.as_ref().and_then(|artists| {
 					artists
 						.iter()
-						.find_map(|artist| non_empty_trimmed(&artist.name))
+						.find_map(|artist| non_empty_trimmed_str(&artist.name))
 				})
-			});
+			})
+			.map(str::to_string);
 	}
 	None
 }
@@ -132,7 +152,7 @@ pub async fn set_rating(query: QsQuery<SetRatingQuery>) -> impl Responder {
 
 pub async fn scrobble(
 	query: QsQuery<ScrobbleQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
 	let ParsedScrobbleParams {
@@ -145,7 +165,6 @@ pub async fn scrobble(
 		return SubsonicResponder(SubsonicResponseWrapper::ok());
 	}
 
-	let api = &subsonic_ctx.tidal_api;
 	let listenbrainz_token = match db.get_listenbrainz_details(&subsonic_ctx.user).await {
 		Ok(Some(link)) if link.scrobble_enabled => {
 			match crate::util::crypto::decrypt_string(&link.listenbrainz_token) {
@@ -174,7 +193,7 @@ pub async fn scrobble(
 
 	if !submission {
 		if let Ok(tid) = ids[0].parse::<i64>()
-			&& let Ok(track) = api.get_track(tid).await
+			&& let Ok(track) = subsonic_ctx.tidal_api.get_track(tid).await
 		{
 			let played_at = times
 				.first()
@@ -187,13 +206,17 @@ pub async fn scrobble(
 				.await;
 
 			if let Some(token) = listenbrainz_token {
-				let title = track.title.trim().to_string();
-				if let Some(artist) = resolve_scrobble_artist(api, &track).await
-					&& !title.is_empty()
+				let artist_opt = if !track.title.trim().is_empty() {
+					resolve_scrobble_artist(&subsonic_ctx.tidal_api, &track).await
+				} else {
+					None
+				};
+				if let (Some(artist), Some(title)) =
+					(artist_opt, into_non_empty_trimmed(track.title))
 				{
-					let album_title = non_empty_trimmed(&track.album.title);
-					let user = subsonic_ctx.user.clone();
+					let album_title = into_non_empty_trimmed(track.album.title);
 					let duration = track.duration;
+					let user = subsonic_ctx.into_inner().user;
 					let span = tracing::Span::current();
 					tokio::spawn(
 						async move {
@@ -225,42 +248,79 @@ pub async fn scrobble(
 			}
 		}
 	} else {
-		let mut scrobbles = Vec::with_capacity(ids.len().min(50));
-		let mut event_batch = Vec::new();
+		let max_items = ids.len().min(50);
+		let mut scrobbles = if listenbrainz_token.is_some() {
+			Vec::with_capacity(max_items)
+		} else {
+			Vec::new()
+		};
+		let mut event_batch = if subsonic_ctx.use_event_batch {
+			Vec::with_capacity(max_items)
+		} else {
+			Vec::new()
+		};
+		let mut processed = 0usize;
+
 		for (i, id_str) in ids.iter().enumerate() {
-			if scrobbles.len() >= 50 {
+			if processed >= 50 || scrobbles.len() >= 50 {
 				break;
 			}
 			if let Ok(tid) = id_str.parse::<i64>()
-				&& let Ok(track) = api.get_track(tid).await
+				&& let Ok(track) = subsonic_ctx.tidal_api.get_track(tid).await
 			{
-				let timestamp = times.get(i).copied().flatten().unwrap_or_else(|| {
-					let now = chrono::Utc::now().timestamp();
-					now - (ids.len() - i) as i64 * 180
-				});
+				let now = chrono::Utc::now();
+				let timestamp = times
+					.get(i)
+					.copied()
+					.flatten()
+					.unwrap_or_else(|| now.timestamp() - (ids.len() - i) as i64 * 180);
 
-				let played_at =
-					chrono::DateTime::from_timestamp(timestamp, 0).unwrap_or_else(chrono::Utc::now);
+				let played_at = chrono::DateTime::from_timestamp(timestamp, 0).unwrap_or(now);
 				let _ = db
 					.record_scrobble(&subsonic_ctx.user, id_str, played_at, true)
 					.await;
 
-				if subsonic_ctx.use_event_batch && track.id > 0 {
-					let duration_secs = track.duration.max(0);
+				let track_id = track.id;
+				let duration = track.duration;
+				let artist_opt = if listenbrainz_token.is_some() && !track.title.trim().is_empty() {
+					let resolved = resolve_scrobble_artist(&subsonic_ctx.tidal_api, &track).await;
+					if resolved.is_none() {
+						tracing::debug!(
+							track_id,
+							"Skipping ListenBrainz scrobble due to missing artist or title"
+						);
+					}
+					resolved
+				} else {
+					if listenbrainz_token.is_some() {
+						tracing::debug!(
+							track_id,
+							"Skipping ListenBrainz scrobble due to missing artist or title"
+						);
+					}
+					None
+				};
+
+				if subsonic_ctx.use_event_batch && track_id > 0 {
+					let duration_secs = duration.max(0);
 					let end_ts_ms = (played_at.timestamp_millis() + duration_secs * 1000)
-						.min(chrono::Utc::now().timestamp_millis());
+						.min(now.timestamp_millis());
 					let quality = track
 						.audio_quality
-						.clone()
 						.unwrap_or_else(|| "LOSSLESS".to_string());
 					let audio_mode = track
 						.audio_modes
-						.as_ref()
-						.and_then(|modes| modes.first().cloned())
+						.and_then(|mut modes| {
+							if modes.is_empty() {
+								None
+							} else {
+								Some(modes.swap_remove(0))
+							}
+						})
 						.unwrap_or_else(|| "STEREO".to_string());
 
 					event_batch.push(PlaybackEvent {
-						track_id: track.id,
+						track_id,
 						duration_secs,
 						end_ts_ms,
 						quality,
@@ -268,31 +328,32 @@ pub async fn scrobble(
 					});
 				}
 
-				if let Some(artist) = resolve_scrobble_artist(api, &track).await
-					&& !track.title.trim().is_empty()
+				if let Some(artist) = artist_opt
+					&& let Some(title) = into_non_empty_trimmed(track.title)
 				{
 					scrobbles.push(ScrobbleTrack {
-						track: track.title.trim().to_string(),
+						track: title,
 						artist,
-						album: non_empty_trimmed(&track.album.title),
-						duration: Some(track.duration),
+						album: into_non_empty_trimmed(track.album.title),
+						duration: Some(duration),
 						timestamp,
 					});
-				} else {
-					tracing::debug!(
-						track_id = track.id,
-						"Skipping ListenBrainz scrobble due to missing artist or title"
-					);
+				}
+				if listenbrainz_token.is_none() {
+					processed += 1;
 				}
 			}
 		}
 
+		let SubsonicContext {
+			user, tidal_api, ..
+		} = subsonic_ctx.into_inner();
+
 		if !event_batch.is_empty() {
-			let api = api.clone();
 			let span = tracing::Span::current();
 			tokio::spawn(
 				async move {
-					let _ = api.send_event_batch(&event_batch).await;
+					let _ = tidal_api.send_event_batch(&event_batch).await;
 				}
 				.instrument(span),
 			);
@@ -301,7 +362,6 @@ pub async fn scrobble(
 		if !scrobbles.is_empty()
 			&& let Some(token) = listenbrainz_token
 		{
-			let user = subsonic_ctx.user.clone();
 			let span = tracing::Span::current();
 			tokio::spawn(
 				async move {
@@ -322,7 +382,7 @@ pub async fn scrobble(
 }
 
 pub async fn get_queue(
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
 	get_play_queue_impl(subsonic_ctx, db).await
@@ -338,14 +398,14 @@ pub struct SavePlayQueueQuery {
 
 pub async fn save_queue(
 	query: QsQuery<SavePlayQueueQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
 	save_play_queue_impl(query, subsonic_ctx, db).await
 }
 
 pub async fn get_play_queue(
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
 	get_play_queue_impl(subsonic_ctx, db).await
@@ -353,7 +413,7 @@ pub async fn get_play_queue(
 
 pub async fn save_play_queue(
 	query: QsQuery<SavePlayQueueQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
 	save_play_queue_impl(query, subsonic_ctx, db).await
@@ -361,7 +421,7 @@ pub async fn save_play_queue(
 
 async fn save_play_queue_impl(
 	query: QsQuery<SavePlayQueueQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
 	let q = query.0;
@@ -381,7 +441,7 @@ async fn save_play_queue_impl(
 	if let Err(e) = db.save_play_queue(&queue).await {
 		return SubsonicResponder(SubsonicResponseWrapper::error(
 			0,
-			&format!("Failed to save play queue: {}", e),
+			format!("Failed to save play queue: {}", e),
 		));
 	}
 
@@ -389,29 +449,28 @@ async fn save_play_queue_impl(
 }
 
 async fn get_play_queue_impl(
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
-	let mut resp = SubsonicResponseWrapper::ok();
 	let ctx = subsonic_ctx.into_inner();
 
 	match db.get_play_queue(&ctx.user).await {
 		Ok(Some(db_queue)) => {
-			let changed = db_queue.updated_at.to_rfc3339();
+			let changed = Cow::Owned(db_queue.updated_at.to_rfc3339());
 			let songs = if !db_queue.track_ids.is_empty() {
 				let api = &ctx.tidal_api;
 				let ctx_ref = &ctx;
+				let starred_lookup = ctx.starred_lookup();
+				let starred_ref = &starred_lookup;
 				crate::util::fetch_concurrently(db_queue.track_ids, 25, |id_str| async move {
 					let tid = id_str.parse::<i64>().ok()?;
 					let track = api.get_track(tid).await.ok()?;
 					if !ctx_ref.visibility.allows_track(&track) {
 						return None;
 					}
-					Some(crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
-						&track,
-						Some(ctx_ref),
-						None,
-						None,
+					let starred = starred_ref.read();
+					Some(map_tidal_track_into_subsonic_with_starred(
+						track, &starred, None, None,
 					))
 				})
 				.await
@@ -433,16 +492,17 @@ async fn get_play_queue_impl(
 				entry,
 			};
 
+			let mut resp = SubsonicResponseWrapper::ok();
 			resp.response.play_queue = Some(play_queue);
 			SubsonicResponder(resp)
 		}
 		Ok(None) => {
-			let changed = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.to_rfc3339();
+			let mut resp = SubsonicResponseWrapper::ok();
 			resp.response.play_queue = Some(PlayQueue {
 				current: None,
 				position: None,
 				username: ctx.user,
-				changed,
+				changed: Cow::Borrowed(UNIX_EPOCH_RFC3339),
 				changed_schema: 0,
 				entry: Some(Vec::new()),
 			});
@@ -450,7 +510,7 @@ async fn get_play_queue_impl(
 		}
 		Err(e) => SubsonicResponder(SubsonicResponseWrapper::error(
 			0,
-			&format!("Failed to retrieve play queue: {}", e),
+			format!("Failed to retrieve play queue: {}", e),
 		)),
 	}
 }
@@ -468,16 +528,10 @@ mod tests {
 			name: "Secondary Artist".to_string(),
 			..Default::default()
 		});
-		assert_eq!(
-			resolve_track_artist_name(&track).as_deref(),
-			Some("Primary Artist")
-		);
+		assert_eq!(resolve_track_artist_name(&track), Some("Primary Artist"));
 
 		track.artist.name = "   ".to_string();
-		assert_eq!(
-			resolve_track_artist_name(&track).as_deref(),
-			Some("Secondary Artist")
-		);
+		assert_eq!(resolve_track_artist_name(&track), Some("Secondary Artist"));
 
 		track.artists.clear();
 		track.album = Album {
@@ -487,10 +541,7 @@ mod tests {
 			}),
 			..Default::default()
 		};
-		assert_eq!(
-			resolve_track_artist_name(&track).as_deref(),
-			Some("Album Artist")
-		);
+		assert_eq!(resolve_track_artist_name(&track), Some("Album Artist"));
 
 		track.album.artist = Some(Artist {
 			name: "".to_string(),
@@ -501,7 +552,7 @@ mod tests {
 			..Default::default()
 		}]);
 		assert_eq!(
-			resolve_track_artist_name(&track).as_deref(),
+			resolve_track_artist_name(&track),
 			Some("Album Artists Entry")
 		);
 

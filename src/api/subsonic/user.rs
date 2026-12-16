@@ -20,13 +20,11 @@ pub async fn get_user(
 	query: QsQuery<GetUserQuery>,
 	subsonic_ctx: web::ReqData<SubsonicContext>,
 ) -> impl Responder {
-	let requested_username = query
-		.into_inner()
+	if let Some(requested) = query
 		.username
-		.map(|name| name.trim().to_string())
-		.filter(|name| !name.is_empty());
-
-	if let Some(requested) = requested_username
+		.as_deref()
+		.map(str::trim)
+		.filter(|name| !name.is_empty())
 		&& requested != subsonic_ctx.user
 	{
 		return SubsonicResponder(SubsonicResponseWrapper::error(
@@ -37,7 +35,7 @@ pub async fn get_user(
 
 	let mut resp = SubsonicResponseWrapper::ok();
 	resp.response.user = Some(User {
-		username: subsonic_ctx.user.clone(),
+		username: subsonic_ctx.into_inner().user,
 		admin_role: false,
 		settings_role: false,
 		download_role: true,

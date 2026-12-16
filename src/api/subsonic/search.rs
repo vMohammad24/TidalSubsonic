@@ -1,3 +1,11 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use crate::api::subsonic::mapping::{
+	map_tidal_album_into_subsonic_with_starred, map_tidal_artist_into_subsonic_with_starred,
+	map_tidal_track_into_subsonic_with_starred,
+};
+use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{SearchResult2, SearchResult3, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::api::subsonic::visibility::VisibilityPolicy;
@@ -41,25 +49,24 @@ pub struct SearchQuery {
 
 pub async fn search3(
 	query: QsQuery<SearchQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 ) -> impl Responder {
 	handle_search(query, subsonic_ctx, 3).await
 }
 
 pub async fn search2(
 	query: QsQuery<SearchQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 ) -> impl Responder {
 	handle_search(query, subsonic_ctx, 2).await
 }
 
 async fn handle_search(
 	query: QsQuery<SearchQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	version: u8,
 ) -> impl Responder {
 	let api = &subsonic_ctx.tidal_api;
-	let mut resp = SubsonicResponseWrapper::ok();
 	let song_limit = query.song_count.unwrap_or(20).clamp(0, 500) as usize;
 	let album_limit = query.album_count.unwrap_or(20).clamp(0, 500) as usize;
 	let artist_limit = query.artist_count.unwrap_or(20).clamp(0, 500) as usize;
@@ -86,19 +93,15 @@ async fn handle_search(
 		.await
 		{
 			Ok(results) => {
+				let starred_lookup = subsonic_ctx.starred_lookup();
+				let starred = starred_lookup.read();
+
 				let s = results
 					.songs
 					.into_iter()
 					.skip(song_offset)
 					.take(song_limit)
-					.map(|t| {
-						crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
-							&t,
-							Some(&subsonic_ctx),
-							None,
-							None,
-						)
-					})
+					.map(|t| map_tidal_track_into_subsonic_with_starred(t, &starred, None, None))
 					.collect();
 
 				let b = results
@@ -106,13 +109,7 @@ async fn handle_search(
 					.into_iter()
 					.skip(album_offset)
 					.take(album_limit)
-					.map(|a| {
-						crate::api::subsonic::mapping::map_tidal_album_to_subsonic(
-							&a,
-							Some(&subsonic_ctx),
-							None,
-						)
-					})
+					.map(|a| map_tidal_album_into_subsonic_with_starred(a, &starred, None))
 					.collect();
 
 				let r = results
@@ -120,12 +117,7 @@ async fn handle_search(
 					.into_iter()
 					.skip(artist_offset)
 					.take(artist_limit)
-					.map(|art| {
-						crate::api::subsonic::mapping::map_tidal_artist_to_subsonic(
-							&art,
-							Some(&subsonic_ctx),
-						)
-					})
+					.map(|art| map_tidal_artist_into_subsonic_with_starred(art, &starred))
 					.collect();
 
 				(s, b, r)
@@ -137,19 +129,15 @@ async fn handle_search(
 			}
 		}
 	} else {
+		let starred_lookup = subsonic_ctx.starred_lookup();
+		let starred = starred_lookup.read();
+
 		let s = paginate_cache(
 			&TRACK_CACHE,
 			song_offset,
 			song_limit,
 			|track| subsonic_ctx.visibility.allows_track(track),
-			|track| {
-				crate::api::subsonic::mapping::map_tidal_track_to_subsonic(
-					track,
-					Some(&subsonic_ctx),
-					None,
-					None,
-				)
-			},
+			|track| map_tidal_track_into_subsonic_with_starred(track, &starred, None, None),
 		);
 
 		let b = paginate_cache(
@@ -157,13 +145,7 @@ async fn handle_search(
 			album_offset,
 			album_limit,
 			|album| subsonic_ctx.visibility.allows_album(album),
-			|album| {
-				crate::api::subsonic::mapping::map_tidal_album_to_subsonic(
-					album,
-					Some(&subsonic_ctx),
-					None,
-				)
-			},
+			|album| map_tidal_album_into_subsonic_with_starred(album, &starred, None),
 		);
 
 		let r = paginate_cache(
@@ -171,12 +153,7 @@ async fn handle_search(
 			artist_offset,
 			artist_limit,
 			|artist| subsonic_ctx.visibility.allows_artist(artist),
-			|artist| {
-				crate::api::subsonic::mapping::map_tidal_artist_to_subsonic(
-					artist,
-					Some(&subsonic_ctx),
-				)
-			},
+			|artist| map_tidal_artist_into_subsonic_with_starred(artist, &starred),
 		);
 
 		(s, b, r)
@@ -196,6 +173,7 @@ async fn handle_search(
 	};
 	let song_opt = if songs.is_empty() { None } else { Some(songs) };
 
+	let mut resp = SubsonicResponseWrapper::ok();
 	if version == 3 {
 		resp.response.search_result3 = Some(SearchResult3 {
 			artist: artist_opt,
@@ -330,15 +308,39 @@ where
 	let total = page
 		.total_number_of_items
 		.and_then(|total| usize::try_from(total).ok());
-	visible.extend(
-		page.items
-			.into_iter()
-			.filter(predicate)
-			.take(target.saturating_sub(visible.len())),
-	);
+	let remaining = target.saturating_sub(visible.len());
+	if remaining > 0 {
+		visible.reserve(remaining.min(item_count));
+		visible.extend(page.items.into_iter().filter(predicate).take(remaining));
+	}
 	visible.len() >= target
 		|| total.is_some_and(|total| raw_offset as usize + item_count >= total)
 		|| (total.is_none() && item_count < stride as usize)
+}
+
+struct CachedEntry<T> {
+	id: i64,
+	item: T,
+}
+
+impl<T> PartialEq for CachedEntry<T> {
+	fn eq(&self, other: &Self) -> bool {
+		self.id == other.id
+	}
+}
+
+impl<T> Eq for CachedEntry<T> {}
+
+impl<T> PartialOrd for CachedEntry<T> {
+	fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
+impl<T> Ord for CachedEntry<T> {
+	fn cmp(&self, other: &Self) -> Ordering {
+		self.id.cmp(&other.id)
+	}
 }
 
 fn paginate_cache<T, P, M, R>(
@@ -351,19 +353,39 @@ fn paginate_cache<T, P, M, R>(
 where
 	T: Clone + Send + Sync + 'static,
 	P: Fn(&T) -> bool,
-	M: Fn(&T) -> R,
+	M: Fn(T) -> R,
 {
-	if limit == 0 {
+	let target = offset.saturating_add(limit);
+	if limit == 0 || target == 0 {
 		return Vec::new();
 	}
-	let mut items: Vec<_> = cache.iter().collect();
-	items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-	items
+
+	let mut heap: BinaryHeap<CachedEntry<T>> = BinaryHeap::with_capacity(target.min(1024));
+	for (id_arc, item) in cache.iter() {
+		let id = *id_arc;
+		if heap.len() == target
+			&& let Some(top) = heap.peek()
+			&& id >= top.id
+		{
+			continue;
+		}
+		if !predicate(&item) {
+			continue;
+		}
+		if heap.len() < target {
+			heap.push(CachedEntry { id, item });
+		} else if let Some(mut top) = heap.peek_mut()
+			&& id < top.id
+		{
+			*top = CachedEntry { id, item };
+		}
+	}
+
+	heap.into_sorted_vec()
 		.into_iter()
-		.filter(|(_, item)| predicate(item))
 		.skip(offset)
 		.take(limit)
-		.map(|(_, item)| mapper(&item))
+		.map(|entry| mapper(entry.item))
 		.collect()
 }
 
@@ -407,6 +429,25 @@ mod tests {
 		assert_eq!(first.len(), 10);
 		assert_eq!(second.len(), 10);
 		assert!(first.iter().all(|id| !second.contains(id)));
+	}
+
+	#[tokio::test]
+	async fn test_paginate_cache_bounded_heap_ordering_and_filtering() {
+		let cache: moka::future::Cache<i64, i64> = moka::future::Cache::new(100);
+		for id in [40, 10, 30, 5, 20, 15, 25, 35] {
+			cache.insert(id, id * 10).await;
+		}
+		cache.run_pending_tasks().await;
+
+		let page = paginate_cache(&cache, 1, 3, |v| *v % 100 != 0, |v| v);
+		// Allowed IDs sorted: 5 (50), 15 (150), 25 (250), 35 (350) -> skip 1, take 3
+		assert_eq!(page, vec![150, 250, 350]);
+
+		let all = paginate_cache(&cache, 0, 20, |_| true, |v| v);
+		assert_eq!(all, vec![50, 100, 150, 200, 250, 300, 350, 400]);
+
+		let empty = paginate_cache(&cache, 0, 0, |_| true, |v| v);
+		assert!(empty.is_empty());
 	}
 
 	#[tokio::test]

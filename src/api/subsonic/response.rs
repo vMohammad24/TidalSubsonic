@@ -1,15 +1,23 @@
+use std::borrow::Cow;
+use std::fmt::Display;
+
 use actix_web::body::BoxBody;
 use actix_web::http::header::ContentType;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder};
-use quick_xml::se::to_string;
+use serde::Serialize;
+use serde::ser::{
+	SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+	SerializeTupleStruct, SerializeTupleVariant, Serializer,
+};
 
 use crate::api::error::AppError;
 use crate::api::subsonic::middleware::SubsonicContext;
-use crate::api::subsonic::models::SubsonicResponseWrapper;
-use crate::util::http_client::merged_query_string;
+use crate::api::subsonic::models::{SubsonicResponse, SubsonicResponseWrapper};
+use crate::util::http_client::MergedQueryString;
 
 const DEFAULT_JSONP_CALLBACK: &str = "subsonicCallback";
 const MAX_JSONP_CALLBACK_LEN: usize = 128;
+const XML_DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 
 pub struct SubsonicResponder(pub SubsonicResponseWrapper);
 
@@ -35,35 +43,61 @@ impl Responder for ApiResult {
 			Ok(wrapper) => SubsonicResponder(wrapper).respond_to(req),
 			Err(err) => {
 				let (code, msg) = err.into_subsonic_code_and_msg();
-				let error_wrapper = SubsonicResponseWrapper::error(code, &msg);
+				let error_wrapper = SubsonicResponseWrapper::error(code, msg);
 				SubsonicResponder(error_wrapper).respond_to(req)
 			}
 		}
 	}
 }
 
-fn decode_query_component(raw: &str) -> String {
+fn decode_query_component(raw: &str) -> Cow<'_, str> {
+	if !raw.contains(['+', '%']) {
+		return Cow::Borrowed(raw);
+	}
+	if !raw.contains('+') {
+		return match urlencoding::decode(raw) {
+			Ok(decoded) => decoded,
+			Err(_) => Cow::Borrowed(raw),
+		};
+	}
 	let replaced = raw.replace('+', " ");
-	urlencoding::decode(&replaced)
-		.map(std::borrow::Cow::into_owned)
-		.unwrap_or(replaced)
+	match urlencoding::decode(&replaced) {
+		Ok(Cow::Borrowed(_)) => Cow::Owned(replaced),
+		Ok(Cow::Owned(decoded)) => Cow::Owned(decoded),
+		Err(_) => Cow::Owned(replaced),
+	}
 }
 
-fn extract_query_values(query: &str, name: &str) -> Vec<String> {
-	let mut values = Vec::new();
+fn extract_last_format(query: &str) -> &'static str {
+	let mut last: Option<Cow<'_, str>> = None;
 	for pair in query.split('&') {
 		if pair.is_empty() {
 			continue;
 		}
-		let (raw_key, raw_val) = match pair.split_once('=') {
-			Some((k, v)) => (k, v),
-			None => (pair, ""),
-		};
-		if decode_query_component(raw_key) == name {
-			values.push(decode_query_component(raw_val));
+		let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+		if decode_query_component(raw_key) == "f" {
+			last = Some(decode_query_component(raw_val));
 		}
 	}
-	values
+	normalize_format(last.as_deref())
+}
+
+fn extract_jsonp_callback(query: &str) -> Result<Cow<'_, str>, ()> {
+	let mut last: Option<Cow<'_, str>> = None;
+	for pair in query.split('&') {
+		if pair.is_empty() {
+			continue;
+		}
+		let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+		if decode_query_component(raw_key) == "callback" {
+			let decoded = decode_query_component(raw_val);
+			if !is_valid_jsonp_callback(&decoded) {
+				return Err(());
+			}
+			last = Some(decoded);
+		}
+	}
+	Ok(last.unwrap_or(Cow::Borrowed(DEFAULT_JSONP_CALLBACK)))
 }
 
 fn normalize_format(raw: Option<&str>) -> &'static str {
@@ -88,104 +122,812 @@ pub(super) fn is_valid_jsonp_callback(cb: &str) -> bool {
 	})
 }
 
-pub(super) fn strip_at_prefix(val: &mut serde_json::Value) {
-	match val {
-		serde_json::Value::Object(map) => {
-			if map.keys().any(|k| k.starts_with('@') || k == "$text") {
-				let old_map = std::mem::take(map);
-				for (mut k, mut v) in old_map {
-					strip_at_prefix(&mut v);
-					if k == "$text" {
-						k = "value".to_string();
-					} else if k.starts_with('@') {
-						k.remove(0);
-					}
-					map.insert(k, v);
-				}
-			} else {
-				for v in map.values_mut() {
-					strip_at_prefix(v);
-				}
-			}
-		}
-		serde_json::Value::Array(arr) => {
-			for v in arr {
-				strip_at_prefix(v);
-			}
-		}
-		_ => {}
+#[inline]
+fn transform_static_key(key: &'static str) -> &'static str {
+	if key == "$text" {
+		"value"
+	} else if let Some(stripped) = key.strip_prefix('@') {
+		stripped
+	} else {
+		key
 	}
+}
+
+#[inline]
+fn transform_key(key: &str) -> &str {
+	if key == "$text" {
+		"value"
+	} else if let Some(stripped) = key.strip_prefix('@') {
+		stripped
+	} else {
+		key
+	}
+}
+
+#[repr(transparent)]
+struct JsonKeyTransformSerialize<'a, T: ?Sized>(&'a T);
+
+impl<T: Serialize + ?Sized> Serialize for JsonKeyTransformSerialize<'_, T> {
+	#[inline]
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		self.0.serialize(JsonKeyTransformSerializer(serializer))
+	}
+}
+
+#[repr(transparent)]
+struct JsonKeyTransformKey<'a, T: ?Sized>(&'a T);
+
+impl<T: Serialize + ?Sized> Serialize for JsonKeyTransformKey<'_, T> {
+	#[inline]
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		self.0.serialize(JsonKeyTransformKeySerializer(serializer))
+	}
+}
+
+struct JsonKeyTransformSerializer<S>(S);
+
+struct JsonKeyTransformCompound<C>(C);
+
+impl<S: Serializer> Serializer for JsonKeyTransformSerializer<S> {
+	type Ok = S::Ok;
+	type Error = S::Error;
+
+	type SerializeSeq = JsonKeyTransformCompound<S::SerializeSeq>;
+	type SerializeTuple = JsonKeyTransformCompound<S::SerializeTuple>;
+	type SerializeTupleStruct = JsonKeyTransformCompound<S::SerializeTupleStruct>;
+	type SerializeTupleVariant = JsonKeyTransformCompound<S::SerializeTupleVariant>;
+	type SerializeMap = JsonKeyTransformCompound<S::SerializeMap>;
+	type SerializeStruct = JsonKeyTransformCompound<S::SerializeStruct>;
+	type SerializeStructVariant = JsonKeyTransformCompound<S::SerializeStructVariant>;
+
+	#[inline]
+	fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_bool(v)
+	}
+
+	#[inline]
+	fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i8(v)
+	}
+
+	#[inline]
+	fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i16(v)
+	}
+
+	#[inline]
+	fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i32(v)
+	}
+
+	#[inline]
+	fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i64(v)
+	}
+
+	#[inline]
+	fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i128(v)
+	}
+
+	#[inline]
+	fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u8(v)
+	}
+
+	#[inline]
+	fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u16(v)
+	}
+
+	#[inline]
+	fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u32(v)
+	}
+
+	#[inline]
+	fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u64(v)
+	}
+
+	#[inline]
+	fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u128(v)
+	}
+
+	#[inline]
+	fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_f32(v)
+	}
+
+	#[inline]
+	fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_f64(v)
+	}
+
+	#[inline]
+	fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_char(v)
+	}
+
+	#[inline]
+	fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_str(v)
+	}
+
+	#[inline]
+	fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_bytes(v)
+	}
+
+	#[inline]
+	fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_none()
+	}
+
+	#[inline]
+	fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_some(&JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_unit()
+	}
+
+	#[inline]
+	fn serialize_unit_struct(self, name: &'static str) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_unit_struct(name)
+	}
+
+	#[inline]
+	fn serialize_unit_variant(
+		self,
+		name: &'static str,
+		variant_index: u32,
+		variant: &'static str,
+	) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_unit_variant(name, variant_index, variant)
+	}
+
+	#[inline]
+	fn serialize_newtype_struct<T: ?Sized + Serialize>(
+		self,
+		name: &'static str,
+		value: &T,
+	) -> Result<Self::Ok, Self::Error> {
+		self.0
+			.serialize_newtype_struct(name, &JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn serialize_newtype_variant<T: ?Sized + Serialize>(
+		self,
+		name: &'static str,
+		variant_index: u32,
+		variant: &'static str,
+		value: &T,
+	) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_newtype_variant(
+			name,
+			variant_index,
+			variant,
+			&JsonKeyTransformSerialize(value),
+		)
+	}
+
+	#[inline]
+	fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+		self.0.serialize_seq(len).map(JsonKeyTransformCompound)
+	}
+
+	#[inline]
+	fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+		self.0.serialize_tuple(len).map(JsonKeyTransformCompound)
+	}
+
+	#[inline]
+	fn serialize_tuple_struct(
+		self,
+		name: &'static str,
+		len: usize,
+	) -> Result<Self::SerializeTupleStruct, Self::Error> {
+		self.0
+			.serialize_tuple_struct(name, len)
+			.map(JsonKeyTransformCompound)
+	}
+
+	#[inline]
+	fn serialize_tuple_variant(
+		self,
+		name: &'static str,
+		variant_index: u32,
+		variant: &'static str,
+		len: usize,
+	) -> Result<Self::SerializeTupleVariant, Self::Error> {
+		self.0
+			.serialize_tuple_variant(name, variant_index, variant, len)
+			.map(JsonKeyTransformCompound)
+	}
+
+	#[inline]
+	fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+		self.0.serialize_map(len).map(JsonKeyTransformCompound)
+	}
+
+	#[inline]
+	fn serialize_struct(
+		self,
+		name: &'static str,
+		len: usize,
+	) -> Result<Self::SerializeStruct, Self::Error> {
+		self.0
+			.serialize_struct(name, len)
+			.map(JsonKeyTransformCompound)
+	}
+
+	#[inline]
+	fn serialize_struct_variant(
+		self,
+		name: &'static str,
+		variant_index: u32,
+		variant: &'static str,
+		len: usize,
+	) -> Result<Self::SerializeStructVariant, Self::Error> {
+		self.0
+			.serialize_struct_variant(name, variant_index, variant, len)
+			.map(JsonKeyTransformCompound)
+	}
+
+	#[inline]
+	fn collect_str<T: ?Sized + Display>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+		self.0.collect_str(value)
+	}
+
+	#[inline]
+	fn is_human_readable(&self) -> bool {
+		self.0.is_human_readable()
+	}
+}
+
+impl<C: SerializeSeq> SerializeSeq for JsonKeyTransformCompound<C> {
+	type Ok = C::Ok;
+	type Error = C::Error;
+
+	#[inline]
+	fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+		self.0.serialize_element(&JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn end(self) -> Result<Self::Ok, Self::Error> {
+		self.0.end()
+	}
+}
+
+impl<C: SerializeTuple> SerializeTuple for JsonKeyTransformCompound<C> {
+	type Ok = C::Ok;
+	type Error = C::Error;
+
+	#[inline]
+	fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+		self.0.serialize_element(&JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn end(self) -> Result<Self::Ok, Self::Error> {
+		self.0.end()
+	}
+}
+
+impl<C: SerializeTupleStruct> SerializeTupleStruct for JsonKeyTransformCompound<C> {
+	type Ok = C::Ok;
+	type Error = C::Error;
+
+	#[inline]
+	fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+		self.0.serialize_field(&JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn end(self) -> Result<Self::Ok, Self::Error> {
+		self.0.end()
+	}
+}
+
+impl<C: SerializeTupleVariant> SerializeTupleVariant for JsonKeyTransformCompound<C> {
+	type Ok = C::Ok;
+	type Error = C::Error;
+
+	#[inline]
+	fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+		self.0.serialize_field(&JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn end(self) -> Result<Self::Ok, Self::Error> {
+		self.0.end()
+	}
+}
+
+impl<C: SerializeMap> SerializeMap for JsonKeyTransformCompound<C> {
+	type Ok = C::Ok;
+	type Error = C::Error;
+
+	#[inline]
+	fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
+		self.0.serialize_key(&JsonKeyTransformKey(key))
+	}
+
+	#[inline]
+	fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+		self.0.serialize_value(&JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn serialize_entry<K: ?Sized + Serialize, V: ?Sized + Serialize>(
+		&mut self,
+		key: &K,
+		value: &V,
+	) -> Result<(), Self::Error> {
+		self.0
+			.serialize_entry(&JsonKeyTransformKey(key), &JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn end(self) -> Result<Self::Ok, Self::Error> {
+		self.0.end()
+	}
+}
+
+impl<C: SerializeStruct> SerializeStruct for JsonKeyTransformCompound<C> {
+	type Ok = C::Ok;
+	type Error = C::Error;
+
+	#[inline]
+	fn serialize_field<T: ?Sized + Serialize>(
+		&mut self,
+		key: &'static str,
+		value: &T,
+	) -> Result<(), Self::Error> {
+		self.0
+			.serialize_field(transform_static_key(key), &JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn skip_field(&mut self, key: &'static str) -> Result<(), Self::Error> {
+		self.0.skip_field(transform_static_key(key))
+	}
+
+	#[inline]
+	fn end(self) -> Result<Self::Ok, Self::Error> {
+		self.0.end()
+	}
+}
+
+impl<C: SerializeStructVariant> SerializeStructVariant for JsonKeyTransformCompound<C> {
+	type Ok = C::Ok;
+	type Error = C::Error;
+
+	#[inline]
+	fn serialize_field<T: ?Sized + Serialize>(
+		&mut self,
+		key: &'static str,
+		value: &T,
+	) -> Result<(), Self::Error> {
+		self.0
+			.serialize_field(transform_static_key(key), &JsonKeyTransformSerialize(value))
+	}
+
+	#[inline]
+	fn skip_field(&mut self, key: &'static str) -> Result<(), Self::Error> {
+		self.0.skip_field(transform_static_key(key))
+	}
+
+	#[inline]
+	fn end(self) -> Result<Self::Ok, Self::Error> {
+		self.0.end()
+	}
+}
+
+struct JsonKeyTransformKeySerializer<S>(S);
+
+impl<S: Serializer> Serializer for JsonKeyTransformKeySerializer<S> {
+	type Ok = S::Ok;
+	type Error = S::Error;
+
+	type SerializeSeq = S::SerializeSeq;
+	type SerializeTuple = S::SerializeTuple;
+	type SerializeTupleStruct = S::SerializeTupleStruct;
+	type SerializeTupleVariant = S::SerializeTupleVariant;
+	type SerializeMap = S::SerializeMap;
+	type SerializeStruct = S::SerializeStruct;
+	type SerializeStructVariant = S::SerializeStructVariant;
+
+	#[inline]
+	fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_bool(v)
+	}
+
+	#[inline]
+	fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i8(v)
+	}
+
+	#[inline]
+	fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i16(v)
+	}
+
+	#[inline]
+	fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i32(v)
+	}
+
+	#[inline]
+	fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i64(v)
+	}
+
+	#[inline]
+	fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_i128(v)
+	}
+
+	#[inline]
+	fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u8(v)
+	}
+
+	#[inline]
+	fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u16(v)
+	}
+
+	#[inline]
+	fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u32(v)
+	}
+
+	#[inline]
+	fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u64(v)
+	}
+
+	#[inline]
+	fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_u128(v)
+	}
+
+	#[inline]
+	fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_f32(v)
+	}
+
+	#[inline]
+	fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_f64(v)
+	}
+
+	#[inline]
+	fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_char(v)
+	}
+
+	#[inline]
+	fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_str(transform_key(v))
+	}
+
+	#[inline]
+	fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_bytes(v)
+	}
+
+	#[inline]
+	fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_none()
+	}
+
+	#[inline]
+	fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_some(&JsonKeyTransformKey(value))
+	}
+
+	#[inline]
+	fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_unit()
+	}
+
+	#[inline]
+	fn serialize_unit_struct(self, name: &'static str) -> Result<Self::Ok, Self::Error> {
+		self.0.serialize_unit_struct(name)
+	}
+
+	#[inline]
+	fn serialize_unit_variant(
+		self,
+		name: &'static str,
+		variant_index: u32,
+		variant: &'static str,
+	) -> Result<Self::Ok, Self::Error> {
+		self.0
+			.serialize_unit_variant(name, variant_index, transform_static_key(variant))
+	}
+
+	#[inline]
+	fn serialize_newtype_struct<T: ?Sized + Serialize>(
+		self,
+		name: &'static str,
+		value: &T,
+	) -> Result<Self::Ok, Self::Error> {
+		self.0
+			.serialize_newtype_struct(name, &JsonKeyTransformKey(value))
+	}
+
+	#[inline]
+	fn serialize_newtype_variant<T: ?Sized + Serialize>(
+		self,
+		name: &'static str,
+		variant_index: u32,
+		variant: &'static str,
+		value: &T,
+	) -> Result<Self::Ok, Self::Error> {
+		self.0
+			.serialize_newtype_variant(name, variant_index, variant, value)
+	}
+
+	#[inline]
+	fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+		self.0.serialize_seq(len)
+	}
+
+	#[inline]
+	fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+		self.0.serialize_tuple(len)
+	}
+
+	#[inline]
+	fn serialize_tuple_struct(
+		self,
+		name: &'static str,
+		len: usize,
+	) -> Result<Self::SerializeTupleStruct, Self::Error> {
+		self.0.serialize_tuple_struct(name, len)
+	}
+
+	#[inline]
+	fn serialize_tuple_variant(
+		self,
+		name: &'static str,
+		variant_index: u32,
+		variant: &'static str,
+		len: usize,
+	) -> Result<Self::SerializeTupleVariant, Self::Error> {
+		self.0
+			.serialize_tuple_variant(name, variant_index, variant, len)
+	}
+
+	#[inline]
+	fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+		self.0.serialize_map(len)
+	}
+
+	#[inline]
+	fn serialize_struct(
+		self,
+		name: &'static str,
+		len: usize,
+	) -> Result<Self::SerializeStruct, Self::Error> {
+		self.0.serialize_struct(name, len)
+	}
+
+	#[inline]
+	fn serialize_struct_variant(
+		self,
+		name: &'static str,
+		variant_index: u32,
+		variant: &'static str,
+		len: usize,
+	) -> Result<Self::SerializeStructVariant, Self::Error> {
+		self.0
+			.serialize_struct_variant(name, variant_index, variant, len)
+	}
+
+	#[inline]
+	fn collect_str<T: ?Sized + Display>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+		let s = value.to_string();
+		self.0.serialize_str(transform_key(&s))
+	}
+
+	#[inline]
+	fn is_human_readable(&self) -> bool {
+		self.0.is_human_readable()
+	}
+}
+
+pub(super) fn serialize_subsonic_json_into<T: Serialize + ?Sized>(
+	value: &T,
+	out: &mut Vec<u8>,
+) -> serde_json::Result<()> {
+	let mut ser = serde_json::Serializer::new(out);
+	value.serialize(JsonKeyTransformSerializer(&mut ser))
+}
+
+fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
+	let mut cap = 256usize;
+	if let Some(list) = &resp.album_list {
+		cap = cap.saturating_add(list.album.len().saturating_mul(384));
+	}
+	if let Some(list) = &resp.album_list2 {
+		cap = cap.saturating_add(list.album.len().saturating_mul(384));
+	}
+	if let Some(album) = &resp.album {
+		cap = cap.saturating_add(384);
+		if let Some(songs) = &album.song {
+			cap = cap.saturating_add(songs.len().saturating_mul(512));
+		}
+	}
+	if resp.song.is_some() {
+		cap = cap.saturating_add(512);
+	}
+	if let Some(artist) = &resp.artist {
+		cap = cap.saturating_add(256);
+		if let Some(albums) = &artist.album {
+			cap = cap.saturating_add(albums.len().saturating_mul(384));
+		}
+	}
+	if let Some(sr) = &resp.search_result2 {
+		cap = cap.saturating_add(sr.song.as_ref().map_or(0, |v| v.len().saturating_mul(512)));
+		cap = cap.saturating_add(sr.album.as_ref().map_or(0, |v| v.len().saturating_mul(384)));
+		cap = cap.saturating_add(
+			sr.artist
+				.as_ref()
+				.map_or(0, |v| v.len().saturating_mul(256)),
+		);
+	}
+	if let Some(sr) = &resp.search_result3 {
+		cap = cap.saturating_add(sr.song.as_ref().map_or(0, |v| v.len().saturating_mul(512)));
+		cap = cap.saturating_add(sr.album.as_ref().map_or(0, |v| v.len().saturating_mul(384)));
+		cap = cap.saturating_add(
+			sr.artist
+				.as_ref()
+				.map_or(0, |v| v.len().saturating_mul(256)),
+		);
+	}
+	if let Some(top) = &resp.top_songs {
+		cap = cap.saturating_add(top.song.len().saturating_mul(512));
+	}
+	if let Some(playlists) = &resp.playlists {
+		cap = cap.saturating_add(playlists.playlist.len().saturating_mul(320));
+	}
+	if let Some(playlist) = &resp.playlist {
+		cap = cap.saturating_add(320);
+		if let Some(entries) = &playlist.entry {
+			cap = cap.saturating_add(entries.len().saturating_mul(512));
+		}
+	}
+	if let Some(similar) = &resp.similar_songs {
+		cap = cap.saturating_add(similar.song.len().saturating_mul(512));
+	}
+	if let Some(indexes) = &resp.indexes {
+		for idx in &indexes.index {
+			cap = cap.saturating_add(32 + idx.artist.len().saturating_mul(256));
+		}
+	}
+	if let Some(artists) = &resp.artists {
+		for idx in &artists.index {
+			cap = cap.saturating_add(32 + idx.artist.len().saturating_mul(256));
+		}
+	}
+	if let Some(random) = &resp.random_songs {
+		cap = cap.saturating_add(random.song.len().saturating_mul(512));
+	}
+	if let Some(by_genre) = &resp.songs_by_genre {
+		cap = cap.saturating_add(by_genre.song.len().saturating_mul(512));
+	}
+	if let Some(starred) = &resp.starred {
+		cap = cap.saturating_add(starred.song.len().saturating_mul(512));
+		cap = cap.saturating_add(starred.album.len().saturating_mul(384));
+		cap = cap.saturating_add(starred.artist.len().saturating_mul(256));
+	}
+	if let Some(starred) = &resp.starred2 {
+		cap = cap.saturating_add(starred.song.len().saturating_mul(512));
+		cap = cap.saturating_add(starred.album.len().saturating_mul(384));
+		cap = cap.saturating_add(starred.artist.len().saturating_mul(256));
+	}
+	if let Some(genres) = &resp.genres
+		&& let Some(list) = &genres.genre
+	{
+		cap = cap.saturating_add(list.len().saturating_mul(64));
+	}
+	if let Some(pq) = &resp.play_queue
+		&& let Some(entries) = &pq.entry
+	{
+		cap = cap.saturating_add(entries.len().saturating_mul(512));
+	}
+	if let Some(dir) = &resp.directory
+		&& let Some(children) = &dir.child
+	{
+		cap = cap.saturating_add(children.len().saturating_mul(448));
+	}
+	if let Some(lyrics) = &resp.lyrics {
+		cap = cap.saturating_add(lyrics.value.len().saturating_add(128));
+	}
+	if let Some(lyrics_list) = &resp.lyrics_list {
+		for item in &lyrics_list.structured_lyrics {
+			cap = cap.saturating_add(128 + item.line.len().saturating_mul(64));
+		}
+	}
+	cap
 }
 
 impl Responder for SubsonicResponder {
 	type Body = BoxBody;
 
 	fn respond_to(self, req: &HttpRequest) -> HttpResponse<Self::Body> {
-		let query = merged_query_string(req);
-		let format: &str = {
-			let extensions = req.extensions();
-			if let Some(ctx) = extensions.get::<SubsonicContext>() {
-				normalize_format(Some(ctx.format.as_str()))
-			} else {
-				let format_values = extract_query_values(query.as_ref(), "f");
-				normalize_format(format_values.last().map(String::as_str))
-			}
+		let extensions = req.extensions();
+		let format: &str = if let Some(ctx) = extensions.get::<SubsonicContext>() {
+			normalize_format(Some(ctx.format.as_str()))
+		} else {
+			let query = extensions
+				.get::<MergedQueryString>()
+				.map(|m| m.0.as_str())
+				.unwrap_or_else(|| req.query_string());
+			extract_last_format(query)
 		};
 
+		let estimated_cap = estimate_response_capacity(&self.0.response);
+
 		if format == "xml" {
-			return match to_string(&self.0.response) {
-				Ok(xml_str) => HttpResponse::Ok()
+			let mut xml_buf = String::with_capacity(XML_DECLARATION.len() + estimated_cap);
+			xml_buf.push_str(XML_DECLARATION);
+			return match quick_xml::se::to_writer(&mut xml_buf, &self.0.response) {
+				Ok(_) => HttpResponse::Ok()
 					.content_type(ContentType::xml())
-					.body(format!(
-						"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}",
-						xml_str
-					)),
+					.body(xml_buf),
 				Err(e) => HttpResponse::InternalServerError()
 					.content_type(ContentType::plaintext())
 					.body(format!("XML Serialization Error: {}", e)),
 			};
 		}
 
-		let mut val = match serde_json::to_value(&self.0) {
-			Ok(v) => v,
-			Err(e) => {
+		if format == "jsonp" {
+			let query = extensions
+				.get::<MergedQueryString>()
+				.map(|m| m.0.as_str())
+				.unwrap_or_else(|| req.query_string());
+			let Ok(callback) = extract_jsonp_callback(query) else {
+				return HttpResponse::BadRequest()
+					.content_type(ContentType::plaintext())
+					.body("Invalid JSONP callback parameter");
+			};
+
+			let mut buf = Vec::with_capacity(estimated_cap + callback.len() + 3);
+			buf.extend_from_slice(callback.as_bytes());
+			buf.push(b'(');
+			if let Err(e) = serialize_subsonic_json_into(&self.0, &mut buf) {
 				return HttpResponse::InternalServerError()
 					.content_type(ContentType::plaintext())
 					.body(format!("JSON Serialization Error: {}", e));
 			}
-		};
-
-		strip_at_prefix(&mut val);
-
-		let json_str = match serde_json::to_string(&val) {
-			Ok(s) => s,
-			Err(e) => {
-				return HttpResponse::InternalServerError()
-					.content_type(ContentType::plaintext())
-					.body(format!("JSON Stringify Error: {}", e));
-			}
-		};
-
-		if format == "jsonp" {
-			let callbacks = extract_query_values(query.as_ref(), "callback");
-			if callbacks.iter().any(|cb| !is_valid_jsonp_callback(cb)) {
-				return HttpResponse::BadRequest()
-					.content_type(ContentType::plaintext())
-					.body("Invalid JSONP callback parameter");
-			}
-			let callback = callbacks
-				.last()
-				.map(String::as_str)
-				.unwrap_or(DEFAULT_JSONP_CALLBACK);
+			buf.extend_from_slice(b");");
 
 			HttpResponse::Ok()
 				.content_type("application/javascript")
 				.insert_header(("X-Content-Type-Options", "nosniff"))
-				.body(format!("{}({});", callback, json_str))
+				.body(buf)
 		} else {
+			let mut buf = Vec::with_capacity(estimated_cap);
+			if let Err(e) = serialize_subsonic_json_into(&self.0, &mut buf) {
+				return HttpResponse::InternalServerError()
+					.content_type(ContentType::plaintext())
+					.body(format!("JSON Serialization Error: {}", e));
+			}
+
 			HttpResponse::Ok()
 				.content_type(ContentType::json())
-				.body(json_str)
+				.body(buf)
 		}
 	}
 }
@@ -197,20 +939,23 @@ mod tests {
 	use actix_web::test;
 
 	#[actix_web::test]
-	async fn test_strip_at_prefix_nested() {
-		let mut json_val = serde_json::json!({
+	async fn test_streaming_json_key_transform_nested() {
+		let input = serde_json::json!({
 			"@status": "ok",
 			"@version": "1.16.1",
 			"nested": {
 				"@id": "123",
 				"name": "test",
+				"$text": "inner text",
 				"items": [
-					{ "@item_id": "456" }
+					{ "@item_id": "456", "$text": "row" }
 				]
 			}
 		});
 
-		strip_at_prefix(&mut json_val);
+		let mut out = Vec::new();
+		serialize_subsonic_json_into(&input, &mut out).unwrap();
+		let actual: serde_json::Value = serde_json::from_slice(&out).unwrap();
 
 		let expected = serde_json::json!({
 			"status": "ok",
@@ -218,13 +963,14 @@ mod tests {
 			"nested": {
 				"id": "123",
 				"name": "test",
+				"value": "inner text",
 				"items": [
-					{ "item_id": "456" }
+					{ "item_id": "456", "value": "row" }
 				]
 			}
 		});
 
-		assert_eq!(json_val, expected);
+		assert_eq!(actual, expected);
 	}
 
 	#[actix_web::test]
@@ -287,8 +1033,6 @@ mod tests {
 
 	#[actix_web::test]
 	async fn test_subsonic_responder_jsonp_callback_validation() {
-		use crate::util::http_client::MergedQueryString;
-
 		for valid in ["cb", "_cb_1", "$jq.cb.fn", &"a".repeat(128)] {
 			assert!(is_valid_jsonp_callback(valid), "expected valid: {valid}");
 			let req = test::TestRequest::get()
@@ -500,9 +1244,9 @@ mod tests {
 		let mut wrapper = SubsonicResponseWrapper::ok();
 		wrapper.response.indexes = Some(Indexes {
 			last_modified: 1600000000000,
-			ignored_articles: Some("The A An".to_string()),
+			ignored_articles: Some(Cow::Borrowed("The A An")),
 			index: vec![Index {
-				name: "D".to_string(),
+				name: Cow::Borrowed("D"),
 				artist: vec![],
 			}],
 		});
@@ -522,5 +1266,314 @@ mod tests {
 		let body_str = String::from_utf8_lossy(&body_bytes);
 		assert!(body_str.contains("<indexes lastModified=\"1600000000000\""));
 		assert!(body_str.contains("<searchResult3"));
+	}
+
+	#[actix_web::test]
+	async fn test_subsonic_directory_child_enum_and_song_json_xml_parity() {
+		use crate::api::subsonic::models::{Album, Artist, Child, Directory, ReplayGain, Song};
+
+		let song = Song {
+			id: "10".to_string(),
+			parent: "20".to_string(),
+			title: "Track".to_string(),
+			album: "Album".to_string(),
+			artist: "Artist".to_string(),
+			is_dir: false,
+			is_video: false,
+			type_: Cow::Borrowed("music"),
+			cover_art: "cov-1".to_string(),
+			duration: 180,
+			bit_rate: 1411,
+			track: 1,
+			album_id: "20".to_string(),
+			artist_id: "30".to_string(),
+			size: 0,
+			suffix: Cow::Borrowed("flac"),
+			content_type: Cow::Borrowed("audio/flac"),
+			year: Some(2024),
+			genre: Some("LO".to_string()),
+			starred: None,
+			path: Some("tidal/track/10".to_string()),
+			play_count: Some(0),
+			disc_number: Some(1),
+			created: Some("2024-01-01T00:00:00+00:00".to_string()),
+			explicit_status: Some(Cow::Borrowed("clean")),
+			replay_gain: Some(ReplayGain {
+				track_gain: None,
+				track_peak: Some(0.95),
+				album_gain: Some(-7.2),
+			}),
+		};
+		let album = Album {
+			id: "20".to_string(),
+			is_dir: true,
+			name: "Album".to_string(),
+			title: Some("Album".to_string()),
+			artist: "Artist".to_string(),
+			artist_id: "30".to_string(),
+			cover_art: "cov-1".to_string(),
+			song_count: 1,
+			duration: 180,
+			created: "2024-01-01T00:00:00+00:00".to_string(),
+			year: Some(2024),
+			starred: None,
+			explicit_status: Some(Cow::Borrowed("clean")),
+			song: None,
+		};
+		let artist = Artist {
+			id: "30".to_string(),
+			name: "Artist".to_string(),
+			cover_art: "art-1".to_string(),
+			album_count: 2,
+			starred: None,
+			artist_image_url: None,
+			user_rating: Some(0),
+			album: None,
+		};
+
+		let mut wrapper = SubsonicResponseWrapper::ok();
+		wrapper.response.directory = Some(Directory {
+			id: Cow::Borrowed("1"),
+			parent: None,
+			name: Cow::Borrowed("Tidal"),
+			child: Some(vec![
+				Child::from_artist(artist, "1"),
+				Child::from_album(album, "30"),
+				Child::from_song(song, "20"),
+			]),
+		});
+
+		let json_req = test::TestRequest::get()
+			.uri("/rest/getMusicDirectory?f=json")
+			.to_http_request();
+		let json_resp = SubsonicResponder(wrapper).respond_to(&json_req);
+		assert_eq!(json_resp.status(), actix_web::http::StatusCode::OK);
+		let json_bytes = to_bytes(json_resp.into_body()).await.unwrap();
+		let body_text = std::str::from_utf8(&json_bytes).unwrap();
+		assert!(!body_text.contains("\"@"));
+		assert!(!body_text.contains("\"$text\""));
+
+		let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+		let dir = &parsed["subsonic-response"]["directory"];
+		assert_eq!(dir["id"], "1");
+		assert_eq!(dir["name"], "Tidal");
+		assert_eq!(dir["child"][0]["isDir"], true);
+		assert_eq!(dir["child"][0]["artistId"], "30");
+		assert_eq!(dir["child"][1]["explicitStatus"], "clean");
+		assert_eq!(dir["child"][2]["contentType"], "audio/flac");
+		assert_eq!(dir["child"][2]["suffix"], "flac");
+		assert_eq!(dir["child"][2]["replayGain"]["albumGain"], -7.2);
+		assert_eq!(dir["child"][2]["replayGain"]["trackPeak"], 0.95);
+		assert!(dir["child"][2]["replayGain"].get("trackGain").is_none());
+	}
+
+	fn legacy_strip_at_prefix(val: &mut serde_json::Value) {
+		match val {
+			serde_json::Value::Object(map) => {
+				if map.keys().any(|k| k.starts_with('@') || k == "$text") {
+					let old_map = std::mem::take(map);
+					for (mut k, mut v) in old_map {
+						legacy_strip_at_prefix(&mut v);
+						if k == "$text" {
+							k = "value".to_string();
+						} else if k.starts_with('@') {
+							k.remove(0);
+						}
+						map.insert(k, v);
+					}
+				} else {
+					for v in map.values_mut() {
+						legacy_strip_at_prefix(v);
+					}
+				}
+			}
+			serde_json::Value::Array(arr) => {
+				for v in arr {
+					legacy_strip_at_prefix(v);
+				}
+			}
+			_ => {}
+		}
+	}
+
+	#[::core::prelude::v1::test]
+	fn test_streaming_json_matches_legacy_dom_strip_byte_for_byte() {
+		use crate::api::subsonic::models::{
+			Album, Artist, Child, Directory, Genre, Genres, Index, Indexes, License, LyricsLine,
+			LyricsList, MusicFolder, MusicFolders, OpenSubsonicExtension, PlayQueue, Playlist,
+			ReplayGain, Song, Starred, StructuredLyrics, SubsonicLyrics, User,
+		};
+
+		let song = Song {
+			id: "100".to_string(),
+			parent: "200".to_string(),
+			title: "Get Lucky".to_string(),
+			album: "Random Access Memories".to_string(),
+			artist: "Daft Punk".to_string(),
+			is_dir: false,
+			is_video: false,
+			type_: Cow::Borrowed("music"),
+			cover_art: "cov-uuid".to_string(),
+			duration: 248,
+			bit_rate: 1411,
+			track: 8,
+			album_id: "200".to_string(),
+			artist_id: "300".to_string(),
+			size: 0,
+			suffix: Cow::Borrowed("flac"),
+			content_type: Cow::Borrowed("audio/flac"),
+			year: Some(2013),
+			genre: Some("LO|HL".to_string()),
+			starred: Some("2025-01-01T00:00:00+00:00".to_string()),
+			path: Some("tidal/track/100".to_string()),
+			play_count: Some(0),
+			disc_number: Some(1),
+			created: Some("2013-05-17T00:00:00+00:00".to_string()),
+			explicit_status: Some(Cow::Borrowed("clean")),
+			replay_gain: Some(ReplayGain {
+				track_gain: None,
+				track_peak: Some(0.98),
+				album_gain: Some(-8.6),
+			}),
+		};
+		let album = Album {
+			id: "200".to_string(),
+			is_dir: true,
+			name: "Random Access Memories".to_string(),
+			title: Some("Random Access Memories".to_string()),
+			artist: "Daft Punk".to_string(),
+			artist_id: "300".to_string(),
+			cover_art: "cov-uuid".to_string(),
+			song_count: 1,
+			duration: 248,
+			created: "2013-05-17T00:00:00+00:00".to_string(),
+			year: Some(2013),
+			starred: None,
+			explicit_status: Some(Cow::Borrowed("clean")),
+			song: Some(vec![song.clone()]),
+		};
+		let artist = Artist {
+			id: "300".to_string(),
+			name: "Daft Punk".to_string(),
+			cover_art: "art-uuid".to_string(),
+			album_count: 4,
+			starred: None,
+			artist_image_url: Some(
+				"https://resources.tidal.com/images/art/uuid/750x750.jpg".into(),
+			),
+			user_rating: Some(0),
+			album: None,
+		};
+
+		let mut wrapper = SubsonicResponseWrapper::ok();
+		wrapper.response.license = Some(License { valid: true });
+		wrapper.response.open_subsonic_extensions = Some(vec![OpenSubsonicExtension {
+			name: Cow::Borrowed("songLyrics"),
+			versions: Cow::Borrowed(&[1]),
+		}]);
+		wrapper.response.music_folders = Some(MusicFolders {
+			music_folder: vec![MusicFolder {
+				id: 1,
+				name: Cow::Borrowed("Tidal"),
+			}],
+		});
+		wrapper.response.genres = Some(Genres {
+			genre: Some(vec![Genre {
+				value: "Electronic".to_string(),
+				song_count: 1,
+				album_count: 1,
+			}]),
+		});
+		wrapper.response.user = Some(User {
+			username: "alice".to_string(),
+			admin_role: false,
+			settings_role: false,
+			download_role: true,
+			upload_role: false,
+			playlist_role: true,
+			cover_art_role: true,
+			comment_role: false,
+			podcast_role: false,
+			stream_role: true,
+			jukebox_role: false,
+			share_role: false,
+			scrobbling_enabled: true,
+		});
+		wrapper.response.indexes = Some(Indexes {
+			last_modified: 1700000000000,
+			ignored_articles: Some(Cow::Borrowed("")),
+			index: vec![Index {
+				name: Cow::Borrowed("D"),
+				artist: vec![artist.clone()],
+			}],
+		});
+		wrapper.response.starred2 = Some(Starred {
+			artist: vec![artist.clone()],
+			album: vec![album.clone()],
+			song: vec![song.clone()],
+		});
+		wrapper.response.playlist = Some(Playlist {
+			id: "pl-1".to_string(),
+			name: "Mix".to_string(),
+			owner: Some(Cow::Borrowed("Tidal")),
+			public: Some(false),
+			song_count: 1,
+			duration: 248,
+			created: Cow::Borrowed("1970-01-01T00:00:00Z"),
+			changed: None,
+			cover_art: None,
+			comment: Some("desc".to_string()),
+			entry: Some(vec![song.clone()]),
+		});
+		wrapper.response.play_queue = Some(PlayQueue {
+			current: Some("100".to_string()),
+			position: Some(5000),
+			username: "alice".to_string(),
+			changed: Cow::Borrowed("1970-01-01T00:00:00+00:00"),
+			changed_schema: 0,
+			entry: Some(vec![song.clone()]),
+		});
+		wrapper.response.lyrics = Some(SubsonicLyrics {
+			artist: Some("Daft Punk".to_string()),
+			title: Some("Get Lucky".to_string()),
+			value: "We're up all night".to_string(),
+		});
+		wrapper.response.lyrics_list = Some(LyricsList {
+			structured_lyrics: vec![StructuredLyrics {
+				display_artist: Some("Daft Punk".to_string()),
+				display_title: Some("Get Lucky".to_string()),
+				lang: "eng".to_string(),
+				synced: true,
+				line: vec![
+					LyricsLine {
+						start: Some(1000),
+						value: "First".to_string(),
+					},
+					LyricsLine {
+						start: None,
+						value: "Second".to_string(),
+					},
+				],
+			}],
+		});
+		wrapper.response.directory = Some(Directory {
+			id: Cow::Borrowed("1"),
+			parent: None,
+			name: Cow::Borrowed("Tidal"),
+			child: Some(vec![
+				Child::from_artist(artist, Cow::Borrowed("1")),
+				Child::from_album(album, "300"),
+				Child::from_song(song, "200"),
+			]),
+		});
+
+		let mut streamed = Vec::with_capacity(estimate_response_capacity(&wrapper.response));
+		serialize_subsonic_json_into(&wrapper, &mut streamed).unwrap();
+
+		let mut legacy_val = serde_json::to_value(&wrapper).unwrap();
+		legacy_strip_at_prefix(&mut legacy_val);
+		let legacy_str = serde_json::to_string(&legacy_val).unwrap();
+
+		assert_eq!(std::str::from_utf8(&streamed).unwrap(), legacy_str);
 	}
 }

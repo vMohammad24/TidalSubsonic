@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::api::subsonic::models::{License, OpenSubsonicExtension, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use actix_web::Responder;
@@ -16,12 +18,12 @@ pub async fn get_open_subsonic_extensions() -> impl Responder {
 	let mut resp = SubsonicResponseWrapper::ok();
 	resp.response.open_subsonic_extensions = Some(vec![
 		OpenSubsonicExtension {
-			name: "songLyrics".to_string(),
-			versions: vec![1],
+			name: Cow::Borrowed("songLyrics"),
+			versions: Cow::Borrowed(&[1]),
 		},
 		OpenSubsonicExtension {
-			name: "formPost".to_string(),
-			versions: vec![1],
+			name: Cow::Borrowed("formPost"),
+			versions: Cow::Borrowed(&[1]),
 		},
 	]);
 	SubsonicResponder(resp)

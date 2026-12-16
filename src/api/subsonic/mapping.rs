@@ -1,17 +1,71 @@
-use crate::api::subsonic::middleware::SubsonicContext;
+use crate::api::subsonic::middleware::{StarredGuard, SubsonicContext};
 use crate::api::subsonic::models::{Album, Artist, Playlist, ReplayGain, Song};
 use crate::db::LocalPlaylistWithCount;
-use crate::tidal::api::ARTIST_ALBUM_COUNT_CACHE;
+use crate::tidal::api::{ALBUM_CACHE, ARTIST_ALBUM_COUNT_CACHE, ARTIST_CACHE, TRACK_CACHE};
 use crate::tidal::models::entities::{
 	Album as TidalAlbum, Artist as TidalArtist, Playlist as TidalPlaylist, Track as TidalTrack,
 };
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+#[inline]
+fn format_i64_buf(value: i64, buf: &mut [u8; 20]) -> &str {
+	let negative = value < 0;
+	let mut mag = value.unsigned_abs();
+	let mut pos = buf.len();
+	loop {
+		pos -= 1;
+		buf[pos] = b'0' + (mag % 10) as u8;
+		mag /= 10;
+		if mag == 0 {
+			break;
+		}
+	}
+	if negative {
+		pos -= 1;
+		buf[pos] = b'-';
+	}
+	std::str::from_utf8(&buf[pos..]).unwrap_or_default()
+}
+
+#[inline]
+fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
+	let mut acc = 0u32;
+	for &b in bytes {
+		if !b.is_ascii_digit() {
+			return None;
+		}
+		acc = acc * 10 + (b - b'0') as u32;
+	}
+	Some(acc)
+}
+
+pub(crate) fn build_tidal_image_url(cover_art: &str, size_suffix: &str) -> String {
+	const PREFIX: &str = "https://resources.tidal.com/images/";
+	let mut url = String::with_capacity(PREFIX.len() + cover_art.len() + size_suffix.len());
+	url.push_str(PREFIX);
+	let mut rest = cover_art;
+	while let Some((before, after)) = rest.split_once('-') {
+		url.push_str(before);
+		url.push('/');
+		rest = after;
+	}
+	url.push_str(rest);
+	url.push_str(size_suffix);
+	url
+}
 
 fn format_date(date_str: Option<&str>) -> String {
 	let date_str = match date_str {
-		Some(d) if !d.trim().is_empty() => d.trim(),
-		_ => return String::new(),
+		Some(d) => {
+			let trimmed = d.trim();
+			if trimmed.is_empty() {
+				return String::new();
+			}
+			trimmed
+		}
+		None => return String::new(),
 	};
 
 	if date_str.contains('T') {
@@ -22,25 +76,49 @@ fn format_date(date_str: Option<&str>) -> String {
 			return dt.with_timezone(&Utc).to_rfc3339();
 		}
 	} else {
-		match date_str.len() {
+		let bytes = date_str.as_bytes();
+		match bytes.len() {
 			10 => {
-				if let Ok(nd) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
-					return nd.and_hms_opt(0, 0, 0).unwrap().and_utc().to_rfc3339();
+				if bytes[4] == b'-'
+					&& bytes[7] == b'-'
+					&& let (Some(year), Some(month), Some(day)) = (
+						parse_ascii_digits_u32(&bytes[0..4]),
+						parse_ascii_digits_u32(&bytes[5..7]),
+						parse_ascii_digits_u32(&bytes[8..10]),
+					) && NaiveDate::from_ymd_opt(year as i32, month, day).is_some()
+				{
+					let mut out = String::with_capacity(25);
+					out.push_str(date_str);
+					out.push_str("T00:00:00+00:00");
+					return out;
+				}
+				if let Ok(nd) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+					&& let Some(dt) = nd.and_hms_opt(0, 0, 0)
+				{
+					return dt.and_utc().to_rfc3339();
 				}
 			}
 			7 => {
-				if let (Ok(year), Ok(month)) =
-					(date_str[0..4].parse::<i32>(), date_str[5..7].parse::<u32>())
-					&& let Some(nd) = NaiveDate::from_ymd_opt(year, month, 1)
+				if bytes[4] == b'-'
+					&& let (Some(year), Some(month)) = (
+						parse_ascii_digits_u32(&bytes[0..4]),
+						parse_ascii_digits_u32(&bytes[5..7]),
+					) && NaiveDate::from_ymd_opt(year as i32, month, 1).is_some()
 				{
-					return nd.and_hms_opt(0, 0, 0).unwrap().and_utc().to_rfc3339();
+					let mut out = String::with_capacity(25);
+					out.push_str(date_str);
+					out.push_str("-01T00:00:00+00:00");
+					return out;
 				}
 			}
 			4 => {
-				if let Ok(year) = date_str[0..4].parse::<i32>()
-					&& let Some(nd) = NaiveDate::from_ymd_opt(year, 1, 1)
+				if let Some(year) = parse_ascii_digits_u32(bytes)
+					&& NaiveDate::from_ymd_opt(year as i32, 1, 1).is_some()
 				{
-					return nd.and_hms_opt(0, 0, 0).unwrap().and_utc().to_rfc3339();
+					let mut out = String::with_capacity(25);
+					out.push_str(date_str);
+					out.push_str("-01-01T00:00:00+00:00");
+					return out;
 				}
 			}
 			_ => {}
@@ -52,6 +130,12 @@ fn format_date(date_str: Option<&str>) -> String {
 
 pub(crate) fn extract_year(date_str: Option<&str>) -> Option<i32> {
 	let date_str = date_str?.trim();
+	let bytes = date_str.as_bytes();
+	if bytes.len() >= 4
+		&& let Some(year) = parse_ascii_digits_u32(&bytes[0..4])
+	{
+		return Some(year as i32);
+	}
 
 	if let Ok(dt) = DateTime::parse_from_rfc3339(date_str) {
 		return Some(dt.year());
@@ -59,203 +143,445 @@ pub(crate) fn extract_year(date_str: Option<&str>) -> Option<i32> {
 	if let Ok(nd) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
 		return Some(nd.year());
 	}
-	if date_str.len() >= 4 {
-		return date_str[0..4].parse::<i32>().ok();
+	if let Some(prefix) = date_str.get(0..4) {
+		return prefix.parse::<i32>().ok();
 	}
 
 	None
 }
 
+fn extract_track_tag_and_atmos(track: &TidalTrack) -> (String, bool) {
+	let mut tag = String::new();
+	let mut is_mpeg = false;
+	if let Some(tags) = track
+		.media_metadata
+		.as_ref()
+		.and_then(|m| m.tags.as_deref())
+	{
+		if !tags.is_empty() {
+			tag.reserve(tags.len().saturating_mul(3));
+		}
+		for (i, t) in tags.iter().enumerate() {
+			if t == "DOLBY_ATMOS" {
+				is_mpeg = true;
+			}
+			if i > 0 {
+				tag.push('|');
+			}
+			let mut words = t
+				.split(|c: char| c == '_' || c.is_whitespace())
+				.filter(|w| !w.is_empty());
+			if let (Some(w1), Some(w2)) = (words.next(), words.next()) {
+				if let Some(c) = w1.chars().next() {
+					tag.push(c);
+				}
+				if let Some(c) = w2.chars().next() {
+					tag.push(c);
+				}
+				for w in words {
+					if let Some(c) = w.chars().next() {
+						tag.push(c);
+					}
+				}
+			} else {
+				for c in t.chars().take(2) {
+					tag.push(c);
+				}
+			}
+		}
+	}
+	(tag, is_mpeg)
+}
+
+#[inline]
+fn resolve_track_bit_rate(audio_quality: Option<&str>) -> i32 {
+	match audio_quality {
+		Some("LOW") => 96,
+		Some("HIGH") => 320,
+		Some("LOSSLESS") => 1411,
+		Some("HI_RES") | Some("HI_RES_LOSSLESS") => 9216,
+		_ => 320,
+	}
+}
+
+#[inline]
+fn explicit_status_cow(explicit: bool) -> Option<Cow<'static, str>> {
+	Some(Cow::Borrowed(if explicit { "explicit" } else { "clean" }))
+}
+
+#[cfg(test)]
+fn cache_artist_if_missing(artist: &TidalArtist) {
+	if !ARTIST_CACHE.contains_key(&artist.id) {
+		artist.cache();
+	}
+}
+
+#[cfg(test)]
+fn cache_album_if_missing(album: &TidalAlbum) {
+	if !ALBUM_CACHE.contains_key(&album.id) {
+		album.cache();
+	}
+}
+
+#[cfg(test)]
+fn cache_track_if_missing(track: &TidalTrack) {
+	if !TRACK_CACHE.contains_key(&track.id) {
+		track.cache();
+	}
+}
+
+pub(crate) fn spawn_cache_missing_tracks(tracks: Vec<TidalTrack>) {
+	if tracks.is_empty() {
+		return;
+	}
+	tokio::spawn(async move {
+		for track in tracks {
+			TRACK_CACHE.insert(track.id, track).await;
+		}
+	});
+}
+
+pub(crate) fn spawn_cache_missing_albums(albums: Vec<TidalAlbum>) {
+	if albums.is_empty() {
+		return;
+	}
+	tokio::spawn(async move {
+		for album in albums {
+			ALBUM_CACHE.insert(album.id, album).await;
+		}
+	});
+}
+
+pub(crate) fn spawn_cache_missing_artists(artists: Vec<TidalArtist>) {
+	if artists.is_empty() {
+		return;
+	}
+	tokio::spawn(async move {
+		for artist in artists {
+			ARTIST_CACHE.insert(artist.id, artist).await;
+		}
+	});
+}
+
+#[cfg(test)]
 pub fn map_tidal_artist_to_subsonic(
 	artist: &TidalArtist,
 	subsonic_ctx: Option<&SubsonicContext>,
 ) -> Artist {
-	artist.cache();
+	cache_artist_if_missing(artist);
+	let starred_lookup = subsonic_ctx.map(SubsonicContext::starred_lookup);
+	let starred_guard = match &starred_lookup {
+		Some(lookup) => lookup.read(),
+		None => StarredGuard::empty(),
+	};
+	map_tidal_artist_ref_with_starred(artist, &starred_guard)
+}
+
+#[cfg(test)]
+fn map_tidal_artist_ref_with_starred(artist: &TidalArtist, starred: &StarredGuard<'_>) -> Artist {
 	let cover_art = artist
 		.picture
 		.as_deref()
 		.or(artist.selected_album_cover_fallback.as_deref())
 		.unwrap_or("");
 
-	let artist_image_url = (!cover_art.is_empty()).then(|| {
-		format!(
-			"https://resources.tidal.com/images/{}/750x750.jpg",
-			cover_art.replace('-', "/")
-		)
-	});
+	let artist_image_url =
+		(!cover_art.is_empty()).then(|| build_tidal_image_url(cover_art, "/750x750.jpg"));
 
-	let starred = subsonic_ctx.and_then(|ctx| ctx.get_starred_date(artist.id));
-
+	let mut id_buf = [0u8; 20];
 	Artist {
-		id: artist.id.to_string(),
+		id: format_i64_buf(artist.id, &mut id_buf).to_string(),
 		name: artist.name.clone(),
 		cover_art: cover_art.to_string(),
 		album_count: ARTIST_ALBUM_COUNT_CACHE.get(&artist.id).unwrap_or(1),
 		album: None,
-		starred: starred.map(|d| format_date(Some(&d))),
+		starred: starred.get(artist.id).map(|d| format_date(Some(d))),
 		artist_image_url,
 		user_rating: Some(0),
 	}
 }
 
+pub(crate) fn map_tidal_artist_into_subsonic_with_starred(
+	artist: TidalArtist,
+	starred: &StarredGuard<'_>,
+) -> Artist {
+	let cover_art = artist
+		.picture
+		.or(artist.selected_album_cover_fallback)
+		.unwrap_or_default();
+
+	let artist_image_url =
+		(!cover_art.is_empty()).then(|| build_tidal_image_url(&cover_art, "/750x750.jpg"));
+
+	let mut id_buf = [0u8; 20];
+	Artist {
+		id: format_i64_buf(artist.id, &mut id_buf).to_string(),
+		name: artist.name,
+		cover_art,
+		album_count: ARTIST_ALBUM_COUNT_CACHE.get(&artist.id).unwrap_or(1),
+		album: None,
+		starred: starred.get(artist.id).map(|d| format_date(Some(d))),
+		artist_image_url,
+		user_rating: Some(0),
+	}
+}
+
+pub(crate) fn map_tidal_artists_batch(
+	artists: impl IntoIterator<Item = TidalArtist>,
+	subsonic_ctx: &SubsonicContext,
+	cache_missing: bool,
+) -> Vec<Artist> {
+	let iter = artists.into_iter();
+	let mut result = Vec::with_capacity(iter.size_hint().0);
+	let mut missing = Vec::new();
+	let starred_lookup = subsonic_ctx.starred_lookup();
+	let starred = starred_lookup.read();
+	for artist in iter {
+		if cache_missing && !ARTIST_CACHE.contains_key(&artist.id) {
+			missing.push(artist.clone());
+		}
+		result.push(map_tidal_artist_into_subsonic_with_starred(
+			artist, &starred,
+		));
+	}
+	drop(starred);
+	if !missing.is_empty() {
+		spawn_cache_missing_artists(missing);
+	}
+	result
+}
+
+#[cfg(test)]
 pub fn map_tidal_album_to_subsonic(
 	album: &TidalAlbum,
 	subsonic_ctx: Option<&SubsonicContext>,
 	artists: Option<&[TidalArtist]>,
 ) -> Album {
-	album.cache();
-	let primary_artist_name = artists
+	cache_album_if_missing(album);
+	let starred_lookup = subsonic_ctx.map(SubsonicContext::starred_lookup);
+	let starred_guard = match &starred_lookup {
+		Some(lookup) => lookup.read(),
+		None => StarredGuard::empty(),
+	};
+	map_tidal_album_ref_with_starred(album, &starred_guard, artists)
+}
+
+#[cfg(test)]
+fn map_tidal_album_ref_with_starred(
+	album: &TidalAlbum,
+	starred: &StarredGuard<'_>,
+	artists: Option<&[TidalArtist]>,
+) -> Album {
+	let primary_artist = artists
 		.and_then(|a| a.first())
+		.or(album.artist.as_ref())
+		.or_else(|| album.artists.as_ref().and_then(|a| a.first()));
+
+	let primary_artist_name = primary_artist
 		.map(|a| a.name.as_str())
-		.or_else(|| album.artist.as_ref().map(|a| a.name.as_str()))
-		.or_else(|| {
-			album
-				.artists
-				.as_ref()
-				.and_then(|a| a.first())
-				.map(|a| a.name.as_str())
-		})
 		.unwrap_or("Unknown Artist")
 		.to_string();
 
-	let primary_artist_id = artists
-		.and_then(|a| a.first())
-		.map(|a| a.id)
-		.or_else(|| album.artist.as_ref().map(|a| a.id))
-		.or_else(|| album.artists.as_ref().and_then(|a| a.first()).map(|a| a.id))
-		.map(|id| id.to_string());
+	let mut artist_id_buf = [0u8; 20];
+	let primary_artist_id = primary_artist
+		.map(|a| format_i64_buf(a.id, &mut artist_id_buf).to_string())
+		.unwrap_or_default();
 
-	let cover_art_id = album.cover.clone().unwrap_or_else(|| album.id.to_string());
-
-	let starred = subsonic_ctx.and_then(|ctx| ctx.get_starred_date(album.id));
+	let mut album_id_buf = [0u8; 20];
+	let album_id_str = format_i64_buf(album.id, &mut album_id_buf);
+	let cover_art_id = album
+		.cover
+		.clone()
+		.unwrap_or_else(|| album_id_str.to_string());
 
 	let album_title = album.title.clone();
+	let release_date = album.release_date.as_deref();
 
 	Album {
-		id: album.id.to_string(),
+		id: album_id_str.to_string(),
 		is_dir: true,
 		name: album_title.clone(),
 		title: Some(album_title),
 		artist: primary_artist_name,
-		artist_id: primary_artist_id.unwrap_or_default(),
+		artist_id: primary_artist_id,
 		cover_art: cover_art_id,
 		song_count: album.number_of_tracks.unwrap_or(0),
 		duration: album.duration.unwrap_or(0),
-		created: format_date(album.release_date.as_deref()),
-		year: extract_year(album.release_date.as_deref()),
-		starred: starred.map(|d| format_date(Some(&d))),
-		explicit_status: Some(if album.explicit.unwrap_or(false) {
-			"explicit".to_string()
-		} else {
-			"clean".to_string()
-		}),
+		created: format_date(release_date),
+		year: extract_year(release_date),
+		starred: starred.get(album.id).map(|d| format_date(Some(d))),
+		explicit_status: explicit_status_cow(album.explicit.unwrap_or(false)),
 		song: None,
 	}
 }
 
+pub(crate) fn map_tidal_album_into_subsonic_with_starred(
+	album: TidalAlbum,
+	starred: &StarredGuard<'_>,
+	artists: Option<&[TidalArtist]>,
+) -> Album {
+	let mut artist_id_buf = [0u8; 20];
+	let (primary_artist_name, primary_artist_id) =
+		if let Some(first) = artists.and_then(|a| a.first()) {
+			(
+				first.name.clone(),
+				format_i64_buf(first.id, &mut artist_id_buf).to_string(),
+			)
+		} else if let Some(primary) = album.artist {
+			(
+				primary.name,
+				format_i64_buf(primary.id, &mut artist_id_buf).to_string(),
+			)
+		} else if let Some(first) = album.artists.and_then(|mut list| {
+			if list.is_empty() {
+				None
+			} else {
+				Some(list.swap_remove(0))
+			}
+		}) {
+			(
+				first.name,
+				format_i64_buf(first.id, &mut artist_id_buf).to_string(),
+			)
+		} else {
+			("Unknown Artist".to_string(), String::new())
+		};
+
+	let mut album_id_buf = [0u8; 20];
+	let album_id_str = format_i64_buf(album.id, &mut album_id_buf);
+	let cover_art_id = album.cover.unwrap_or_else(|| album_id_str.to_string());
+
+	let release_date = album.release_date.as_deref();
+	let created = format_date(release_date);
+	let year = extract_year(release_date);
+	let title = Some(album.title.clone());
+
+	Album {
+		id: album_id_str.to_string(),
+		is_dir: true,
+		name: album.title,
+		title,
+		artist: primary_artist_name,
+		artist_id: primary_artist_id,
+		cover_art: cover_art_id,
+		song_count: album.number_of_tracks.unwrap_or(0),
+		duration: album.duration.unwrap_or(0),
+		created,
+		year,
+		starred: starred.get(album.id).map(|d| format_date(Some(d))),
+		explicit_status: explicit_status_cow(album.explicit.unwrap_or(false)),
+		song: None,
+	}
+}
+
+pub(crate) fn map_tidal_albums_batch(
+	albums: impl IntoIterator<Item = TidalAlbum>,
+	subsonic_ctx: &SubsonicContext,
+	artists: Option<&[TidalArtist]>,
+	cache_missing: bool,
+) -> Vec<Album> {
+	let iter = albums.into_iter();
+	let mut result = Vec::with_capacity(iter.size_hint().0);
+	let mut missing = Vec::new();
+	let starred_lookup = subsonic_ctx.starred_lookup();
+	let starred = starred_lookup.read();
+	for album in iter {
+		if cache_missing && !ALBUM_CACHE.contains_key(&album.id) {
+			missing.push(album.clone());
+		}
+		result.push(map_tidal_album_into_subsonic_with_starred(
+			album, &starred, artists,
+		));
+	}
+	drop(starred);
+	if !missing.is_empty() {
+		spawn_cache_missing_albums(missing);
+	}
+	result
+}
+
+#[cfg(test)]
 pub fn map_tidal_track_to_subsonic(
 	track: &TidalTrack,
 	subsonic_ctx: Option<&SubsonicContext>,
 	album_attrs: Option<&TidalAlbum>,
 	artists: Option<&[TidalArtist]>,
 ) -> Song {
-	track.cache();
+	cache_track_if_missing(track);
+	let starred_lookup = subsonic_ctx.map(SubsonicContext::starred_lookup);
+	let starred_guard = match &starred_lookup {
+		Some(lookup) => lookup.read(),
+		None => StarredGuard::empty(),
+	};
+	map_tidal_track_ref_with_starred(track, &starred_guard, album_attrs, artists)
+}
+
+#[cfg(test)]
+fn map_tidal_track_ref_with_starred(
+	track: &TidalTrack,
+	starred: &StarredGuard<'_>,
+	album_attrs: Option<&TidalAlbum>,
+	artists: Option<&[TidalArtist]>,
+) -> Song {
 	let resolved_album = album_attrs.unwrap_or(&track.album);
 
 	let primary_artist = artists
 		.and_then(|a| a.first())
 		.or_else(|| track.artists.first())
-		.or(Some(&track.artist));
+		.unwrap_or(&track.artist);
 
-	let primary_artist_name = primary_artist
-		.map(|a| a.name.clone())
-		.unwrap_or_else(|| "Unknown Artist".to_string());
-	let primary_artist_id = primary_artist.map(|a| a.id.to_string());
+	let mut artist_id_buf = [0u8; 20];
+	let primary_artist_id = format_i64_buf(primary_artist.id, &mut artist_id_buf).to_string();
 
-	let album_name = resolved_album.title.clone();
+	let mut album_id_buf = [0u8; 20];
+	let album_id_str = format_i64_buf(resolved_album.id, &mut album_id_buf);
 	let cover_art_id = resolved_album
 		.cover
 		.clone()
-		.unwrap_or_else(|| resolved_album.id.to_string());
+		.unwrap_or_else(|| album_id_str.to_string());
 
 	let date_value = track
 		.release_date
 		.as_deref()
 		.or(track.stream_start_date.as_deref());
-
 	let year =
 		extract_year(date_value).or_else(|| extract_year(resolved_album.release_date.as_deref()));
+	let created = format_date(date_value.or(resolved_album.release_date.as_deref()));
 
-	let created_str = date_value.or(resolved_album.release_date.as_deref());
-	let created = format_date(created_str);
+	let bit_rate = resolve_track_bit_rate(track.audio_quality.as_deref());
+	let (tag, is_mpeg) = extract_track_tag_and_atmos(track);
 
-	let bit_rate = match track.audio_quality.as_deref() {
-		Some("LOW") => 96,
-		Some("HIGH") => 320,
-		Some("LOSSLESS") => 1411,
-		Some("HI_RES") | Some("HI_RES_LOSSLESS") => 9216,
-		_ => 320,
-	};
-
-	let tag = track
-		.media_metadata
-		.as_ref()
-		.and_then(|m| m.tags.as_ref())
-		.map(|tags| {
-			tags.iter()
-				.map(|t| {
-					let tag_clean = t.replace('_', " ");
-					let mut words = tag_clean.split_whitespace();
-					match (words.next(), words.next()) {
-						(Some(_), Some(_)) => tag_clean
-							.split_whitespace()
-							.filter_map(|w| w.chars().next())
-							.collect(),
-						_ => t.chars().take(2).collect(),
-					}
-				})
-				.collect::<Vec<String>>()
-				.join("|")
-		})
-		.unwrap_or_default();
-	let is_mpeg = track
-		.media_metadata
-		.as_ref()
-		.and_then(|m| m.tags.as_ref())
-		.map(|tags| tags.iter().any(|t| t == "DOLBY_ATMOS"))
-		.unwrap_or(false);
-
-	let starred = subsonic_ctx.and_then(|ctx| ctx.get_starred_date(track.id));
+	let mut track_id_buf = [0u8; 20];
+	let track_id_str = format_i64_buf(track.id, &mut track_id_buf);
+	let mut path = String::with_capacity(12 + track_id_str.len());
+	path.push_str("tidal/track/");
+	path.push_str(track_id_str);
 
 	Song {
-		id: track.id.to_string(),
-		parent: resolved_album.id.to_string(),
+		id: track_id_str.to_string(),
+		parent: album_id_str.to_string(),
 		is_dir: false,
 		title: track.title.clone(),
-		album: album_name,
-		artist: primary_artist_name,
+		album: resolved_album.title.clone(),
+		artist: primary_artist.name.clone(),
 		track: track.track_number,
 		year,
 		genre: Some(tag),
 		cover_art: cover_art_id,
 		size: 0,
-		content_type: if is_mpeg { "audio/mp4" } else { "audio/flac" }.to_string(),
-		suffix: if is_mpeg { "m4a" } else { "flac" }.to_string(),
-		starred: starred.map(|d| format_date(Some(&d))),
+		content_type: Cow::Borrowed(if is_mpeg { "audio/mp4" } else { "audio/flac" }),
+		suffix: Cow::Borrowed(if is_mpeg { "m4a" } else { "flac" }),
+		starred: starred.get(track.id).map(|d| format_date(Some(d))),
 		duration: track.duration,
 		bit_rate,
-		path: Some(format!("tidal/track/{}", track.id)),
+		path: Some(path),
 		play_count: Some(0),
 		disc_number: Some(track.disc_number.unwrap_or(1)),
 		created: Some(created),
-		album_id: resolved_album.id.to_string(),
-		artist_id: primary_artist_id.unwrap_or_else(|| "0".to_string()),
-		type_: "music".to_string(),
-		explicit_status: Some(if track.explicit {
-			"explicit".to_string()
-		} else {
-			"clean".to_string()
-		}),
+		album_id: album_id_str.to_string(),
+		artist_id: primary_artist_id,
+		type_: Cow::Borrowed("music"),
+		explicit_status: explicit_status_cow(track.explicit),
 		is_video: false,
 		replay_gain: (track.replay_gain.is_some() || track.peak.is_some()).then_some(ReplayGain {
 			track_gain: None,
@@ -265,24 +591,157 @@ pub fn map_tidal_track_to_subsonic(
 	}
 }
 
+pub(crate) fn map_tidal_track_into_subsonic_with_starred(
+	track: TidalTrack,
+	starred: &StarredGuard<'_>,
+	album_attrs: Option<&TidalAlbum>,
+	artists: Option<&[TidalArtist]>,
+) -> Song {
+	let bit_rate = resolve_track_bit_rate(track.audio_quality.as_deref());
+	let (tag, is_mpeg) = extract_track_tag_and_atmos(&track);
+
+	let date_value = track
+		.release_date
+		.as_deref()
+		.or(track.stream_start_date.as_deref());
+	let resolved_album_ref = album_attrs.unwrap_or(&track.album);
+	let year = extract_year(date_value)
+		.or_else(|| extract_year(resolved_album_ref.release_date.as_deref()));
+	let created = format_date(date_value.or(resolved_album_ref.release_date.as_deref()));
+
+	let mut artist_id_buf = [0u8; 20];
+	let (primary_artist_name, primary_artist_id) =
+		if let Some(first) = artists.and_then(|a| a.first()) {
+			(
+				first.name.clone(),
+				format_i64_buf(first.id, &mut artist_id_buf).to_string(),
+			)
+		} else if !track.artists.is_empty() {
+			let mut track_artists = track.artists;
+			let first = track_artists.swap_remove(0);
+			(
+				first.name,
+				format_i64_buf(first.id, &mut artist_id_buf).to_string(),
+			)
+		} else {
+			(
+				track.artist.name,
+				format_i64_buf(track.artist.id, &mut artist_id_buf).to_string(),
+			)
+		};
+
+	let mut album_id_buf = [0u8; 20];
+	let (album_id_str, album_name, cover_art_id) = if let Some(ext_album) = album_attrs {
+		let id_str = format_i64_buf(ext_album.id, &mut album_id_buf);
+		(
+			id_str,
+			ext_album.title.clone(),
+			ext_album
+				.cover
+				.clone()
+				.unwrap_or_else(|| id_str.to_string()),
+		)
+	} else {
+		let id_str = format_i64_buf(track.album.id, &mut album_id_buf);
+		(
+			id_str,
+			track.album.title,
+			track.album.cover.unwrap_or_else(|| id_str.to_string()),
+		)
+	};
+
+	let mut track_id_buf = [0u8; 20];
+	let track_id_str = format_i64_buf(track.id, &mut track_id_buf);
+	let mut path = String::with_capacity(12 + track_id_str.len());
+	path.push_str("tidal/track/");
+	path.push_str(track_id_str);
+
+	Song {
+		id: track_id_str.to_string(),
+		parent: album_id_str.to_string(),
+		is_dir: false,
+		title: track.title,
+		album: album_name,
+		artist: primary_artist_name,
+		track: track.track_number,
+		year,
+		genre: Some(tag),
+		cover_art: cover_art_id,
+		size: 0,
+		content_type: Cow::Borrowed(if is_mpeg { "audio/mp4" } else { "audio/flac" }),
+		suffix: Cow::Borrowed(if is_mpeg { "m4a" } else { "flac" }),
+		starred: starred.get(track.id).map(|d| format_date(Some(d))),
+		duration: track.duration,
+		bit_rate,
+		path: Some(path),
+		play_count: Some(0),
+		disc_number: Some(track.disc_number.unwrap_or(1)),
+		created: Some(created),
+		album_id: album_id_str.to_string(),
+		artist_id: primary_artist_id,
+		type_: Cow::Borrowed("music"),
+		explicit_status: explicit_status_cow(track.explicit),
+		is_video: false,
+		replay_gain: (track.replay_gain.is_some() || track.peak.is_some()).then_some(ReplayGain {
+			track_gain: None,
+			track_peak: track.peak,
+			album_gain: track.replay_gain,
+		}),
+	}
+}
+
+pub(crate) fn map_tidal_tracks_batch(
+	tracks: impl IntoIterator<Item = TidalTrack>,
+	subsonic_ctx: &SubsonicContext,
+	album_attrs: Option<&TidalAlbum>,
+	cache_missing: bool,
+) -> Vec<Song> {
+	let iter = tracks.into_iter();
+	let mut result = Vec::with_capacity(iter.size_hint().0);
+	let mut missing = Vec::new();
+	let starred_lookup = subsonic_ctx.starred_lookup();
+	let starred = starred_lookup.read();
+	for track in iter {
+		if cache_missing && !TRACK_CACHE.contains_key(&track.id) {
+			missing.push(track.clone());
+		}
+		result.push(map_tidal_track_into_subsonic_with_starred(
+			track,
+			&starred,
+			album_attrs,
+			None,
+		));
+	}
+	drop(starred);
+	if !missing.is_empty() {
+		spawn_cache_missing_tracks(missing);
+	}
+	result
+}
+
+#[cfg(test)]
 pub fn map_tidal_playlist_to_subsonic(
 	playlist: &TidalPlaylist,
 	owner_name: Option<&str>,
 ) -> Playlist {
+	let owner = match playlist
+		.creator
+		.as_ref()
+		.and_then(|c| c.name.as_deref())
+		.or(owner_name)
+	{
+		Some(name) => Some(Cow::Owned(name.to_string())),
+		None => Some(Cow::Borrowed("Unknown")),
+	};
+
 	Playlist {
 		id: playlist.uuid.clone(),
 		name: playlist.title.clone(),
-		owner: playlist
-			.creator
-			.as_ref()
-			.and_then(|c| c.name.as_deref())
-			.or(owner_name)
-			.or(Some("Unknown"))
-			.map(|s| s.to_string()),
+		owner,
 		public: Some(false),
 		song_count: playlist.number_of_tracks,
 		duration: playlist.duration,
-		created: format_date(playlist.created.as_deref()),
+		created: Cow::Owned(format_date(playlist.created.as_deref())),
 		changed: Some(format_date(playlist.last_updated.as_deref())),
 		cover_art: Some(
 			playlist
@@ -298,15 +757,48 @@ pub fn map_tidal_playlist_to_subsonic(
 	}
 }
 
+pub(crate) fn map_tidal_playlist_into_subsonic(
+	playlist: TidalPlaylist,
+	owner_name: Option<&str>,
+) -> Playlist {
+	let owner = match playlist.creator.and_then(|c| c.name) {
+		Some(name) => Some(Cow::Owned(name)),
+		None => match owner_name {
+			Some(name) => Some(Cow::Owned(name.to_string())),
+			None => Some(Cow::Borrowed("Unknown")),
+		},
+	};
+	let cover_art = playlist
+		.custom_image_url
+		.or(playlist.square_image)
+		.or(playlist.image)
+		.unwrap_or_default();
+
+	Playlist {
+		id: playlist.uuid,
+		name: playlist.title,
+		owner,
+		public: Some(false),
+		song_count: playlist.number_of_tracks,
+		duration: playlist.duration,
+		created: Cow::Owned(format_date(playlist.created.as_deref())),
+		changed: Some(format_date(playlist.last_updated.as_deref())),
+		cover_art: Some(cover_art),
+		comment: playlist.description,
+		entry: None,
+	}
+}
+
+#[cfg(test)]
 pub fn map_local_playlist_to_subsonic(playlist: &LocalPlaylistWithCount) -> Playlist {
 	Playlist {
 		id: playlist.id.to_string(),
 		name: playlist.name.clone(),
-		owner: Some(playlist.username.clone()),
+		owner: Some(Cow::Owned(playlist.username.clone())),
 		public: Some(false),
 		song_count: playlist.song_count as i32,
 		duration: playlist.duration,
-		created: playlist.created_at.to_rfc3339(),
+		created: Cow::Owned(playlist.created_at.to_rfc3339()),
 		changed: Some(playlist.updated_at.to_rfc3339()),
 		cover_art: None,
 		comment: playlist.comment.clone(),
@@ -314,19 +806,35 @@ pub fn map_local_playlist_to_subsonic(playlist: &LocalPlaylistWithCount) -> Play
 	}
 }
 
-pub fn dedupe_albums(albums: impl IntoIterator<Item = TidalAlbum>) -> Vec<TidalAlbum> {
-	let mut map: HashMap<(String, i64), TidalAlbum> = HashMap::new();
+pub(crate) fn map_local_playlist_into_subsonic(playlist: LocalPlaylistWithCount) -> Playlist {
+	Playlist {
+		id: playlist.id.to_string(),
+		name: playlist.name,
+		owner: Some(Cow::Owned(playlist.username)),
+		public: Some(false),
+		song_count: playlist.song_count as i32,
+		duration: playlist.duration,
+		created: Cow::Owned(playlist.created_at.to_rfc3339()),
+		changed: Some(playlist.updated_at.to_rfc3339()),
+		cover_art: None,
+		comment: playlist.comment,
+		entry: None,
+	}
+}
 
-	for mut album in albums {
+pub fn dedupe_albums(albums: impl IntoIterator<Item = TidalAlbum>) -> Vec<TidalAlbum> {
+	let iter = albums.into_iter();
+	let mut map: HashMap<(String, i64), TidalAlbum> = HashMap::with_capacity(iter.size_hint().0);
+
+	for mut album in iter {
 		let is_atmos = album
 			.media_metadata
 			.as_ref()
-			.and_then(|m| m.tags.as_ref())
-			.map(|tags| tags.iter().any(|t| t == "DOLBY_ATMOS"))
-			.unwrap_or(false);
+			.and_then(|m| m.tags.as_deref())
+			.is_some_and(|tags| tags.iter().any(|t| t == "DOLBY_ATMOS"));
 
 		if is_atmos && !album.title.starts_with("[DA]") {
-			album.title = format!("[DA] {}", album.title);
+			album.title.insert_str(0, "[DA] ");
 		}
 
 		let artist_id = album.artist.as_ref().map(|a| a.id).unwrap_or(0);
@@ -378,6 +886,8 @@ mod tests {
 		assert_eq!(format_date(Some("2023-05-15")), "2023-05-15T00:00:00+00:00");
 		assert_eq!(format_date(Some("2023-05")), "2023-05-01T00:00:00+00:00");
 		assert_eq!(format_date(Some("2023")), "2023-01-01T00:00:00+00:00");
+		assert_eq!(format_date(Some("2023-02-30")), "");
+		assert_eq!(format_date(Some("2023-13")), "");
 		assert_eq!(format_date(Some("")), "");
 		assert_eq!(format_date(None), "");
 		assert_eq!(format_date(Some("invalid-date")), "");
@@ -389,7 +899,41 @@ mod tests {
 		assert_eq!(extract_year(Some("2020-01-01")), Some(2020));
 		assert_eq!(extract_year(Some("1999")), Some(1999));
 		assert_eq!(extract_year(Some("invalid")), None);
+		assert_eq!(extract_year(Some("aééé")), None);
 		assert_eq!(extract_year(None), None);
+	}
+
+	#[test]
+	fn test_format_i64_buf_edge_cases() {
+		let mut buf = [0u8; 20];
+		assert_eq!(format_i64_buf(0, &mut buf), "0");
+		assert_eq!(format_i64_buf(42, &mut buf), "42");
+		assert_eq!(format_i64_buf(-42, &mut buf), "-42");
+		assert_eq!(format_i64_buf(i64::MAX, &mut buf), i64::MAX.to_string());
+		assert_eq!(format_i64_buf(i64::MIN, &mut buf), i64::MIN.to_string());
+	}
+
+	#[test]
+	fn test_extract_track_tag_and_atmos_matches_legacy_rules() {
+		let track = TidalTrack {
+			media_metadata: Some(MediaMetadata {
+				tags: Some(vec![
+					"LOSSLESS".to_string(),
+					"HIRES_LOSSLESS".to_string(),
+					"DOLBY_ATMOS".to_string(),
+					"A_B_C".to_string(),
+				]),
+			}),
+			..Default::default()
+		};
+		let (tag, is_mpeg) = extract_track_tag_and_atmos(&track);
+		assert_eq!(tag, "LO|HL|DA|ABC");
+		assert!(is_mpeg);
+
+		let empty_track = TidalTrack::default();
+		let (empty_tag, empty_mpeg) = extract_track_tag_and_atmos(&empty_track);
+		assert_eq!(empty_tag, "");
+		assert!(!empty_mpeg);
 	}
 
 	#[tokio::test]
@@ -409,6 +953,13 @@ mod tests {
 			mapped.artist_image_url,
 			Some("https://resources.tidal.com/images/aaaa/bbbb/cccc/750x750.jpg".to_string())
 		);
+
+		let owned_mapped =
+			map_tidal_artist_into_subsonic_with_starred(artist, &StarredGuard::empty());
+		assert_eq!(owned_mapped.id, mapped.id);
+		assert_eq!(owned_mapped.name, mapped.name);
+		assert_eq!(owned_mapped.cover_art, mapped.cover_art);
+		assert_eq!(owned_mapped.artist_image_url, mapped.artist_image_url);
 	}
 
 	#[tokio::test]
@@ -435,7 +986,16 @@ mod tests {
 		assert_eq!(mapped.artist_id, "101");
 		assert_eq!(mapped.song_count, 12);
 		assert_eq!(mapped.year, Some(2022));
-		assert_eq!(mapped.explicit_status, Some("explicit".to_string()));
+		assert_eq!(mapped.explicit_status.as_deref(), Some("explicit"));
+
+		let owned_mapped =
+			map_tidal_album_into_subsonic_with_starred(album, &StarredGuard::empty(), None);
+		assert_eq!(owned_mapped.id, mapped.id);
+		assert_eq!(owned_mapped.name, mapped.name);
+		assert_eq!(owned_mapped.title, mapped.title);
+		assert_eq!(owned_mapped.artist, mapped.artist);
+		assert_eq!(owned_mapped.artist_id, mapped.artist_id);
+		assert_eq!(owned_mapped.explicit_status, mapped.explicit_status);
 	}
 
 	#[tokio::test]
@@ -493,6 +1053,20 @@ mod tests {
 		assert_eq!(mapped.bit_rate, 9216);
 		assert_eq!(mapped.content_type, "audio/mp4");
 		assert_eq!(mapped.suffix, "m4a");
+		assert_eq!(mapped.path.as_deref(), Some("tidal/track/301"));
+
+		let owned_mapped = map_tidal_track_into_subsonic_with_starred(
+			track_hi_res,
+			&StarredGuard::empty(),
+			None,
+			None,
+		);
+		assert_eq!(owned_mapped.id, mapped.id);
+		assert_eq!(owned_mapped.title, mapped.title);
+		assert_eq!(owned_mapped.album, mapped.album);
+		assert_eq!(owned_mapped.artist, mapped.artist);
+		assert_eq!(owned_mapped.genre, mapped.genre);
+		assert_eq!(owned_mapped.path, mapped.path);
 
 		let track_low = TidalTrack {
 			id: 302,
@@ -592,6 +1166,13 @@ mod tests {
 			Some("http://example.com/cover.jpg")
 		);
 		assert_eq!(mapped.comment.as_deref(), Some("Retro vibes"));
+
+		let owned = map_tidal_playlist_into_subsonic(playlist, Some("DJ Synth"));
+		assert_eq!(owned.id, mapped.id);
+		assert_eq!(owned.name, mapped.name);
+		assert_eq!(owned.owner, mapped.owner);
+		assert_eq!(owned.cover_art, mapped.cover_art);
+		assert_eq!(owned.comment, mapped.comment);
 	}
 
 	#[test]
@@ -613,5 +1194,11 @@ mod tests {
 		assert_eq!(mapped.owner.as_deref(), Some("alice"));
 		assert_eq!(mapped.song_count, 8);
 		assert_eq!(mapped.duration, 1600);
+
+		let owned = map_local_playlist_into_subsonic(local_pl);
+		assert_eq!(owned.id, mapped.id);
+		assert_eq!(owned.name, mapped.name);
+		assert_eq!(owned.owner, mapped.owner);
+		assert_eq!(owned.comment, mapped.comment);
 	}
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use actix_web::{Responder, web};
@@ -7,8 +8,10 @@ use serde::de::{self, Deserializer, Visitor};
 use uuid::Uuid;
 
 use crate::api::subsonic::mapping::{
-	map_local_playlist_to_subsonic, map_tidal_playlist_to_subsonic, map_tidal_track_to_subsonic,
+	map_local_playlist_into_subsonic, map_tidal_playlist_into_subsonic,
+	map_tidal_track_into_subsonic_with_starred, map_tidal_tracks_batch,
 };
+use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{
 	Playlist as SubsonicPlaylist, Playlists, Song, SubsonicResponseWrapper,
 };
@@ -18,6 +21,7 @@ use crate::util::http_client::QsQuery;
 
 const PLAYLIST_TRACKS_PAGE_SIZE: u32 = 500;
 const MAX_PLAYLIST_TRACK_PAGES: usize = 20;
+const EPOCH_CREATED_UTC: &str = "1970-01-01T00:00:00Z";
 
 fn validate_optional_playlist_name(raw: Option<&str>) -> Result<Option<&str>, &'static str> {
 	match raw {
@@ -68,7 +72,12 @@ where
 		let total = page
 			.total_number_of_items
 			.and_then(|n| usize::try_from(n).ok());
-		all_tracks.extend(page.items);
+
+		if all_tracks.is_empty() {
+			all_tracks = page.items;
+		} else {
+			all_tracks.extend(page.items);
+		}
 
 		if received == 0 {
 			break;
@@ -76,6 +85,10 @@ where
 		if let Some(total) = total {
 			if all_tracks.len() >= total {
 				break;
+			}
+			let max_expected = total.min((page_size as usize).saturating_mul(max_pages));
+			if max_expected > all_tracks.capacity() {
+				all_tracks.reserve(max_expected - all_tracks.len());
 			}
 		} else if received < page_size as usize {
 			break;
@@ -138,7 +151,7 @@ where
 			A: de::SeqAccess<'de>,
 		{
 			let mut res = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-			while let Some(value) = seq.next_element::<String>()? {
+			while let Some(value) = seq.next_element::<Cow<'de, str>>()? {
 				for part in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
 					let idx = part
 						.parse::<u32>()
@@ -167,11 +180,9 @@ where
 	deserializer.deserialize_any(U32ListVisitor)
 }
 
-fn sort_dedup_indices_desc(indices: &[u32]) -> Vec<u32> {
-	let mut sorted = indices.to_vec();
-	sorted.sort_unstable_by(|a, b| b.cmp(a));
-	sorted.dedup();
-	sorted
+fn sort_dedup_indices_desc_in_place(indices: &mut Vec<u32>) {
+	indices.sort_unstable_by(|a, b| b.cmp(a));
+	indices.dedup();
 }
 
 fn map_tidal_playlist_error(err: &TidalError) -> SubsonicResponseWrapper {
@@ -200,10 +211,9 @@ pub struct CreatePlaylistQuery {
 
 pub async fn create_playlist(
 	query: QsQuery<CreatePlaylistQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<crate::db::DbManager>,
 ) -> impl Responder {
-	let mut resp = SubsonicResponseWrapper::ok();
 	let api = &subsonic_ctx.tidal_api;
 	let desc = query.description.as_deref().or(query.comment.as_deref());
 	let existing_playlist_id = query
@@ -293,7 +303,9 @@ pub async fn create_playlist(
 
 			match db.get_local_playlist(id, &subsonic_ctx.user).await {
 				Ok(Some(full_playlist)) => {
-					resp.response.playlist = Some(map_local_playlist_to_subsonic(&full_playlist));
+					let mut resp = SubsonicResponseWrapper::ok();
+					resp.response.playlist = Some(map_local_playlist_into_subsonic(full_playlist));
+					return SubsonicResponder(resp);
 				}
 				Ok(None) => {
 					return SubsonicResponder(SubsonicResponseWrapper::error(
@@ -314,8 +326,6 @@ pub async fn create_playlist(
 					));
 				}
 			}
-
-			return SubsonicResponder(resp);
 		}
 
 		let existing_playlist = match api.get_playlist(playlist_id).await {
@@ -386,8 +396,9 @@ pub async fn create_playlist(
 			.get_playlist(playlist_id)
 			.await
 			.unwrap_or(existing_playlist);
-		resp.response.playlist = Some(map_tidal_playlist_to_subsonic(
-			&updated_playlist,
+		let mut resp = SubsonicResponseWrapper::ok();
+		resp.response.playlist = Some(map_tidal_playlist_into_subsonic(
+			updated_playlist,
 			Some(&subsonic_ctx.user),
 		));
 		return SubsonicResponder(resp);
@@ -406,7 +417,7 @@ pub async fn create_playlist(
 	};
 
 	if subsonic_ctx.use_playlists {
-		match db
+		let resp = match db
 			.create_local_playlist(&subsonic_ctx.user, name, desc)
 			.await
 		{
@@ -427,11 +438,13 @@ pub async fn create_playlist(
 						"Failed to add tracks to local playlist",
 					));
 				}
+				let mut resp = SubsonicResponseWrapper::ok();
 				if let Ok(Some(full_playlist)) =
 					db.get_local_playlist(playlist.id, &subsonic_ctx.user).await
 				{
-					resp.response.playlist = Some(map_local_playlist_to_subsonic(&full_playlist));
+					resp.response.playlist = Some(map_local_playlist_into_subsonic(full_playlist));
 				}
+				resp
 			}
 			Err(e) => {
 				tracing::error!(
@@ -439,13 +452,13 @@ pub async fn create_playlist(
 					error = %e,
 					"Failed to create local playlist"
 				);
-				resp = SubsonicResponseWrapper::error(0, "Failed to create local playlist");
+				SubsonicResponseWrapper::error(0, "Failed to create local playlist")
 			}
-		}
+		};
 		return SubsonicResponder(resp);
 	}
 
-	match api.create_playlist(name, desc).await {
+	let resp = match api.create_playlist(name, desc).await {
 		Ok(playlist) => {
 			let mut returned_playlist = playlist;
 			if let Some(ids) = &query.song_ids
@@ -468,16 +481,18 @@ pub async fn create_playlist(
 					.await
 					.unwrap_or(returned_playlist);
 			}
-			resp.response.playlist = Some(map_tidal_playlist_to_subsonic(
-				&returned_playlist,
+			let mut resp = SubsonicResponseWrapper::ok();
+			resp.response.playlist = Some(map_tidal_playlist_into_subsonic(
+				returned_playlist,
 				Some(&subsonic_ctx.user),
 			));
+			resp
 		}
 		Err(e) => {
 			tracing::error!(error = %e, "Failed to create playlist");
-			resp = map_tidal_playlist_error(&e);
+			map_tidal_playlist_error(&e)
 		}
-	}
+	};
 
 	SubsonicResponder(resp)
 }
@@ -489,7 +504,7 @@ pub struct DeletePlaylistQuery {
 
 pub async fn delete_playlist(
 	query: QsQuery<DeletePlaylistQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<crate::db::DbManager>,
 ) -> impl Responder {
 	if subsonic_ctx.use_playlists {
@@ -554,9 +569,10 @@ pub struct UpdatePlaylistQuery {
 
 pub async fn update_playlist(
 	query: QsQuery<UpdatePlaylistQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<crate::db::DbManager>,
 ) -> impl Responder {
+	let mut query = query.into_inner();
 	let api = &subsonic_ctx.tidal_api;
 	let desc = query.description.as_deref().or(query.comment.as_deref());
 	let updated_name = match validate_optional_playlist_name(query.name.as_deref()) {
@@ -683,8 +699,9 @@ pub async fn update_playlist(
 			return SubsonicResponder(map_tidal_playlist_error(&e));
 		}
 
-		if let Some(indices) = &query.song_index_to_remove {
-			for index in sort_dedup_indices_desc(indices) {
+		if let Some(ref mut indices) = query.song_index_to_remove {
+			sort_dedup_indices_desc_in_place(indices);
+			for &index in indices.iter() {
 				if let Err(e) = api
 					.remove_tracks_from_playlist(&query.playlist_id, index)
 					.await
@@ -727,44 +744,58 @@ pub struct GetPlaylistQuery {
 }
 
 pub async fn get_playlists(
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<crate::db::DbManager>,
 ) -> impl Responder {
-	let mut resp = SubsonicResponseWrapper::ok();
 	let api = &subsonic_ctx.tidal_api;
 	let mut all_playlists = Vec::new();
 
 	if subsonic_ctx.use_playlists {
 		if let Ok(playlists) = db.get_local_playlists(&subsonic_ctx.user).await {
+			all_playlists.reserve(playlists.len());
 			for p in playlists {
-				all_playlists.push(map_local_playlist_to_subsonic(&p));
+				all_playlists.push(map_local_playlist_into_subsonic(p));
 			}
 		}
 	} else {
-		if let Some(user_id) = api.user_id()
-			&& let Ok(playlists_result) = api.get_user_playlists(user_id).await
-		{
+		let user_playlists_fut = async {
+			if let Some(user_id) = api.user_id() {
+				api.get_user_playlists(user_id).await.ok()
+			} else {
+				None
+			}
+		};
+		let (playlists_opt, mixes_res) = tokio::join!(user_playlists_fut, api.get_user_mixes());
+
+		if let Some(playlists_result) = playlists_opt {
+			all_playlists.reserve(playlists_result.items.len());
 			for p in playlists_result.items {
-				all_playlists.push(map_tidal_playlist_to_subsonic(&p, Some(&subsonic_ctx.user)));
+				all_playlists.push(map_tidal_playlist_into_subsonic(
+					p,
+					Some(&subsonic_ctx.user),
+				));
 			}
 		}
 
-		if let Ok(mixes) = api.get_user_mixes().await {
-			let fetch_futures: Vec<_> = mixes
+		if let Ok(mixes) = mixes_res {
+			let fetch_futures = mixes
 				.iter()
-				.map(|mix| async move { api.get_openapi_playlist_detail(&mix.id).await.ok() })
-				.collect();
+				.map(|mix| async move { api.get_openapi_playlist_detail(&mix.id).await.ok() });
 			let details = join_all(fetch_futures).await;
 
+			all_playlists.reserve(details.len());
 			for detail in details.into_iter().flatten() {
+				let mut id = String::with_capacity(3 + detail.id.len());
+				id.push_str("v2_");
+				id.push_str(&detail.id);
 				all_playlists.push(SubsonicPlaylist {
-					id: format!("v2_{}", detail.id),
+					id,
 					name: detail.name,
-					owner: Some("Tidal".to_string()),
+					owner: Some(Cow::Borrowed("Tidal")),
 					public: Some(false),
 					song_count: detail.song_count,
 					duration: detail.duration_secs,
-					created: "1970-01-01T00:00:00Z".to_string(),
+					created: Cow::Borrowed(EPOCH_CREATED_UTC),
 					changed: None,
 					cover_art: detail.cover_art,
 					comment: detail.description,
@@ -774,6 +805,7 @@ pub async fn get_playlists(
 		}
 	}
 
+	let mut resp = SubsonicResponseWrapper::ok();
 	resp.response.playlists = Some(Playlists {
 		playlist: all_playlists,
 	});
@@ -782,18 +814,19 @@ pub async fn get_playlists(
 
 pub async fn get_playlist(
 	query: QsQuery<GetPlaylistQuery>,
-	subsonic_ctx: actix_web::web::ReqData<crate::api::subsonic::middleware::SubsonicContext>,
+	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<crate::db::DbManager>,
 ) -> impl Responder {
-	let mut resp = SubsonicResponseWrapper::ok();
 	let api = &subsonic_ctx.tidal_api;
 	let playlist_id = query.0.id;
 
 	if let Some(actual_id) = playlist_id.strip_prefix("v2_") {
-		match api.get_openapi_playlist_detail(actual_id).await {
+		let resp = match api.get_openapi_playlist_detail(actual_id).await {
 			Ok(detail) => {
 				let ctx = &*subsonic_ctx;
 				let cover = detail.cover_art;
+				let starred_lookup = ctx.starred_lookup();
+				let starred_ref = &starred_lookup;
 
 				let songs = crate::util::fetch_concurrently(detail.track_ids, 50, |track_id| async move {
 					let track_id_i64 = track_id
@@ -808,31 +841,36 @@ pub async fn get_playlist(
 					if !ctx.visibility.allows_track(&track) {
 						return None;
 					}
-					Some(map_tidal_track_to_subsonic(&track, Some(ctx), None, None))
+					let starred = starred_ref.read();
+					Some(map_tidal_track_into_subsonic_with_starred(
+						track, &starred, None, None,
+					))
 				})
 				.await;
 
 				let mut sub_playlist = SubsonicPlaylist {
 					id: playlist_id,
 					name: detail.name,
-					owner: Some("Tidal".to_string()),
+					owner: Some(Cow::Borrowed("Tidal")),
 					public: Some(false),
 					song_count: detail.song_count,
 					duration: detail.duration_secs,
-					created: "1970-01-01T00:00:00Z".to_string(),
+					created: Cow::Borrowed(EPOCH_CREATED_UTC),
 					changed: None,
 					cover_art: cover,
 					comment: detail.description,
 					entry: Some(songs),
 				};
 				set_playlist_entries(&mut sub_playlist);
+				let mut resp = SubsonicResponseWrapper::ok();
 				resp.response.playlist = Some(sub_playlist);
+				resp
 			}
 			Err(e) => {
 				tracing::warn!(playlist_id = %actual_id, error = %e, "Failed to fetch v2 mix playlist");
-				resp = SubsonicResponseWrapper::error(70, "Mix playlist not found");
+				SubsonicResponseWrapper::error(70, "Mix playlist not found")
 			}
-		}
+		};
 		return SubsonicResponder(resp);
 	}
 
@@ -849,10 +887,12 @@ pub async fn get_playlist(
 
 		match db.get_local_playlist(id, &subsonic_ctx.user).await {
 			Ok(Some(playlist)) => {
-				let mut sub_playlist = map_local_playlist_to_subsonic(&playlist);
+				let mut sub_playlist = map_local_playlist_into_subsonic(playlist);
 
 				if let Ok(track_ids) = db.get_local_playlist_tracks(id, &subsonic_ctx.user).await {
 					let ctx = &*subsonic_ctx;
+					let starred_lookup = ctx.starred_lookup();
+					let starred_ref = &starred_lookup;
 
 					let songs = crate::util::fetch_concurrently(track_ids, 50, |track_id| async move {
 						let track_id_i64 = track_id
@@ -867,7 +907,10 @@ pub async fn get_playlist(
 						if !ctx.visibility.allows_track(&track) {
 							return None;
 						}
-						Some(map_tidal_track_to_subsonic(&track, Some(ctx), None, None))
+						let starred = starred_ref.read();
+						Some(map_tidal_track_into_subsonic_with_starred(
+							track, &starred, None, None,
+						))
 					})
 					.await;
 
@@ -875,6 +918,7 @@ pub async fn get_playlist(
 					set_playlist_entries(&mut sub_playlist);
 				}
 
+				let mut resp = SubsonicResponseWrapper::ok();
 				resp.response.playlist = Some(sub_playlist);
 				return SubsonicResponder(resp);
 			}
@@ -895,19 +939,23 @@ pub async fn get_playlist(
 			}
 		}
 	} else if let Ok(playlist) = api.get_playlist(&playlist_id).await {
-		let mut sub_playlist = map_tidal_playlist_to_subsonic(&playlist, Some(&subsonic_ctx.user));
+		let mut sub_playlist = map_tidal_playlist_into_subsonic(playlist, Some(&subsonic_ctx.user));
 
 		if let Ok(tracks) = fetch_all_playlist_tracks(api, &playlist_id).await {
-			let songs: Vec<_> = tracks
-				.into_iter()
-				.filter(|item| subsonic_ctx.visibility.allows_track(item))
-				.map(|item| map_tidal_track_to_subsonic(&item, Some(&subsonic_ctx), None, None))
-				.collect();
+			let songs = map_tidal_tracks_batch(
+				tracks
+					.into_iter()
+					.filter(|item| subsonic_ctx.visibility.allows_track(item)),
+				&subsonic_ctx,
+				None,
+				true,
+			);
 
 			sub_playlist.entry = Some(songs);
 			set_playlist_entries(&mut sub_playlist);
 		}
 
+		let mut resp = SubsonicResponseWrapper::ok();
 		resp.response.playlist = Some(sub_playlist);
 		return SubsonicResponder(resp);
 	}
@@ -962,8 +1010,13 @@ mod tests {
 
 	#[test]
 	fn sort_dedup_indices_desc_prevents_shift_bugs() {
-		assert_eq!(sort_dedup_indices_desc(&[0, 3, 1, 3, 0]), vec![3, 1, 0]);
-		assert!(sort_dedup_indices_desc(&[]).is_empty());
+		let mut vals = vec![0, 3, 1, 3, 0];
+		sort_dedup_indices_desc_in_place(&mut vals);
+		assert_eq!(vals, vec![3, 1, 0]);
+
+		let mut empty = Vec::new();
+		sort_dedup_indices_desc_in_place(&mut empty);
+		assert!(empty.is_empty());
 	}
 
 	#[test]

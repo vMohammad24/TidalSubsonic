@@ -1,4 +1,12 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
+
+fn deserialize_cow_i32_slice<'de, D>(deserializer: D) -> Result<Cow<'static, [i32]>, D::Error>
+where
+	D: Deserializer<'de>,
+{
+	Vec::<i32>::deserialize(deserializer).map(Cow::Owned)
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Starred {
@@ -63,9 +71,9 @@ pub struct License {
 #[serde(rename_all = "camelCase")]
 pub struct OpenSubsonicExtension {
 	#[serde(rename = "@name")]
-	pub name: String,
-	#[serde(rename = "versions")]
-	pub versions: Vec<i32>,
+	pub name: Cow<'static, str>,
+	#[serde(rename = "versions", deserialize_with = "deserialize_cow_i32_slice")]
+	pub versions: Cow<'static, [i32]>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -81,7 +89,7 @@ pub struct ArtistNode {
 	#[serde(rename = "@id")]
 	pub id: String,
 	#[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
-	pub parent: Option<String>,
+	pub parent: Option<Cow<'static, str>>,
 	#[serde(rename = "@title")]
 	pub title: String,
 	#[serde(rename = "@artist", skip_serializing_if = "Option::is_none")]
@@ -101,7 +109,7 @@ pub struct AlbumNode {
 	#[serde(rename = "@id")]
 	pub id: String,
 	#[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
-	pub parent: Option<String>,
+	pub parent: Option<Cow<'static, str>>,
 	#[serde(rename = "@title")]
 	pub title: String,
 	#[serde(rename = "@artist", skip_serializing_if = "Option::is_none")]
@@ -121,7 +129,7 @@ pub struct AlbumNode {
 	#[serde(rename = "@created", skip_serializing_if = "Option::is_none")]
 	pub created: Option<String>,
 	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
-	pub explicit_status: Option<String>,
+	pub explicit_status: Option<Cow<'static, str>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -129,7 +137,7 @@ pub struct SongNode {
 	#[serde(rename = "@id")]
 	pub id: String,
 	#[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
-	pub parent: Option<String>,
+	pub parent: Option<Cow<'static, str>>,
 	#[serde(rename = "@title")]
 	pub title: String,
 	#[serde(rename = "@album", skip_serializing_if = "Option::is_none")]
@@ -141,7 +149,7 @@ pub struct SongNode {
 	#[serde(rename = "@isVideo", skip_serializing_if = "Option::is_none")]
 	pub is_video: Option<bool>,
 	#[serde(rename = "@type", skip_serializing_if = "Option::is_none")]
-	pub type_: Option<String>,
+	pub type_: Option<Cow<'static, str>>,
 	#[serde(rename = "@coverArt", skip_serializing_if = "Option::is_none")]
 	pub cover_art: Option<String>,
 	#[serde(rename = "@duration", skip_serializing_if = "Option::is_none")]
@@ -157,9 +165,9 @@ pub struct SongNode {
 	#[serde(rename = "@size", skip_serializing_if = "Option::is_none")]
 	pub size: Option<i64>,
 	#[serde(rename = "@suffix", skip_serializing_if = "Option::is_none")]
-	pub suffix: Option<String>,
+	pub suffix: Option<Cow<'static, str>>,
 	#[serde(rename = "@contentType", skip_serializing_if = "Option::is_none")]
-	pub content_type: Option<String>,
+	pub content_type: Option<Cow<'static, str>>,
 	#[serde(rename = "@year", skip_serializing_if = "Option::is_none")]
 	pub year: Option<i32>,
 	#[serde(rename = "@genre", skip_serializing_if = "Option::is_none")]
@@ -175,13 +183,13 @@ pub struct SongNode {
 	#[serde(rename = "@created", skip_serializing_if = "Option::is_none")]
 	pub created: Option<String>,
 	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
-	pub explicit_status: Option<String>,
+	pub explicit_status: Option<Cow<'static, str>>,
 	#[serde(rename = "replayGain", skip_serializing_if = "Option::is_none")]
 	pub replay_gain: Option<ReplayGain>,
 }
 
 impl Child {
-	pub fn from_artist(artist: Artist, parent_id: impl Into<String>) -> Self {
+	pub fn from_artist(artist: Artist, parent_id: impl Into<Cow<'static, str>>) -> Self {
 		let artist_id = artist.id;
 		let artist_name = artist.name;
 		Child::Artist(ArtistNode {
@@ -196,7 +204,7 @@ impl Child {
 		})
 	}
 
-	pub fn from_song(song: Song, parent_id: impl Into<String>) -> Self {
+	pub fn from_song(song: Song, parent_id: impl Into<Cow<'static, str>>) -> Self {
 		Child::Song(Box::new(SongNode {
 			id: song.id,
 			parent: Some(parent_id.into()),
@@ -227,7 +235,7 @@ impl Child {
 		}))
 	}
 
-	pub fn from_album(album: Album, parent_id: impl Into<String>) -> Self {
+	pub fn from_album(album: Album, parent_id: impl Into<Cow<'static, str>>) -> Self {
 		Child::Album(AlbumNode {
 			id: album.id,
 			parent: Some(parent_id.into()),
@@ -249,11 +257,11 @@ impl Child {
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
 	#[serde(rename = "@id")]
-	pub id: String,
+	pub id: Cow<'static, str>,
 	#[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
-	pub parent: Option<String>,
+	pub parent: Option<Cow<'static, str>>,
 	#[serde(rename = "@name")]
-	pub name: String,
+	pub name: Cow<'static, str>,
 	#[serde(rename = "child", skip_serializing_if = "Option::is_none")]
 	pub child: Option<Vec<Child>>,
 }
@@ -263,13 +271,13 @@ pub struct Directory {
 #[serde(rename = "subsonic-response")]
 pub struct SubsonicResponse {
 	#[serde(rename = "@serverVersion")]
-	pub server_version: String,
+	pub server_version: Cow<'static, str>,
 	#[serde(rename = "@status")]
-	pub status: String,
+	pub status: Cow<'static, str>,
 	#[serde(rename = "@type")]
-	pub type_: String,
+	pub type_: Cow<'static, str>,
 	#[serde(rename = "@version")]
-	pub version: String,
+	pub version: Cow<'static, str>,
 	#[serde(rename = "@openSubsonic", skip_serializing_if = "Option::is_none")]
 	pub open_subsonic: Option<bool>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -382,7 +390,7 @@ pub struct PlayQueue {
 	#[serde(rename = "@username")]
 	pub username: String,
 	#[serde(rename = "@changed")]
-	pub changed: String,
+	pub changed: Cow<'static, str>,
 	#[serde(rename = "@changedSchema")]
 	pub changed_schema: i64,
 	#[serde(rename = "entry", skip_serializing_if = "Option::is_none")]
@@ -444,7 +452,7 @@ pub struct SubsonicError {
 	#[serde(rename = "@code")]
 	pub code: i32,
 	#[serde(rename = "@message")]
-	pub message: String,
+	pub message: Cow<'static, str>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -481,7 +489,7 @@ pub struct Album {
 	#[serde(rename = "@starred", skip_serializing_if = "Option::is_none")]
 	pub starred: Option<String>,
 	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
-	pub explicit_status: Option<String>,
+	pub explicit_status: Option<Cow<'static, str>>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub song: Option<Vec<Song>>,
 }
@@ -514,7 +522,7 @@ pub struct Song {
 	#[serde(rename = "@isVideo")]
 	pub is_video: bool,
 	#[serde(rename = "@type")]
-	pub type_: String,
+	pub type_: Cow<'static, str>,
 	#[serde(rename = "@coverArt")]
 	pub cover_art: String,
 	#[serde(rename = "@duration")]
@@ -530,9 +538,9 @@ pub struct Song {
 	#[serde(rename = "@size")]
 	pub size: i64,
 	#[serde(rename = "@suffix")]
-	pub suffix: String,
+	pub suffix: Cow<'static, str>,
 	#[serde(rename = "@contentType")]
-	pub content_type: String,
+	pub content_type: Cow<'static, str>,
 	#[serde(rename = "@year", skip_serializing_if = "Option::is_none")]
 	pub year: Option<i32>,
 	#[serde(rename = "@genre", skip_serializing_if = "Option::is_none")]
@@ -548,7 +556,7 @@ pub struct Song {
 	#[serde(rename = "@created", skip_serializing_if = "Option::is_none")]
 	pub created: Option<String>,
 	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
-	pub explicit_status: Option<String>,
+	pub explicit_status: Option<Cow<'static, str>>,
 	#[serde(rename = "replayGain", skip_serializing_if = "Option::is_none")]
 	pub replay_gain: Option<ReplayGain>,
 }
@@ -623,7 +631,7 @@ pub struct Playlist {
 	#[serde(rename = "@name")]
 	pub name: String,
 	#[serde(rename = "@owner", skip_serializing_if = "Option::is_none")]
-	pub owner: Option<String>,
+	pub owner: Option<Cow<'static, str>>,
 	#[serde(rename = "@public", skip_serializing_if = "Option::is_none")]
 	pub public: Option<bool>,
 	#[serde(rename = "@songCount")]
@@ -631,7 +639,7 @@ pub struct Playlist {
 	#[serde(rename = "@duration")]
 	pub duration: i64,
 	#[serde(rename = "@created")]
-	pub created: String,
+	pub created: Cow<'static, str>,
 	#[serde(rename = "@changed", skip_serializing_if = "Option::is_none")]
 	pub changed: Option<String>,
 	#[serde(rename = "@coverArt", skip_serializing_if = "Option::is_none")]
@@ -661,7 +669,7 @@ pub struct MusicFolder {
 	#[serde(rename = "@id")]
 	pub id: i32,
 	#[serde(rename = "@name")]
-	pub name: String,
+	pub name: Cow<'static, str>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -670,7 +678,7 @@ pub struct Indexes {
 	#[serde(rename = "@lastModified")]
 	pub last_modified: u64,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub ignored_articles: Option<String>,
+	pub ignored_articles: Option<Cow<'static, str>>,
 	pub index: Vec<Index>,
 }
 
@@ -678,7 +686,7 @@ pub struct Indexes {
 #[serde(rename_all = "camelCase")]
 pub struct Index {
 	#[serde(rename = "@name")]
-	pub name: String,
+	pub name: Cow<'static, str>,
 	pub artist: Vec<Artist>,
 }
 
@@ -686,10 +694,10 @@ impl SubsonicResponseWrapper {
 	pub fn ok() -> Self {
 		Self {
 			response: SubsonicResponse {
-				server_version: "0.1.0 (tidal)".to_string(),
-				status: "ok".to_string(),
-				type_: "tidal-subsonic".to_string(),
-				version: "1.16.1".to_string(),
+				server_version: Cow::Borrowed("0.1.0 (tidal)"),
+				status: Cow::Borrowed("ok"),
+				type_: Cow::Borrowed("tidal-subsonic"),
+				version: Cow::Borrowed("1.16.1"),
 				open_subsonic: Some(true),
 				error: None,
 				internet_radio_stations: None,
@@ -727,17 +735,17 @@ impl SubsonicResponseWrapper {
 		}
 	}
 
-	pub fn error(code: i32, message: &str) -> Self {
+	pub fn error(code: i32, message: impl Into<Cow<'static, str>>) -> Self {
 		Self {
 			response: SubsonicResponse {
-				server_version: "0.1.0 (tidal)".to_string(),
-				status: "failed".to_string(),
-				type_: "tidal-subsonic".to_string(),
-				version: "1.16.1".to_string(),
+				server_version: Cow::Borrowed("0.1.0 (tidal)"),
+				status: Cow::Borrowed("failed"),
+				type_: Cow::Borrowed("tidal-subsonic"),
+				version: Cow::Borrowed("1.16.1"),
 				open_subsonic: None,
 				error: Some(SubsonicError {
 					code,
-					message: message.to_string(),
+					message: message.into(),
 				}),
 				internet_radio_stations: None,
 				album_list: None,
@@ -775,12 +783,12 @@ impl SubsonicResponseWrapper {
 	}
 
 	pub fn from_upstream_error<E: std::fmt::Debug>(err: &E) -> Self {
-		let msg = if cfg!(debug_assertions) {
-			format!("Tidal API Error: {:?}", err)
+		let msg: Cow<'static, str> = if cfg!(debug_assertions) {
+			Cow::Owned(format!("Tidal API Error: {:?}", err))
 		} else {
-			"Upstream dependency failed".to_string()
+			Cow::Borrowed("Upstream dependency failed")
 		};
-		Self::error(0, &msg)
+		Self::error(0, msg)
 	}
 
 	pub fn with_lyrics(mut self, lyrics: SubsonicLyrics) -> Self {
