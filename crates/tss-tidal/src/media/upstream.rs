@@ -6,6 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 
+use super::gate::MediaGuard;
 use super::tagging::mp4::{self, Mp4PrefixLayout};
 use super::tagging::{AudioFormat, TrackMetadata, split_flac_metadata};
 
@@ -262,6 +263,10 @@ pub enum ChunkError {
 	Timeout,
 	#[error("upstream status {0}")]
 	UpstreamStatus(reqwest::StatusCode),
+	#[error("upstream rate limited, retry after {0} seconds")]
+	RateLimitAfter(u64),
+	#[error("media downloads paused during cooldown")]
+	Cooldown,
 	#[error("range not satisfiable ({0:?})")]
 	RangeNotSatisfiable(Option<u64>),
 	#[error("truncated chunk: expected {expected} bytes, got {actual}")]
@@ -277,7 +282,10 @@ impl ChunkError {
 			Self::UpstreamStatus(status) => {
 				status.is_server_error() || *status == reqwest::StatusCode::REQUEST_TIMEOUT
 			}
-			Self::RangeNotSatisfiable(_) | Self::InvalidUpstream(_) => false,
+			Self::RangeNotSatisfiable(_)
+			| Self::InvalidUpstream(_)
+			| Self::RateLimitAfter(_)
+			| Self::Cooldown => false,
 		}
 	}
 }
@@ -340,6 +348,11 @@ async fn fetch_upstream_once_inner(
 			.map_err(|e| ChunkError::Network(e.to_string()))?;
 
 		let status = res.status();
+		if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+			&& let Some(delay) = crate::session::parse_retry_after(res.headers())
+		{
+			return Err(ChunkError::RateLimitAfter(delay.as_secs()));
+		}
 		if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
 			let total = res
 				.headers()
@@ -524,7 +537,8 @@ async fn fetch_upstream_hedged_inner(
 					r = &mut hedge => (r, primary),
 				};
 				match first {
-					Ok(_) | Err(ChunkError::UpstreamStatus(reqwest::StatusCode::TOO_MANY_REQUESTS)) => first,
+					Ok(_) | Err(ChunkError::RateLimitAfter(_))
+					| Err(ChunkError::UpstreamStatus(reqwest::StatusCode::TOO_MANY_REQUESTS)) => first,
 					Err(_) => other.await,
 				}
 			}
@@ -566,6 +580,27 @@ pub async fn resolve_bts_stream(
 	metadata: Option<&TrackMetadata>,
 	config: ChunkFetchConfig,
 ) -> Result<ResolvedBtsStream, ChunkError> {
+	resolve_bts_inner(
+		client,
+		urls,
+		fallback_mime,
+		range,
+		metadata,
+		config,
+		MediaGuard::default(),
+	)
+	.await
+}
+
+pub(super) async fn resolve_bts_inner(
+	client: reqwest::Client,
+	urls: Vec<String>,
+	fallback_mime: Option<String>,
+	range: Option<ByteRangeRequest>,
+	metadata: Option<&TrackMetadata>,
+	config: ChunkFetchConfig,
+	guard: MediaGuard,
+) -> Result<ResolvedBtsStream, ChunkError> {
 	let initial_config = config.for_initial();
 	let (probe_start, probe_end, requested_range) = match range {
 		None => (0, INITIAL_CHUNK_SIZE - 1, None),
@@ -588,15 +623,22 @@ pub async fn resolve_bts_stream(
 			if len == 0 {
 				return Err(ChunkError::RangeNotSatisfiable(None));
 			}
-			let probe =
-				match fetch_upstream_hedged(&client, &urls, Some((0, 0)), initial_config).await {
-					Ok(chunk) => chunk,
-					Err(err @ ChunkError::RangeNotSatisfiable(_)) => return Err(err),
-					Err(err) => {
-						tracing::error!(error = %err, "Failed to probe upstream audio length");
-						return Err(err);
-					}
-				};
+			let probe = match guard
+				.run(fetch_upstream_hedged(
+					&client,
+					&urls,
+					Some((0, 0)),
+					initial_config,
+				))
+				.await
+			{
+				Ok(chunk) => chunk,
+				Err(err @ ChunkError::RangeNotSatisfiable(_)) => return Err(err),
+				Err(err) => {
+					tracing::error!(error = %err, "Failed to probe upstream audio length");
+					return Err(err);
+				}
+			};
 			if !probe.partial {
 				let total_len = probe.bytes.len() as u64;
 				let Some((start, end)) =
@@ -636,13 +678,14 @@ pub async fn resolve_bts_stream(
 		}
 	};
 
-	let first_chunk = match fetch_upstream_hedged(
-		&client,
-		&urls,
-		Some((probe_start, probe_end)),
-		initial_config,
-	)
-	.await
+	let first_chunk = match guard
+		.run(fetch_upstream_hedged(
+			&client,
+			&urls,
+			Some((probe_start, probe_end)),
+			initial_config,
+		))
+		.await
 	{
 		Ok(chunk) => chunk,
 		Err(err @ ChunkError::RangeNotSatisfiable(_)) => return Err(err),
@@ -814,8 +857,15 @@ pub async fn resolve_bts_stream(
 			.map(move |(start, end)| {
 				let client = client.clone();
 				let urls = Arc::clone(&urls);
+				let guard = guard.clone();
 				async move {
-					fetch_upstream_hedged_bytes(&client, &urls, Some((start, end)), config)
+					guard
+						.run(fetch_upstream_hedged_bytes(
+							&client,
+							&urls,
+							Some((start, end)),
+							config,
+						))
 						.await
 						.map(|chunk| chunk.bytes)
 						.inspect_err(|err| {

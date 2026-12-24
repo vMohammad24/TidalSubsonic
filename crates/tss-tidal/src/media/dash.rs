@@ -6,6 +6,7 @@ use futures_util::stream::{self, Stream, StreamExt};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+use super::gate::MediaGuard;
 use super::manifest::FlacRemux;
 use super::remux::remux_mp4_to_flac;
 use super::tagging::mp4::{self, Mp4PrefixLayout};
@@ -69,11 +70,33 @@ pub async fn open_dash_stream_with_concurrency(
 	remux_flac: Option<FlacRemux>,
 	metadata: Option<&TrackMetadata>,
 ) -> Result<MediaByteStream, ChunkError> {
-	let mut stream: MediaByteStream = Box::pin(build_dash_chunk_stream(
+	open_dash_inner(
+		urls,
+		client,
+		concurrency,
+		config,
+		remux_flac,
+		metadata,
+		MediaGuard::default(),
+	)
+	.await
+}
+
+pub(super) async fn open_dash_inner(
+	urls: Vec<String>,
+	client: reqwest::Client,
+	concurrency: usize,
+	config: ChunkFetchConfig,
+	remux_flac: Option<FlacRemux>,
+	metadata: Option<&TrackMetadata>,
+	guard: MediaGuard,
+) -> Result<MediaByteStream, ChunkError> {
+	let mut stream: MediaByteStream = Box::pin(build_dash_inner(
 		urls,
 		client,
 		concurrency.max(1),
 		config,
+		guard,
 	));
 	match remux_flac {
 		Some(remux) => remux_mp4_to_flac(stream, remux, metadata).await,
@@ -251,12 +274,29 @@ pub fn build_dash_chunk_stream(
 	concurrency: usize,
 	config: ChunkFetchConfig,
 ) -> impl Stream<Item = Result<Bytes, ChunkError>> {
+	build_dash_inner(urls, client, concurrency, config, MediaGuard::default())
+}
+
+fn build_dash_inner(
+	urls: Vec<String>,
+	client: reqwest::Client,
+	concurrency: usize,
+	config: ChunkFetchConfig,
+	guard: MediaGuard,
+) -> impl Stream<Item = Result<Bytes, ChunkError>> {
 	stream::iter(urls)
 		.map(move |url| {
 			let client = client.clone();
+			let guard = guard.clone();
 			async move {
 				let segment_urls = [url];
-				fetch_upstream_hedged_bytes(&client, &segment_urls, None, config)
+				guard
+					.run(fetch_upstream_hedged_bytes(
+						&client,
+						&segment_urls,
+						None,
+						config,
+					))
 					.await
 					.map(|res| res.bytes)
 					.inspect_err(|err| {

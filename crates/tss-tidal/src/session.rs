@@ -290,10 +290,31 @@ impl Drop for RequestObservation<'_> {
 	}
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-	let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-	let secs = value.trim().parse::<u64>().ok()?;
-	Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER.as_secs())))
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+	let value = headers
+		.get(reqwest::header::RETRY_AFTER)?
+		.to_str()
+		.ok()?
+		.trim();
+	if value.as_bytes().iter().all(u8::is_ascii_digit) {
+		return value.parse().ok().map(Duration::from_secs);
+	}
+	let deadline = httpdate::parse_http_date(value).ok()?;
+	let now = std::time::SystemTime::now();
+	let wait = deadline.duration_since(now).ok()?;
+	Some(Duration::from_secs(
+		wait.as_secs() + u64::from(wait.subsec_nanos() != 0),
+	))
+}
+
+fn check_rate_limit(response: &reqwest::Response) -> Result<(), TidalError> {
+	if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+		return Err(match parse_retry_after(response.headers()) {
+			Some(delay) => TidalError::RateLimitAfter(delay.as_secs()),
+			None => TidalError::RateLimit,
+		});
+	}
+	Ok(())
 }
 
 fn compute_retry_delay(
@@ -629,6 +650,7 @@ impl Session {
 		.await
 		.map_err(|_| TidalError::Unexpected("Device authorization request timed out".into()))??;
 
+		check_rate_limit(&response)?;
 		if !response.status().is_success() {
 			let error_text = response.text().await.unwrap_or_default();
 			return Err(TidalError::Authentication(error_text));
@@ -797,7 +819,7 @@ impl Session {
 		let outcome = match &result {
 			Ok(_) => "success",
 			Err(TidalError::Authentication(_)) => "authentication_error",
-			Err(TidalError::RateLimit) => "rate_limited",
+			Err(TidalError::RateLimit | TidalError::RateLimitAfter(_)) => "rate_limited",
 			Err(TidalError::ResourceNotFound(_, _)) => "not_found",
 			Err(TidalError::PaymentRequired) => "payment_required",
 			Err(TidalError::ApiError(_, _)) => "api_error",
@@ -860,6 +882,10 @@ impl Session {
 					{
 						retries += 1;
 						let retry_after = parse_retry_after(res.headers());
+						if retry_after.is_some_and(|delay| delay > MAX_RETRY_AFTER) {
+							check_rate_limit(&res)?;
+						}
+						let retry_after = retry_after.map(|delay| delay.min(MAX_RETRY_AFTER));
 						let delay = compute_retry_delay(backoff, retry_after, random_jitter_unit());
 						tracing::warn!(
 							status = status.as_u16(),
@@ -887,9 +913,7 @@ impl Session {
 								"unknown".to_string(),
 							));
 						}
-						if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-							return Err(TidalError::RateLimit);
-						}
+						check_rate_limit(&res)?;
 						if status == reqwest::StatusCode::PAYMENT_REQUIRED {
 							return Err(TidalError::PaymentRequired);
 						}
@@ -1028,6 +1052,7 @@ impl Session {
 			TidalError::Http(err)
 		})?;
 
+		check_rate_limit(&response)?;
 		let status = response.status();
 		let body = tokio::time::timeout(request_timeout, response.bytes())
 			.await
@@ -1063,9 +1088,6 @@ impl Session {
 				status = status.as_u16(),
 				"Transient OAuth token refresh failure; preserving stored session tokens"
 			);
-			if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-				return Err(TidalError::RateLimit);
-			}
 			return Err(TidalError::ApiError(status.as_u16(), text));
 		}
 
@@ -1133,6 +1155,7 @@ impl Session {
 		.await
 		.map_err(|_| TidalError::Unexpected("Device auth poll timed out".into()))??;
 
+		check_rate_limit(&response)?;
 		let status = response.status();
 		let body = response.bytes().await.unwrap_or_default();
 
@@ -1283,6 +1306,7 @@ impl Session {
 
 					let status = response.status();
 					last_status = status.as_u16();
+					check_rate_limit(&response)?;
 					let body = response.text().await.unwrap_or_default();
 
 					if status == reqwest::StatusCode::UNAUTHORIZED
@@ -1577,13 +1601,25 @@ mod tests {
 		assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(0)));
 
 		headers.insert(reqwest::header::RETRY_AFTER, "9999".parse().unwrap());
-		assert_eq!(parse_retry_after(&headers), Some(MAX_RETRY_AFTER));
+		assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(9999)));
 
 		headers.insert(
 			reqwest::header::RETRY_AFTER,
-			"Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
+			"Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
 		);
 		assert_eq!(parse_retry_after(&headers), None);
+
+		let future =
+			httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(90));
+		headers.insert(reqwest::header::RETRY_AFTER, future.parse().unwrap());
+		assert!(matches!(
+			parse_retry_after(&headers).map(|d| d.as_secs()),
+			Some(89..=90)
+		));
+		for invalid in ["-1", "+1", "invalid", "1.5"] {
+			headers.insert(reqwest::header::RETRY_AFTER, invalid.parse().unwrap());
+			assert_eq!(parse_retry_after(&headers), None);
+		}
 
 		let backoff = Duration::from_millis(200);
 		assert_eq!(compute_retry_delay(backoff, None, 0.0), backoff);
@@ -1828,6 +1864,33 @@ mod tests {
 			assert!(opts.token_expiry.is_none());
 			assert!(opts.session_id.is_none());
 		}
+	}
+
+	#[tokio::test]
+	async fn retry_after_survives_disabled_retries_and_oauth_refresh() {
+		let server = MockServer::start(|_| async {
+			MockResponse::json(429, "").with_header("Retry-After", "123")
+		})
+		.await;
+		let session = Session::new(
+			SessionOptions {
+				access_token: Some("token".into()),
+				refresh_token: Some("refresh".into()),
+				credentials: Some(test_credentials()),
+				max_http_retries: Some(0),
+				..Default::default()
+			},
+			None,
+		)
+		.with_test_endpoints(server.base_url.clone(), server.base_url.clone());
+		let result: Result<serde_json::Value, _> = session
+			.request(Method::GET, "/albums/2", None, None, ApiVersion::V1)
+			.await;
+		assert!(matches!(result, Err(TidalError::RateLimitAfter(123))));
+		assert!(matches!(
+			session.refresh_access_token().await,
+			Err(TidalError::RateLimitAfter(123))
+		));
 	}
 
 	#[tokio::test]

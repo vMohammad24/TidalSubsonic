@@ -14,6 +14,9 @@ pub enum TidalError {
 	#[error("API rate limit exceeded")]
 	RateLimit,
 
+	#[error("API rate limit exceeded, retry after {0} seconds")]
+	RateLimitAfter(u64),
+
 	#[error("Payment required to access this content")]
 	PaymentRequired,
 
@@ -36,7 +39,7 @@ impl ResponseError for TidalError {
 		match self {
 			TidalError::Authentication(_) => StatusCode::UNAUTHORIZED,
 			TidalError::ResourceNotFound(_, _) => StatusCode::NOT_FOUND,
-			TidalError::RateLimit => StatusCode::TOO_MANY_REQUESTS,
+			TidalError::RateLimit | TidalError::RateLimitAfter(_) => StatusCode::TOO_MANY_REQUESTS,
 			TidalError::PaymentRequired => StatusCode::PAYMENT_REQUIRED,
 			TidalError::ApiError(code, _) => {
 				StatusCode::from_u16(*code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
@@ -51,7 +54,11 @@ impl ResponseError for TidalError {
 			error: String,
 		}
 
-		HttpResponse::build(self.status_code()).json(ErrorBody {
+		let mut response = HttpResponse::build(self.status_code());
+		if let Self::RateLimitAfter(seconds) = self {
+			response.insert_header((actix_web::http::header::RETRY_AFTER, seconds.to_string()));
+		}
+		response.json(ErrorBody {
 			error: self.to_string(),
 		})
 	}
@@ -75,6 +82,9 @@ mod tests {
 			TidalError::RateLimit.status_code(),
 			StatusCode::TOO_MANY_REQUESTS
 		);
+		let response = TidalError::RateLimitAfter(73).error_response();
+		assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+		assert_eq!(response.headers().get("retry-after").unwrap(), "73");
 		assert_eq!(
 			TidalError::PaymentRequired.status_code(),
 			StatusCode::PAYMENT_REQUIRED

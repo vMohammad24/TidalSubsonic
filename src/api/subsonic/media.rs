@@ -350,8 +350,13 @@ fn chunk_error_to_actix(err: ChunkError) -> actix_web::Error {
 	}
 }
 
-fn bts_error_to_response(err: ChunkError) -> HttpResponse {
+fn media_error_to_response(err: ChunkError) -> HttpResponse {
 	match err {
+		ChunkError::RateLimitAfter(seconds) => HttpResponse::TooManyRequests()
+			.insert_header((header::RETRY_AFTER, seconds.to_string()))
+			.finish(),
+		ChunkError::UpstreamStatus(reqwest::StatusCode::TOO_MANY_REQUESTS)
+		| ChunkError::Cooldown => HttpResponse::TooManyRequests().finish(),
 		ChunkError::RangeNotSatisfiable(total) => {
 			let mut resp = HttpResponse::RangeNotSatisfiable();
 			if let Some(total) = total {
@@ -428,9 +433,10 @@ async fn build_media_response(
 			{
 				Ok(resolved) => resolved,
 				Err(err) => {
-					let err_resp = bts_error_to_response(err);
+					let err_resp = media_error_to_response(err);
 					if let Some((metrics, _)) = options.metrics
-						&& err_resp.status().is_server_error()
+						&& (err_resp.status().is_server_error()
+							|| err_resp.status() == actix_web::http::StatusCode::TOO_MANY_REQUESTS)
 					{
 						metrics.record_playback_outcome("upstream_error");
 					}
@@ -491,7 +497,7 @@ async fn build_media_response(
 						if let Some((metrics, _)) = options.metrics {
 							metrics.record_playback_outcome("upstream_error");
 						}
-						return HttpResponse::BadGateway().finish();
+						return media_error_to_response(err);
 					}
 				};
 			let body_stream = if let Some((metrics, started_at)) = options.metrics {
@@ -1197,6 +1203,16 @@ mod tests {
 	use crate::tidal::media::{INITIAL_CHUNK_SIZE, STREAM_CHUNK_SIZE, resolve_byte_range};
 	use actix_web::test;
 	use std::time::Duration;
+
+	#[::core::prelude::v1::test]
+	fn media_throttling_preserves_retry_after() {
+		let response = media_error_to_response(ChunkError::RateLimitAfter(93));
+		assert_eq!(
+			response.status(),
+			actix_web::http::StatusCode::TOO_MANY_REQUESTS
+		);
+		assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "93");
+	}
 
 	#[::core::prelude::v1::test]
 	fn test_parse_range_header() {

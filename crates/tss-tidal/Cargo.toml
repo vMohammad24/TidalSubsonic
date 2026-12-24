@@ -14,6 +14,7 @@ base64 = "0.23"
 bytes = { version = "1", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = { version = "0.3.32", optional = true }
+httpdate = "1"
 moka = { version = "0.12", default-features = false, features = ["future", "sync"] }
 mp4ameta = { version = "0.13", optional = true }
 quick-xml = { version = "0.41", optional = true }

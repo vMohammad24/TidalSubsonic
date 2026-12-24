@@ -1,5 +1,7 @@
 pub mod cover;
 pub mod dash;
+mod gate;
+pub use gate::MediaGate;
 pub mod manifest;
 pub mod remux;
 pub mod tagging;
@@ -71,10 +73,38 @@ pub async fn open_manifest_stream(
 	metadata: Option<&TrackMetadata>,
 	config: ChunkFetchConfig,
 ) -> Result<OpenedStream, ChunkError> {
+	open_manifest_inner(
+		client,
+		manifest,
+		metadata,
+		config,
+		gate::MediaGuard::default(),
+	)
+	.await
+}
+
+pub async fn open_manifest_stream_with_gate(
+	client: reqwest::Client,
+	manifest: ParsedManifest,
+	metadata: Option<&TrackMetadata>,
+	config: ChunkFetchConfig,
+	gate: &MediaGate,
+) -> Result<OpenedStream, ChunkError> {
+	open_manifest_inner(client, manifest, metadata, config, gate.guard()).await
+}
+
+async fn open_manifest_inner(
+	client: reqwest::Client,
+	manifest: ParsedManifest,
+	metadata: Option<&TrackMetadata>,
+	config: ChunkFetchConfig,
+	guard: gate::MediaGuard,
+) -> Result<OpenedStream, ChunkError> {
 	match manifest {
 		ParsedManifest::Bts { urls, mime_type } => {
 			let resolved =
-				resolve_bts_stream(client, urls, mime_type, None, metadata, config).await?;
+				upstream::resolve_bts_inner(client, urls, mime_type, None, metadata, config, guard)
+					.await?;
 			Ok(OpenedStream {
 				content_type: resolved.content_type,
 				content_length: Some(resolved.content_length),
@@ -86,7 +116,16 @@ pub async fn open_manifest_stream(
 			mime_type,
 			remux_flac,
 		} => {
-			let stream = open_dash_stream(urls, client, config, remux_flac, metadata).await?;
+			let stream = dash::open_dash_inner(
+				urls,
+				client,
+				default_dash_concurrency(),
+				config,
+				remux_flac,
+				metadata,
+				guard,
+			)
+			.await?;
 			Ok(OpenedStream {
 				content_type: mime_type,
 				content_length: None,
