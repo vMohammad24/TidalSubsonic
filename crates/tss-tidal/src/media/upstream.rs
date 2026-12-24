@@ -275,9 +275,7 @@ impl ChunkError {
 		match self {
 			Self::Network(_) | Self::Timeout | Self::Truncated { .. } => true,
 			Self::UpstreamStatus(status) => {
-				status.is_server_error()
-					|| *status == reqwest::StatusCode::TOO_MANY_REQUESTS
-					|| *status == reqwest::StatusCode::REQUEST_TIMEOUT
+				status.is_server_error() || *status == reqwest::StatusCode::REQUEST_TIMEOUT
 			}
 			Self::RangeNotSatisfiable(_) | Self::InvalidUpstream(_) => false,
 		}
@@ -521,13 +519,13 @@ async fn fetch_upstream_hedged_inner(
 					capture_content_type,
 				);
 				tokio::pin!(hedge);
-				tokio::select! {
-					r = &mut primary => {
-						if r.is_ok() { r } else { hedge.await }
-					}
-					r = &mut hedge => {
-						if r.is_ok() { r } else { primary.await }
-					}
+				let (first, other) = tokio::select! {
+					r = &mut primary => (r, hedge),
+					r = &mut hedge => (r, primary),
+				};
+				match first {
+					Ok(_) | Err(ChunkError::UpstreamStatus(reqwest::StatusCode::TOO_MANY_REQUESTS)) => first,
+					Err(_) => other.await,
 				}
 			}
 		};
@@ -1159,6 +1157,80 @@ mod tests {
 		assert_eq!(ranked[1].ip(), unreachable.ip());
 
 		let _ = accept_task.await;
+	}
+
+	#[tokio::test]
+	async fn media_rate_limit_is_returned_on_first_attempt() {
+		use crate::session::test_http::{MockResponse, MockServer};
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		let hits = Arc::new(AtomicUsize::new(0));
+		let count = Arc::clone(&hits);
+		let server = MockServer::start(move |_| {
+			count.fetch_add(1, Ordering::SeqCst);
+			async { MockResponse::json(429, "") }
+		})
+		.await;
+		let client = reqwest::Client::builder().no_proxy().build().unwrap();
+		let urls = [server.base_url.clone()];
+		let config = ChunkFetchConfig {
+			retry_base_delay: Duration::ZERO,
+			..ChunkFetchConfig::DEFAULT
+		};
+		for (index, range) in [Some((0, 511)), Some((512, 1023)), None]
+			.into_iter()
+			.enumerate()
+		{
+			let result = fetch_upstream_hedged(&client, &urls, range, config).await;
+			assert!(matches!(
+				result,
+				Err(ChunkError::UpstreamStatus(
+					reqwest::StatusCode::TOO_MANY_REQUESTS
+				))
+			));
+			assert_eq!(hits.load(Ordering::SeqCst), index + 1);
+		}
+		assert!(
+			ChunkError::UpstreamStatus(reqwest::StatusCode::SERVICE_UNAVAILABLE).is_retryable()
+		);
+		assert!(ChunkError::UpstreamStatus(reqwest::StatusCode::REQUEST_TIMEOUT).is_retryable());
+	}
+
+	#[tokio::test]
+	async fn either_rate_limited_response_stops_a_hedged_fetch() {
+		use crate::session::test_http::{MockResponse, MockServer};
+		let client = reqwest::Client::builder().no_proxy().build().unwrap();
+		for limited in ["primary", "hedge"] {
+			let barrier = Arc::new(tokio::sync::Barrier::new(2));
+			let server = MockServer::start(move |req| {
+				let barrier = Arc::clone(&barrier);
+				async move {
+					barrier.wait().await;
+					if req.path.ends_with(limited) {
+						MockResponse::json(429, "")
+					} else {
+						std::future::pending().await
+					}
+				}
+			})
+			.await;
+			let urls = ["primary", "hedge"].map(|name| format!("{}/{name}", server.base_url));
+			let config = ChunkFetchConfig {
+				hedge_delay: Duration::from_millis(10),
+				..ChunkFetchConfig::DEFAULT
+			};
+			let result = tokio::time::timeout(
+				Duration::from_secs(2),
+				fetch_upstream_hedged_bytes(&client, &urls, None, config),
+			)
+			.await;
+			assert!(matches!(
+				result,
+				Ok(Err(ChunkError::UpstreamStatus(
+					reqwest::StatusCode::TOO_MANY_REQUESTS
+				)))
+			));
+		}
 	}
 
 	#[tokio::test]
