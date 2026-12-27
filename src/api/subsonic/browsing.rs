@@ -1316,12 +1316,26 @@ async fn history_album_ids(
 	if history.iter().all(|row| row.track_id.is_none()) {
 		return history.into_iter().filter_map(|row| row.album_id).collect();
 	}
+	let check_credits = ctx.visibility.filters_artists();
 	let plays = crate::util::fetch_concurrently(history, 25, |row| async move {
-		let album_id = if let Some(track_id) = row.track_id {
-			let track = super::interaction::visible_track(ctx, &track_id).await?;
-			track.album.id
-		} else {
-			row.album_id?
+		let album_id = match (row.album_id, row.track_id) {
+			(Some(album), Some(track)) if album > 0 && !check_credits => {
+				let id = track.parse::<i64>().ok()?;
+				if id <= 0
+					|| !ctx.visibility.allows_track_id(id)
+					|| !ctx.visibility.allows_album_id(album)
+				{
+					return None;
+				}
+				album
+			}
+			(_, Some(track)) => {
+				super::interaction::visible_track(ctx, &track)
+					.await?
+					.album
+					.id
+			}
+			(album, None) => album?,
 		};
 		Some((album_id, row.play_count, row.played_at))
 	})
@@ -1436,7 +1450,7 @@ where
 	F: Fn(T) -> Fut,
 	Fut: std::future::Future<Output = Option<R>>,
 {
-	if size == 0 || items.is_empty() {
+	if size == 0 || offset >= items.len() {
 		return Vec::new();
 	}
 	if !filtered {
@@ -1444,16 +1458,20 @@ where
 		return crate::util::fetch_concurrently_iter(ids, concurrency, fetch).await;
 	}
 
-	let batch_size = concurrency.max(1);
-	let mut collected = Vec::with_capacity(size.min(items.len()));
-	let mut iter = items.into_iter();
+	let mut collected = Vec::with_capacity(size.min(items.len() - offset));
+	let mut iter = items.into_iter().map(fetch);
+	let mut pending = stream::FuturesOrdered::new();
 	let mut remaining = offset;
-	while collected.len() < size && iter.len() > 0 {
-		let batch = iter.by_ref().take(batch_size);
-		let fetched = crate::util::fetch_concurrently_iter(batch, batch_size, &fetch).await;
-		let skip = remaining.min(fetched.len());
-		remaining -= skip;
-		collected.extend(fetched.into_iter().skip(skip).take(size - collected.len()));
+	while collected.len() < size {
+		let needed = remaining.saturating_add(size - collected.len());
+		let window = concurrency.max(1).min(needed);
+		pending.extend(iter.by_ref().take(window.saturating_sub(pending.len())));
+		match pending.next().await {
+			Some(Some(item)) if remaining == 0 => collected.push(item),
+			Some(Some(_)) => remaining -= 1,
+			Some(None) => continue,
+			None => break,
+		}
 	}
 
 	collected
@@ -1466,14 +1484,16 @@ async fn fetch_paginated_visible_albums(
 	offset: usize,
 	size: usize,
 ) -> Vec<Album> {
-	let filtered = !subsonic_ctx.visibility.is_empty();
 	let albums = fetch_paginated_items_with(
 		album_ids,
 		offset,
 		size,
-		filtered,
+		subsonic_ctx.visibility.filters_albums(),
 		25,
 		|album_id| async move {
+			if !subsonic_ctx.visibility.allows_album_id(album_id) {
+				return None;
+			}
 			let album = api.get_album_arc(album_id).await.ok()?;
 			subsonic_ctx
 				.visibility
@@ -1650,7 +1670,7 @@ pub async fn get_album_list(
 			match map_genre_page(
 				offset,
 				size,
-				!subsonic_ctx.visibility.is_empty(),
+				subsonic_ctx.visibility.filters_albums(),
 				|limit, offset| api.get_genre_albums_arc(path, limit, offset),
 				|album| subsonic_ctx.visibility.allows_album(album),
 				|albums| {
@@ -1682,7 +1702,7 @@ pub async fn get_album_list(
 				Ok(ids) => ids,
 				Err(error) => return super::interaction::database_error(error).customize(),
 			};
-			if subsonic_ctx.visibility.is_empty() {
+			if !subsonic_ctx.visibility.filters_albums() {
 				total_count = Some(ids.len());
 			}
 			if size > 0 {
@@ -1714,7 +1734,7 @@ pub async fn get_album_list(
 						parsed_album_ids.push(id);
 					}
 				}
-				if ctx_ref.visibility.is_empty() {
+				if !ctx_ref.visibility.filters_albums() {
 					total_count = Some(parsed_album_ids.len());
 				}
 				subsonic_albums = fetch_paginated_visible_albums(
@@ -1729,7 +1749,7 @@ pub async fn get_album_list(
 				match visible_page(
 					offset,
 					size,
-					!ctx_ref.visibility.is_empty(),
+					ctx_ref.visibility.filters_albums(),
 					|limit, offset| api.get_favorite_albums(user_id, limit, offset),
 					|fav| ctx_ref.visibility.allows_album(&fav.item),
 				)
@@ -2649,6 +2669,70 @@ mod tests {
 		assert_eq!(desc_ids, vec![2, 5]);
 	}
 
+	#[tokio::test]
+	async fn history_checks_stored_ids_locally_and_resolves_missing_albums() {
+		let ctx = context_with_visibility(VisibilityPolicy::new([], [815], [914163]));
+		let row = |id: &str, album_id, play_count| crate::db::library::AlbumHistory {
+			album_id,
+			track_id: Some(id.to_owned()),
+			play_count,
+			played_at: chrono::Utc::now(),
+		};
+		TRACK_CACHE.insert(
+			914164,
+			Arc::new(Track {
+				id: 914164,
+				album: TidalAlbum {
+					id: 816,
+					..Default::default()
+				},
+				..Default::default()
+			}),
+		);
+		let rows = vec![
+			row("914161", Some(814), 4),
+			row("914162", Some(815), 10),
+			row("914163", Some(814), 10),
+			row("914164", None, 3),
+			row("914164", Some(0), 2),
+			row("invalid", Some(817), 20),
+			row("-1", Some(818), 20),
+			row("0", Some(819), 20),
+		];
+		let albums = history_album_ids(&ctx, rows, true).await;
+		TRACK_CACHE.invalidate(&914164);
+		assert_eq!(albums, [816, 814]);
+	}
+
+	#[tokio::test]
+	async fn history_checks_guest_artists_even_with_stored_album_ids() {
+		let ctx = context_with_visibility(VisibilityPolicy::new([940], [], []));
+		TRACK_CACHE.insert(
+			914165,
+			Arc::new(Track {
+				id: 914165,
+				artists: vec![TidalArtist {
+					id: 940,
+					..Default::default()
+				}],
+				album: TidalAlbum {
+					id: 820,
+					..Default::default()
+				},
+				..Default::default()
+			}),
+		);
+		let row = crate::db::library::AlbumHistory {
+			album_id: Some(820),
+			track_id: Some("914165".into()),
+			play_count: 2,
+			played_at: chrono::Utc::now(),
+		};
+		let albums = history_album_ids(&ctx, vec![row], false).await;
+		TRACK_CACHE.invalidate(&914165);
+		assert!(albums.is_empty());
+	}
+
 	#[test]
 	fn history_combines_legacy_plays_and_ranks_albums_by_frequency_or_recency() {
 		let now = chrono::Utc::now();
@@ -2838,6 +2922,30 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn filtered_album_pages_fetch_only_enough_ids_to_fill_the_page() {
+		let calls = std::cell::Cell::new(0);
+		let fetch = |id| {
+			calls.set(calls.get() + 1);
+			async move {
+				if id == 1 {
+					tokio::task::yield_now().await;
+				}
+				(id != 2).then_some(id)
+			}
+		};
+		let ids = || (1..=100).collect();
+		let page = fetch_paginated_items_with(ids(), 0, 1, true, 25, fetch).await;
+		assert_eq!(page, [1]);
+		assert_eq!(calls.replace(0), 1);
+		let page = fetch_paginated_items_with(ids(), 0, 3, true, 25, fetch).await;
+		assert_eq!(page, [1, 3, 4]);
+		assert_eq!(calls.replace(0), 4);
+		let page = fetch_paginated_items_with(ids(), 100, 1, true, 25, fetch).await;
+		assert!(page.is_empty());
+		assert_eq!(calls.get(), 0);
+	}
+
+	#[tokio::test]
 	async fn test_fetch_paginated_items_stops_early_after_page_filled() {
 		let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 		let calls_ref = calls.clone();
@@ -2853,7 +2961,7 @@ mod tests {
 		.await;
 
 		assert_eq!(page, vec![5, 7, 9]);
-		assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 12);
+		assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 9);
 	}
 
 	#[test]

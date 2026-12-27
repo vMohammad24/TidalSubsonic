@@ -31,9 +31,6 @@ struct VisibilityPolicyInner {
 	blocked_tracks: HashSet<i64>,
 }
 
-/// Content visibility policy backed by an optional `Arc` so cloning into
-/// `SubsonicContext` on every request is zero-allocation when empty and
-/// a single atomic refcount bump when non-empty.
 #[derive(Clone, Debug, Default)]
 pub struct VisibilityPolicy {
 	inner: Option<Arc<VisibilityPolicyInner>>,
@@ -65,6 +62,24 @@ impl VisibilityPolicy {
 	#[inline]
 	pub fn is_empty(&self) -> bool {
 		self.inner.is_none()
+	}
+
+	pub(super) fn filters_artists(&self) -> bool {
+		self.inner
+			.as_ref()
+			.is_some_and(|p| !p.blocked_artists.is_empty())
+	}
+
+	pub(super) fn filters_albums(&self) -> bool {
+		self.inner
+			.as_ref()
+			.is_some_and(|p| !p.blocked_artists.is_empty() || !p.blocked_albums.is_empty())
+	}
+
+	pub(super) fn allows_album_id(&self, id: i64) -> bool {
+		self.inner
+			.as_ref()
+			.is_none_or(|p| !p.blocked_albums.contains(&id))
 	}
 
 	pub fn insert(
@@ -195,6 +210,22 @@ mod tests {
 		};
 		assert!(policy.allows_artist(&artist));
 		assert!(!policy.allows_track(&track(10, 20, &[1])));
+	}
+
+	#[test]
+	fn album_paging_depends_on_album_and_artist_blocks_only() {
+		let tracks = VisibilityPolicy::new([], [], [10]);
+		assert!(!tracks.filters_albums());
+		assert!(!tracks.filters_artists());
+		assert!(tracks.allows_album_id(10));
+		let albums = VisibilityPolicy::new([], [20], []);
+		assert!(albums.filters_albums());
+		assert!(!albums.filters_artists());
+		assert!(!albums.allows_album_id(20));
+		let artists = VisibilityPolicy::new([30], [], []);
+		assert!(artists.filters_albums());
+		assert!(artists.filters_artists());
+		assert!(artists.allows_album_id(30));
 	}
 
 	#[test]
