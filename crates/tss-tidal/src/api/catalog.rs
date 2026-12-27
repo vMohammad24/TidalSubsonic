@@ -25,6 +25,7 @@ pub struct Credit {
 
 #[derive(Debug, Default)]
 pub struct Metadata {
+	pub track_ids: Vec<i64>,
 	pub genres: Vec<Arc<str>>,
 	pub providers: Vec<Arc<str>>,
 	pub roles: Vec<Arc<str>>,
@@ -195,6 +196,16 @@ impl Resource {
 			}
 		}
 		if self.kind == ResourceType::Albums && !rel.items.data.is_empty() {
+			result.track_ids.reserve(rel.items.data.len());
+			for item in &rel.items.data {
+				if item.kind == ResourceType::Tracks
+					&& !item.id.starts_with('+')
+					&& let Ok(id) = item.id.parse::<i64>()
+					&& id > 0
+				{
+					result.track_ids.push(id);
+				}
+			}
 			let derive_genres = result.genres.is_empty();
 			let derive_moods = result.moods.is_empty();
 			let mut counts = HashMap::<&str, usize>::new();
@@ -465,6 +476,35 @@ mod tests {
 		assert_eq!(song.version.as_deref(), Some("Live"));
 		let empty = &items[1].1;
 		assert!(empty.bpm.is_none() && empty.isrc.is_none() && empty.version.is_none());
+		Ok(())
+	}
+
+	#[test]
+	fn album_track_hints_preserve_order_and_duplicates_without_included_resources()
+	-> Result<(), serde_json::Error> {
+		let doc: Document = serde_json::from_value(json!({
+			"data": [
+				{"id":"7","type":"albums","relationships":{"items":{"data":[
+					{"type":"tracks","id":"42"},
+					{"type":"videos","id":"12"},
+					{"type":"tracks","id":"bad"},
+					{"type":"tracks","id":"0"},
+					{"type":"tracks","id":"-9"},
+					{"type":"tracks","id":"+9"},
+					{"type":"tracks","id":"9223372036854775808"},
+					{"type":"tracks","id":"5"},
+					{"type":"tracks","id":"42"}
+				]}}},
+				{"id":"8","type":"tracks","relationships":{
+					"items":{"data":[{"type":"tracks","id":"1"}]}
+				}},
+				{"id":"9","type":"albums"}
+			]
+		}))?;
+		let items = doc.into_metadata();
+		assert_eq!(items[0].1.track_ids, [42, 5, 42]);
+		assert!(items[1].1.track_ids.is_empty());
+		assert!(items[2].1.track_ids.is_empty());
 		Ok(())
 	}
 
