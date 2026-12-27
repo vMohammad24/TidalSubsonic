@@ -1791,6 +1791,7 @@ async fn album_list_response(
 	ctx: &SubsonicContext,
 ) -> actix_web::CustomizeResponder<SubsonicResponder> {
 	let mut resp = SubsonicResponseWrapper::ok();
+	super::enrichment::remember_albums(ctx, &album);
 	let album_list = Some(AlbumList { album });
 	if path.contains("getAlbumList2") {
 		resp.response.album_list2 = album_list;
@@ -1867,23 +1868,27 @@ pub async fn get_album(query: QsQuery<IdQuery>, ctx: web::ReqData<SubsonicContex
 
 pub async fn get_artist(
 	query: QsQuery<IdQuery>,
-	_manager: web::Data<TidalClientManager>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 ) -> ApiResult {
 	ApiResult::from_result(
 		async move {
 			let api = &subsonic_ctx.tidal_api;
 
-			let artist_id = query
-				.id
-				.parse::<i64>()
-				.map_err(|_| AppError::BadRequest("Invalid artist ID".into()))?;
-
-			let tidal_artist = api.get_artist_arc(artist_id).await?;
-			if !subsonic_ctx.visibility.allows_artist(&tidal_artist) {
-				return Err(AppError::NotFound("Artist not found".into()));
-			}
-			let albums = discography::artist_albums(&subsonic_ctx, &tidal_artist).await;
+			let Ok(artist_id @ 1..) = query.id.parse::<i64>() else {
+				return Err(AppError::BadRequest("Invalid artist ID".into()));
+			};
+			let releases = discography::releases(&subsonic_ctx, artist_id);
+			let (tidal_artist, releases) = if subsonic_ctx.visibility.is_empty() {
+				tokio::try_join!(api.get_artist_arc(artist_id), async { Ok(releases.await) })?
+			} else {
+				let artist = api.get_artist_arc(artist_id).await?;
+				if !subsonic_ctx.visibility.allows_artist(&artist) {
+					return Err(AppError::NotFound("Artist not found".into()));
+				}
+				(artist, releases.await)
+			};
+			let albums = discography::map_releases(&subsonic_ctx, &tidal_artist, &releases);
+			super::enrichment::remember_albums(&subsonic_ctx, &albums);
 
 			let starred_lookup = subsonic_ctx.starred_lookup();
 			let starred = starred_lookup.read();
@@ -2030,7 +2035,8 @@ pub async fn get_music_directory(
 					"Directory not found",
 				));
 			}
-			let albums = discography::artist_albums(&subsonic_ctx, &tidal_artist).await;
+			let releases = discography::releases(&subsonic_ctx, tidal_artist.id).await;
+			let albums = discography::map_releases(&subsonic_ctx, &tidal_artist, &releases);
 			let children: Vec<_> = albums
 				.into_iter()
 				.map(|album| Child::from_album(album, &folder_id))

@@ -12,6 +12,15 @@ struct Page {
 	sealed: bool,
 }
 
+impl Page {
+	fn seal(&mut self) {
+		if !self.sealed {
+			Arc::make_mut(&mut self.ids).sort_unstable();
+			self.sealed = true;
+		}
+	}
+}
+
 #[derive(Default)]
 pub(super) struct Queue(Mutex<Vec<Page>>);
 
@@ -30,6 +39,11 @@ impl Queue {
 	pub(super) fn subscribe(&self, ids: &[i64]) -> Vec<Ticket> {
 		let mut pages = self.0.lock().unwrap_or_else(|e| e.into_inner());
 		pages.retain(|p| Arc::strong_count(&p.done) > 1);
+		if let Some(page) = pages.last_mut()
+			&& page.ids.len() + ids.len() > BATCH_SIZE
+		{
+			page.seal();
+		}
 		let mut tickets = Vec::with_capacity(1);
 		for &id in ids {
 			let page = if let Some(current) = pages.iter().find(|page| page.ids.contains(&id)) {
@@ -62,10 +76,7 @@ impl Queue {
 	pub(super) fn seal(&self, ticket: &Ticket) -> Option<Arc<Vec<i64>>> {
 		let mut pages = self.0.lock().unwrap_or_else(|e| e.into_inner());
 		let page = pages.iter_mut().find(|p| Arc::ptr_eq(ticket, &p.done))?;
-		if !page.sealed {
-			Arc::make_mut(&mut page.ids).sort_unstable();
-			page.sealed = true;
-		}
+		page.seal();
 		Some(Arc::clone(&page.ids))
 	}
 }
@@ -102,6 +113,19 @@ mod tests {
 		drop(pages);
 		let fresh = queue.subscribe(&[1]);
 		assert_eq!(queue.seal(&fresh[0]).expect("new page").as_slice(), [1]);
+	}
+
+	#[test]
+	fn a_request_that_fits_one_page_waits_on_one_ticket() {
+		let queue = Queue::default();
+		let a = queue.subscribe(&[5, 4, 3, 2, 1]);
+		let b = queue.subscribe(&(10..28).collect::<Vec<_>>());
+		assert_eq!(
+			queue.seal(&a[0]).expect("small page").as_slice(),
+			[1, 2, 3, 4, 5]
+		);
+		assert_eq!(b.len(), 1);
+		assert_eq!(queue.seal(&b[0]).expect("large page").len(), 18);
 	}
 
 	#[test]

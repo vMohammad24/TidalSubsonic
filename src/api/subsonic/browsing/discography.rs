@@ -155,24 +155,23 @@ async fn cached_discography(
 		.unwrap_or_else(|partial| Arc::clone(&partial.0))
 }
 
-pub(super) async fn artist_albums(ctx: &SubsonicContext, artist: &TidalArtist) -> Vec<Album> {
+pub(super) async fn releases(ctx: &SubsonicContext, artist: i64) -> Discography {
 	let api = &ctx.tidal_api;
 	let key = DiscographyKey {
 		account: api.user_id().unwrap_or_default(),
 		country: api.catalog_country(),
-		artist: artist.id,
+		artist,
 	};
-	let releases = cached_discography(key, async {
+	cached_discography(key, async {
 		tokio::join!(
-			fetch_release_pages(|limit, offset| api.get_artist_albums(artist.id, limit, offset)),
-			fetch_release_pages(|limit, offset| api.get_artist_singles(artist.id, limit, offset)),
+			fetch_release_pages(|limit, offset| api.get_artist_albums(artist, limit, offset)),
+			fetch_release_pages(|limit, offset| api.get_artist_singles(artist, limit, offset)),
 		)
 	})
-	.await;
-	map_releases(ctx, artist, &releases)
+	.await
 }
 
-fn map_releases(
+pub(super) fn map_releases(
 	ctx: &SubsonicContext,
 	artist: &TidalArtist,
 	releases: &[Arc<TidalAlbum>],

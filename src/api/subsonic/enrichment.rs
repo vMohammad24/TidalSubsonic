@@ -1,5 +1,6 @@
 mod catalog;
 mod fields;
+mod read_ahead;
 mod visit;
 
 use super::mapping::apply_cached_playback;
@@ -10,11 +11,13 @@ use super::models::{
 use crate::db::library::{ItemKind, ItemState};
 use crate::tidal::api::TidalApi;
 use fields::Fields;
+pub(super) use read_ahead::remember_albums;
 use std::collections::HashMap;
 use visit::Visit;
 
 pub(super) async fn prime_album(ctx: &SubsonicContext, album_id: i64) {
 	if ctx.db.is_some() && ctx.visibility.is_empty() {
+		read_ahead::observe(ctx, album_id);
 		catalog::prime_album(&ctx.tidal_api, album_id).await;
 	}
 }

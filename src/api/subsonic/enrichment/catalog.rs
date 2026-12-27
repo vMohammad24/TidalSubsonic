@@ -107,7 +107,7 @@ async fn fetch(api: &TidalApi, scope: &Scope, page: &[i64]) {
 
 pub(super) async fn prime_album(api: &TidalApi, album_id: i64) {
 	let Some(account) = api.user_id() else { return };
-	let mut scope = Scope {
+	let scope = Scope {
 		account,
 		country: api.catalog_country(),
 		kind: ItemKind::Album,
@@ -124,14 +124,19 @@ pub(super) async fn prime_album(api: &TidalApi, album_id: i64) {
 			album
 		}
 	};
-	scope.kind = ItemKind::Song;
+	prime_songs(api, album.track_ids().iter().copied()).await;
+}
+
+pub(super) async fn prime_songs(api: &TidalApi, ids: impl Iterator<Item = i64>) {
+	let Some(account) = api.user_id() else { return };
+	let scope = Scope {
+		account,
+		country: api.catalog_country(),
+		kind: ItemKind::Song,
+	};
 	let mut key = (scope.clone(), 0);
 	let mut missing = Vec::new();
-	for &id in album
-		.track_ids()
-		.iter()
-		.take(MAX_BATCHES_PER_KIND * BATCH_SIZE)
-	{
+	for id in ids.take(MAX_BATCHES_PER_KIND * BATCH_SIZE) {
 		key.1 = id;
 		if !CATALOG.contains_key(&key) && !ABSENT.contains_key(&key) {
 			missing.push(id);
@@ -142,9 +147,9 @@ pub(super) async fn prime_album(api: &TidalApi, album_id: i64) {
 	}
 	missing.sort_unstable();
 	missing.dedup();
-	for page in missing.chunks(BATCH_SIZE).take(MAX_BATCHES_PER_KIND) {
-		request(api, &scope, page).await;
-	}
+	stream::iter(missing.chunks(BATCH_SIZE))
+		.for_each_concurrent(2, |page| request(api, &scope, page))
+		.await;
 }
 
 pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Fields> {
