@@ -37,6 +37,7 @@ const EXTENSIONS: &[OpenSubsonicExtension] = &[
 	extension("formPost"),
 	extension("indexBasedQueue"),
 	extension("topSongsByArtistId"),
+	extension("playbackReport"),
 ];
 
 pub async fn get_open_subsonic_extensions() -> impl Responder {
@@ -123,7 +124,8 @@ mod tests {
 				{ "name": "songLyrics", "versions": [1] },
 				{ "name": "formPost", "versions": [1] },
 				{ "name": "indexBasedQueue", "versions": [1] },
-				{ "name": "topSongsByArtistId", "versions": [1] }
+				{ "name": "topSongsByArtistId", "versions": [1] },
+				{ "name": "playbackReport", "versions": [1] }
 			])
 		);
 	}

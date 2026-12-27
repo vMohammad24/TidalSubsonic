@@ -224,13 +224,38 @@ pub async fn scrobble(
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
+	process_scrobbles(parse_scrobble_query(query.0), subsonic_ctx, db, None).await
+}
+
+pub(super) async fn submit_playback(
+	ctx: web::ReqData<SubsonicContext>,
+	db: web::Data<DbManager>,
+	track: Arc<Track>,
+) -> SubsonicResponder {
+	let params = ParsedScrobbleParams {
+		ids: vec![track.id.to_string()],
+		times: vec![Some(chrono::Utc::now().timestamp())],
+		submission: true,
+		client: String::new(),
+		position: 0,
+	};
+	process_scrobbles(params, ctx, db, Some(track)).await
+}
+
+async fn process_scrobbles(
+	params: ParsedScrobbleParams,
+	subsonic_ctx: web::ReqData<SubsonicContext>,
+	db: web::Data<DbManager>,
+	mut reported_track: Option<Arc<Track>>,
+) -> SubsonicResponder {
+	let from_report = reported_track.is_some();
 	let ParsedScrobbleParams {
 		ids,
 		times,
 		submission,
 		client,
 		position,
-	} = parse_scrobble_query(query.0);
+	} = params;
 	let received = Instant::now();
 
 	if ids.is_empty() {
@@ -265,13 +290,7 @@ pub async fn scrobble(
 
 	if !submission {
 		if let Some(track) = visible_track(&subsonic_ctx, &ids[0]).await {
-			now_playing::start(
-				&subsonic_ctx,
-				Arc::clone(&track),
-				client,
-				position,
-				received,
-			);
+			now_playing::start(&subsonic_ctx, &track, client, position, received);
 			let played_at = times
 				.first()
 				.copied()
@@ -340,7 +359,11 @@ pub async fn scrobble(
 		};
 
 		for (i, id_str) in ids.iter().take(max_items).enumerate() {
-			if let Some(track) = visible_track(&subsonic_ctx, id_str).await {
+			let track = match reported_track.take() {
+				Some(track) => Some(track),
+				None => visible_track(&subsonic_ctx, id_str).await,
+			};
+			if let Some(track) = track {
 				let now = chrono::Utc::now();
 				let timestamp = times
 					.get(i)
@@ -424,7 +447,9 @@ pub async fn scrobble(
 			{
 				return database_error(error);
 			}
-			now_playing::finish(&subsonic_ctx, &client, &db_entries, received);
+			if !from_report {
+				now_playing::finish(&subsonic_ctx, &client, &db_entries, received);
+			}
 		}
 
 		if !event_batch.is_empty() {
@@ -729,21 +754,18 @@ mod tests {
 		);
 		assert!(parsed.submission);
 
-		// Interleaved id/time pairs preserve exact order
 		let interleaved = "id=10&time=1000&id=20&time=2000&id=30&time=3000";
 		let parsed = parse_scrobble_query(serde_qs::from_str(interleaved).unwrap());
 		assert_eq!(parsed.ids, vec!["10", "20", "30"]);
 		assert_eq!(parsed.times, vec![Some(1000), Some(2000), Some(3000)]);
 		assert!(parsed.submission);
 
-		// Single now-playing submission=false
 		let now_playing = "id=999&time=1765387200000&submission=false";
 		let parsed = parse_scrobble_query(serde_qs::from_str(now_playing).unwrap());
 		assert_eq!(parsed.ids, vec!["999"]);
 		assert_eq!(parsed.times, vec![Some(1_765_387_200)]);
 		assert!(!parsed.submission);
 
-		// Missing ids yields empty list
 		let empty = "u=alice&v=1.16.1";
 		let parsed = parse_scrobble_query(serde_qs::from_str(empty).unwrap());
 		assert!(parsed.ids.is_empty());

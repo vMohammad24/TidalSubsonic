@@ -14,6 +14,7 @@ mod playback_tests;
 pub mod playlists;
 #[cfg(test)]
 mod rating_tests;
+mod report_playback;
 pub mod search;
 pub mod starred;
 pub mod system;
@@ -107,6 +108,7 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 	// Interaction
 	sub_route!(scope, "/setRating", interaction::set_rating);
 	sub_route!(scope, "/scrobble", interaction::scrobble);
+	sub_route!(scope, "/reportPlayback", report_playback::report_playback);
 	sub_route!(scope, "/getNowPlaying", now_playing::get_now_playing);
 	sub_route!(scope, "/getBookmarks", bookmarks::get_bookmarks);
 	sub_route!(scope, "/createBookmark", bookmarks::create_bookmark);

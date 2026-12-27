@@ -183,7 +183,7 @@ async fn now_playing_expires_and_clears_only_on_matching_submission(
 		.expect("cached track");
 	start(
 		&ctx,
-		track,
+		&track,
 		"Player".into(),
 		95,
 		Instant::now() - Duration::from_secs(30),
@@ -289,5 +289,109 @@ async fn playlist_writes_return_visible_entries_and_matching_cover_art(
 	let summary = &list["playlists"]["playlist"][0];
 	assert_eq!(summary["songCount"], 0);
 	assert!(summary.get("coverArt").is_none());
+	Ok(())
+}
+
+#[sqlx::test]
+async fn reported_playback_tracks_clients_and_credits_each_eligible_stop_once(
+	pool: sqlx::PgPool,
+) -> Result<(), sqlx::Error> {
+	use super::report_playback::report_playback;
+
+	let (db, other) = setup(pool).await?;
+	db.create_user("timeline", "42", None, true, true, false)
+		.await?;
+	let ctx = context("timeline", 42, &[]).await;
+	let send = |fields: &str| {
+		let query = params(&format!("mediaType=song&{fields}"));
+		report_playback(query, ctx.clone(), db.clone())
+	};
+	let count = || {
+		sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM scrobbles WHERE username = 'timeline'")
+			.fetch_one(&db.pool)
+	};
+	let hidden = report_playback(
+		params("mediaType=song&mediaId=940001&state=playing&positionMs=0"),
+		context("timeline", 42, &[940001]).await,
+		db.clone(),
+	)
+	.await;
+	assert_eq!(hidden.0.response.error.expect("blocked song").code, 70);
+	send("c=Phone&mediaId=940001&state=starting&positionMs=0").await;
+	send("c=Phone&mediaId=940001&state=playing&positionMs=10000&playbackRate=2").await;
+	send("c=Phone&mediaId=940001&state=starting&positionMs=0").await;
+	send("c=Phone&mediaId=940002&state=stopped&positionMs=70000").await;
+	let (data, _) = render(get_now_playing(ctx.clone()).await);
+	let phone = &data["nowPlaying"]["entry"][0];
+	assert_eq!(phone["state"], "playing");
+	assert_eq!(phone["playbackRate"], 2.0);
+	assert!(phone["positionMs"].as_u64().is_some_and(|ms| ms >= 10000));
+	send("c=Phone&mediaId=940001&state=paused&positionMs=22001").await;
+	send("c=Tablet&mediaId=940002&state=playing&positionMs=0&ignoreScrobble=true").await;
+	let (data, xml) = render(get_now_playing(ctx.clone()).await);
+	let entries = &data["nowPlaying"]["entry"];
+	assert_eq!(entries[0]["playerName"], "Tablet");
+	assert_ne!(entries[0]["playerId"], entries[1]["playerId"]);
+	assert_eq!(entries[1]["state"], "paused");
+	assert_eq!(entries[1]["positionMs"], 22001);
+	assert_eq!(entries[1]["playerId"], phone["playerId"]);
+	assert!(xml.contains("state=\"paused\" positionMs=\"22001\""));
+	let (data, _) = render(get_now_playing(other).await);
+	assert!(
+		!data["nowPlaying"]["entry"]
+			.as_array()
+			.expect("entries")
+			.iter()
+			.any(|entry| entry["username"] == "timeline")
+	);
+	send("c=Tablet&mediaId=940002&state=stopped&positionMs=80000&ignoreScrobble=true").await;
+	send("c=Phone&mediaId=940001&state=playing&positionMs=22001").await;
+	send("c=Phone&mediaId=940001&state=stopped&positionMs=59999").await;
+	assert_eq!(count().await?, 0);
+	let (data, _) = render(get_now_playing(ctx.clone()).await);
+	assert_eq!(data["nowPlaying"]["entry"], json!([]));
+	let stop = "c=Phone&mediaId=940001&state=stopped&positionMs=60000";
+	for expected in 1..=2 {
+		send("c=Phone&mediaId=940001&state=starting&positionMs=0").await;
+		send("c=Phone&mediaId=940001&state=playing&positionMs=500").await;
+		let (first, retry) = tokio::join!(send(stop), send(stop));
+		assert_eq!(first.0.response.status, "ok");
+		assert_eq!(retry.0.response.status, "ok");
+		assert_eq!(count().await?, expected);
+	}
+	send("c=Phone&mediaId=940002&state=stopped&positionMs=70000").await;
+	assert_eq!(count().await?, 3);
+	super::now_playing::invalidate("timeline");
+	Ok(())
+}
+
+#[sqlx::test]
+async fn failed_stop_can_be_retried_without_crediting_successful_retries(
+	pool: sqlx::PgPool,
+) -> Result<(), sqlx::Error> {
+	use super::report_playback::report_playback;
+	let (db, _) = setup(pool).await?;
+	let ctx = context("retrying", 42, &[]).await;
+	let stop = || {
+		report_playback(
+			params("c=Phone&mediaType=song&mediaId=940001&state=stopped&positionMs=60000"),
+			ctx.clone(),
+			db.clone(),
+		)
+	};
+	assert_eq!(
+		stop().await.0.response.error.expect("insert failed").code,
+		0
+	);
+	db.create_user("retrying", "42", None, true, true, false)
+		.await?;
+	assert_eq!(stop().await.0.response.status, "ok");
+	assert_eq!(stop().await.0.response.status, "ok");
+	let count =
+		sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM scrobbles WHERE username = 'retrying'")
+			.fetch_one(&db.pool)
+			.await?;
+	assert_eq!(count, 1);
+	super::now_playing::invalidate("retrying");
 	Ok(())
 }
