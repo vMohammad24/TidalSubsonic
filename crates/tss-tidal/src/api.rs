@@ -1,3 +1,4 @@
+mod album_tracks;
 pub mod catalog;
 mod playlists;
 
