@@ -9,9 +9,8 @@ use crate::tidal::{
 		set_favorites_compact_map,
 	},
 	models::{
-		Album, Artist, ArtistBio, Category, Lyrics, MixEndpointResponse, MixIncluded,
-		MixPlaylistInfo, MixPlaylistResource, Playlist, SearchResult, SearchResultItems, Track,
-		TrackContributor, entities::ArtworkAttrs,
+		Album, Artist, ArtistBio, Category, Lyrics, MixPlaylistInfo, Playlist, SearchResult,
+		SearchResultItems, Track, TrackContributor, entities::ArtworkAttrs,
 	},
 	session::{ApiVersion, Session},
 };
@@ -787,68 +786,6 @@ impl TidalApi {
 		self.session
 			.request::<Playlist>(Method::GET, path.as_str(), None, None, ApiVersion::V1)
 			.await
-	}
-
-	async fn fetch_mix_endpoint(
-		&self,
-		endpoint: &'static str,
-	) -> Result<Vec<MixPlaylistInfo>, TidalError> {
-		let resp = self
-			.session
-			.request::<MixEndpointResponse>(
-				Method::GET,
-				endpoint,
-				Some(&[("include", "items,items.coverArt")]),
-				None,
-				ApiVersion::OpenApi,
-			)
-			.await?;
-
-		let mut mixes = Vec::new();
-		if let Some(included) = resp.included {
-			let mut art_to_url: HashMap<String, String> = HashMap::new();
-			let mut playlist_items: Vec<MixPlaylistResource> = Vec::new();
-
-			for item in included {
-				match item {
-					MixIncluded::Playlist(pl) => playlist_items.push(pl),
-					MixIncluded::Artwork { id, attributes } => {
-						if let Some(url) = best_artwork_url_owned(attributes) {
-							art_to_url.insert(id, url);
-						}
-					}
-					MixIncluded::Unknown => {}
-				}
-			}
-
-			mixes.reserve(playlist_items.len());
-			for pl in playlist_items {
-				let cover_art = pl
-					.relationships
-					.and_then(|r| r.cover_art)
-					.and_then(|ca| ca.data)
-					.and_then(|d| d.into_iter().next())
-					.and_then(|d| art_to_url.get(&d.id).cloned());
-
-				mixes.push(MixPlaylistInfo {
-					id: pl.id,
-					name: pl.attributes.name.unwrap_or_else(|| "Mix".to_string()),
-					description: pl.attributes.description,
-					created: pl.attributes.created_at,
-					last_updated: pl.attributes.last_modified_at,
-					public_playlist: playlist_public(pl.attributes.access_type.as_deref()),
-					song_count: pl.attributes.number_of_items.unwrap_or_default(),
-					duration_secs: pl
-						.attributes
-						.duration
-						.as_deref()
-						.and_then(Self::playlist_duration)
-						.unwrap_or_default(),
-					cover_art,
-				});
-			}
-		}
-		Ok(mixes)
 	}
 
 	pub async fn get_user_mixes_arc(&self) -> Result<Arc<[MixPlaylistInfo]>, TidalError> {

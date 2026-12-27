@@ -213,6 +213,11 @@ pub struct MixEndpointResponse {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub enum MixIncluded {
+	#[serde(rename = "tracks")]
+	Track {
+		id: String,
+		attributes: PlaylistDetailTrackAttrs,
+	},
 	#[serde(rename = "playlists")]
 	Playlist(MixPlaylistResource),
 	#[serde(rename = "artworks")]
@@ -240,13 +245,49 @@ pub struct MixPlaylistAttrs {
 	pub last_modified_at: Option<String>,
 	pub access_type: Option<String>,
 	pub number_of_items: Option<i32>,
+	pub number_of_track_items: Option<i32>,
 	pub duration: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct MixPlaylistRelationships {
+	pub items: Option<Box<PlaylistItems>>,
 	#[serde(rename = "coverArt")]
 	pub cover_art: Option<MixCoverArtRelationship>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlaylistItems {
+	pub data: Option<Vec<PlaylistItem>>,
+	pub links: Option<PlaylistLinks>,
+	pub included: Option<Vec<PlaylistDetailIncluded>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlaylistItem {
+	pub id: String,
+	#[serde(rename = "type")]
+	pub kind: PlaylistItemKind,
+}
+
+#[derive(Debug, Deserialize)]
+pub enum PlaylistItemKind {
+	#[serde(rename = "tracks")]
+	Track,
+	#[serde(other)]
+	Other,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlaylistLinks {
+	pub meta: Option<PlaylistPageMeta>,
+	pub next: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlaylistPageMeta {
+	#[serde(rename = "nextCursor")]
+	pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
