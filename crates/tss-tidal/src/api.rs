@@ -1074,9 +1074,8 @@ impl TidalApi {
 		path.push_str("/albums");
 		let mut limit_buf = IntBuf::new();
 		let mut offset_buf = IntBuf::new();
-		let result = self
-			.session
-			.request::<crate::tidal::models::SearchResultItems<Album>>(
+		self.session
+			.request::<CollectionPage<Album>>(
 				Method::GET,
 				path.as_str(),
 				Some(&[
@@ -1086,15 +1085,8 @@ impl TidalApi {
 				None,
 				ApiVersion::V1,
 			)
-			.await;
-
-		if let Ok(ref albums) = result
-			&& let Some(total) = albums.total_number_of_items
-		{
-			ARTIST_ALBUM_COUNT_CACHE.insert(artist_id, total);
-		}
-
-		result
+			.await
+			.map(Into::into)
 	}
 
 	pub async fn get_artist_top_tracks(
@@ -1300,7 +1292,7 @@ impl TidalApi {
 		let mut limit_buf = IntBuf::new();
 		let mut offset_buf = IntBuf::new();
 		self.session
-			.request::<crate::tidal::models::SearchResultItems<Album>>(
+			.request::<CollectionPage<Album>>(
 				Method::GET,
 				path.as_str(),
 				Some(&[
@@ -1312,6 +1304,7 @@ impl TidalApi {
 				ApiVersion::V1,
 			)
 			.await
+			.map(Into::into)
 	}
 
 	pub async fn add_favorite_track(&self, track_id: i64) -> Result<(), TidalError> {
@@ -2151,6 +2144,27 @@ mod tests {
 		)
 		.with_test_endpoints(server.base_url.clone(), server.base_url.clone());
 		TidalApi::new(Arc::new(session), false)
+	}
+
+	#[tokio::test]
+	async fn artist_release_pages_require_items_and_only_count_merged_results() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.contains("filter=EPSANDSINGLES") {
+				MockResponse::json(200, r#"{"totalNumberOfItems":4}"#)
+			} else {
+				MockResponse::json(200, r#"{"totalNumberOfItems":7,"items":[{"id":981040}]}"#)
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let page = api
+			.get_artist_albums(981041, 1, 0)
+			.await
+			.expect("partial page");
+		assert_eq!(page.items.len(), 1);
+		assert_eq!(page.total_number_of_items, Some(7));
+		assert!(!ARTIST_ALBUM_COUNT_CACHE.contains_key(&981041));
+		assert!(api.get_artist_singles(981041, 1, 0).await.is_err());
 	}
 
 	#[tokio::test]

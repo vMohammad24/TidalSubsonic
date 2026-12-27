@@ -1,3 +1,5 @@
+mod discography;
+
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
@@ -14,10 +16,7 @@ use crate::api::subsonic::models::{
 use crate::api::subsonic::response::{ApiResult, SubsonicResponder};
 use crate::api::subsonic::visibility::VisibilityPolicy;
 use crate::api::subsonic::{mapping, middleware::SubsonicContext};
-use crate::tidal::api::{
-	ALBUM_CACHE, ARTIST_ALBUM_COUNT_CACHE, ARTIST_CACHE, GenrePage, TRACK_CACHE, TidalApi,
-	collect_pages,
-};
+use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, GenrePage, TRACK_CACHE};
 use crate::tidal::error::TidalError;
 use crate::tidal::manager::TidalClientManager;
 use crate::tidal::models::entities::{
@@ -1807,41 +1806,6 @@ async fn album_list_response(
 	response
 }
 
-fn merge_artist_discography(
-	artist_id: i64,
-	albums_res: Result<Vec<TidalAlbum>, TidalError>,
-	singles_res: Result<Vec<TidalAlbum>, TidalError>,
-) -> Vec<TidalAlbum> {
-	let complete = albums_res.is_ok() && singles_res.is_ok();
-	let albums = albums_res.unwrap_or_else(|error| {
-		tracing::warn!(artist_id, %error, "Failed to fetch artist albums");
-		Vec::new()
-	});
-	let singles = singles_res.unwrap_or_else(|error| {
-		tracing::warn!(artist_id, %error, "Failed to fetch artist singles");
-		Vec::new()
-	});
-	let mut releases = mapping::dedupe_albums(albums.into_iter().chain(singles));
-	releases.sort_unstable_by(|a, b| {
-		b.release_date
-			.cmp(&a.release_date)
-			.then_with(|| a.title.cmp(&b.title))
-			.then_with(|| a.id.cmp(&b.id))
-	});
-	if complete {
-		ARTIST_ALBUM_COUNT_CACHE.insert(artist_id, releases.len() as i32);
-	}
-	releases
-}
-
-async fn fetch_artist_discography(api: &TidalApi, artist_id: i64) -> Vec<TidalAlbum> {
-	let (albums, singles) = tokio::join!(
-		collect_pages(|limit, offset| api.get_artist_albums(artist_id, limit, offset)),
-		collect_pages(|limit, offset| api.get_artist_singles(artist_id, limit, offset)),
-	);
-	merge_artist_discography(artist_id, albums, singles)
-}
-
 fn album_songs(
 	ctx: &SubsonicContext,
 	album: &TidalAlbum,
@@ -1919,15 +1883,7 @@ pub async fn get_artist(
 			if !subsonic_ctx.visibility.allows_artist(&tidal_artist) {
 				return Err(AppError::NotFound("Artist not found".into()));
 			}
-			let discography = fetch_artist_discography(api, artist_id).await;
-			let albums = mapping::map_tidal_albums_batch(
-				discography
-					.into_iter()
-					.filter(|album| subsonic_ctx.visibility.allows_album(album)),
-				&subsonic_ctx,
-				Some(std::slice::from_ref(&*tidal_artist)),
-				true,
-			);
+			let albums = discography::artist_albums(&subsonic_ctx, &tidal_artist).await;
 
 			let starred_lookup = subsonic_ctx.starred_lookup();
 			let starred = starred_lookup.read();
@@ -2074,15 +2030,7 @@ pub async fn get_music_directory(
 					"Directory not found",
 				));
 			}
-			let discography = fetch_artist_discography(api, num_id).await;
-			let albums = mapping::map_tidal_albums_batch(
-				discography
-					.into_iter()
-					.filter(|album| subsonic_ctx.visibility.allows_album(album)),
-				&subsonic_ctx,
-				Some(std::slice::from_ref(&*tidal_artist)),
-				true,
-			);
+			let albums = discography::artist_albums(&subsonic_ctx, &tidal_artist).await;
 			let children: Vec<_> = albums
 				.into_iter()
 				.map(|album| Child::from_album(album, &folder_id))
@@ -2307,7 +2255,7 @@ mod tests {
 			db: None,
 			user: "empty-test".to_owned(),
 			format: "json",
-			tidal_api: TidalApi::new(
+			tidal_api: crate::tidal::api::TidalApi::new(
 				Arc::new(Session::new(SessionOptions::default(), None)),
 				false,
 			),
@@ -2713,36 +2661,6 @@ mod tests {
 	}
 
 	#[test]
-	fn test_merge_artist_discography_keeps_successful_side() {
-		let album = TidalAlbum {
-			id: 10,
-			title: "LP".to_string(),
-			..Default::default()
-		};
-		let single = TidalAlbum {
-			id: 20,
-			title: "Single".to_string(),
-			..Default::default()
-		};
-
-		let only_albums = merge_artist_discography(
-			1,
-			Ok(vec![album]),
-			Err(TidalError::Unexpected("singles unavailable".to_string())),
-		);
-		assert_eq!(only_albums.len(), 1);
-		assert_eq!(only_albums[0].id, 10);
-
-		let only_singles = merge_artist_discography(
-			1,
-			Err(TidalError::Unexpected("albums unavailable".to_string())),
-			Ok(vec![single]),
-		);
-		assert_eq!(only_singles.len(), 1);
-		assert_eq!(only_singles[0].id, 20);
-	}
-
-	#[test]
 	fn by_genre_accepts_catalog_labels_and_preserves_exact_paths() {
 		let query: AlbumListQuery =
 			serde_qs::from_str("genre=Hip%20Hop%2FRap&offset=0&size=20&type=byGenre")
@@ -2946,7 +2864,6 @@ mod tests {
 		assert_eq!(bucket_for("alpha"), "A");
 		assert_eq!(bucket_for("Daft Punk"), "D");
 		assert_eq!(bucket_for("zebra"), "Z");
-		// Verify INDEX_LETTERS matches BTreeMap<String, _> lexicographical order
 		assert!(INDEX_LETTERS.windows(2).all(|w| w[0] < w[1]));
 	}
 

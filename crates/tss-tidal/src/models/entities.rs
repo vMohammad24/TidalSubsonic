@@ -563,7 +563,7 @@ impl Album {
 			+ opt_string_bytes(&self.genre)
 	}
 
-	pub(crate) fn estimated_bytes(&self) -> usize {
+	pub fn estimated_bytes(&self) -> usize {
 		std::mem::size_of::<Self>() + self.heap_bytes()
 	}
 }
