@@ -533,6 +533,13 @@ impl SavePlayQueueQuery {
 		if self.id.is_empty() && self.current_index.is_none() {
 			return Ok(None);
 		}
+		if self
+			.id
+			.iter()
+			.any(|id| !id.parse::<i64>().is_ok_and(|n| n > 0))
+		{
+			return Err("Invalid song ID");
+		}
 		self.current_index
 			.as_deref()
 			.and_then(|raw| raw.parse::<i32>().ok())

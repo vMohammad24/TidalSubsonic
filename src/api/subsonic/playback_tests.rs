@@ -88,6 +88,9 @@ async fn index_queue_preserves_duplicates_and_remaps_visible_positions(
 		"id=940002&currentIndex=1",
 		"id=940001&currentIndex=-1",
 		"id=940002&currentIndex=abc",
+		"id=invalid&currentIndex=0",
+		"id=940001&id=0&currentIndex=0",
+		"id=-1&currentIndex=0",
 		"currentIndex=0",
 	] {
 		let result = save_play_queue_by_index(params(invalid), ctx.clone(), db.clone()).await;

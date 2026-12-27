@@ -1188,7 +1188,6 @@ mod tests {
 			"id=550e8400-e29b-41d4-a716-446655440000;size=Some(300)"
 		);
 
-		// Oversized form body rejected with Subsonic error code 10
 		let oversized = "a=".to_string() + &"x".repeat(MAX_FORM_BODY_BYTES + 1);
 		let req_big = test::TestRequest::post()
 			.uri("/rest/ping?f=json")

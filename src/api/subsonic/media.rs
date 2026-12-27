@@ -2204,7 +2204,6 @@ mod tests {
 
 		let session = Arc::new(Session::new(SessionOptions::default(), None));
 
-		// Blocked track ID over POST formPost (MergedQueryString) returns empty JSON list.
 		let post_req = test::TestRequest::post()
 			.uri("/rest/getLyricsBySongId")
 			.to_http_request();
@@ -2247,7 +2246,6 @@ mod tests {
 			serde_json::json!({ "structuredLyrics": [] })
 		);
 
-		// Missing / invalid ID returns empty XML lyricsList.
 		let xml_req = test::TestRequest::get()
 			.uri("/rest/getLyricsBySongId?id=not-a-number&f=xml")
 			.to_http_request();
