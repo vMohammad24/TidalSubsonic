@@ -1,3 +1,5 @@
+pub mod catalog;
+
 use crate::stack_buf::{IntBuf, StackStr};
 use crate::tidal::{
 	error::TidalError,
