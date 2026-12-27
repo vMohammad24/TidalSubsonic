@@ -77,21 +77,36 @@ impl Item<'_> {
 }
 
 #[derive(Default)]
-struct Ids([Vec<i64>; 3]);
+struct Ids {
+	history: [Vec<i64>; KINDS.len()],
+	needs_catalog: [bool; KINDS.len()],
+}
 
 impl Ids {
 	fn collect(response: &mut SubsonicResponseWrapper) -> Self {
 		let mut ids = Self::default();
 		response.response.visit(&mut |item| {
 			if let Some((kind, id)) = item.key() {
-				ids.0[kind as usize].push(id);
+				let index = kind as usize;
+				ids.history[index].push(id);
+				ids.needs_catalog[index] |=
+					matches!(item, Item::Song(_) | Item::Album(_) | Item::Artist(_));
 			}
 		});
-		for group in &mut ids.0 {
+		for group in &mut ids.history {
 			group.sort_unstable();
 			group.dedup();
 		}
 		ids
+	}
+
+	fn catalog(&self, kind: ItemKind) -> &[i64] {
+		let index = kind as usize;
+		if self.needs_catalog[index] {
+			&self.history[index]
+		} else {
+			&[]
+		}
 	}
 }
 
@@ -99,10 +114,10 @@ impl SubsonicResponseWrapper {
 	pub(super) async fn enrich(&mut self, ctx: &SubsonicContext) {
 		let Some(db) = &ctx.db else { return };
 		let ids = Ids::collect(self);
-		if ids.0.iter().all(Vec::is_empty) {
+		if ids.history.iter().all(Vec::is_empty) {
 			return;
 		}
-		let [songs, albums, artists] = &ids.0;
+		let [songs, albums, artists] = &ids.history;
 		let (state, catalog) = tokio::join!(
 			db.item_state(&ctx.user, songs, albums, artists),
 			catalog::load(&ctx.tidal_api, &ids),
@@ -140,6 +155,38 @@ mod tests {
 	use crate::tidal::session::{Session, SessionOptions};
 	use actix_web::web;
 	use std::sync::Arc;
+
+	#[test]
+	fn directory_artists_need_history_but_only_album_children_need_catalog_data() {
+		let mut resp = SubsonicResponseWrapper::ok();
+		let artist = Artist {
+			id: "15".into(),
+			..Default::default()
+		};
+		resp.response.directory = Some(Directory {
+			id: "1".into(),
+			child: Some(vec![Child::from_artist(artist, "1")]),
+			..Default::default()
+		});
+		let root = Ids::collect(&mut resp);
+		assert_eq!(root.history[ItemKind::Artist as usize], [15]);
+		assert!(KINDS.iter().all(|&kind| root.catalog(kind).is_empty()));
+
+		let album = Album {
+			id: "42".into(),
+			..Default::default()
+		};
+		resp.response.directory = Some(Directory {
+			id: "15".into(),
+			album_count: Some(1),
+			child: Some(vec![Child::from_album(album, "15")]),
+			..Default::default()
+		});
+		let folder = Ids::collect(&mut resp);
+		assert_eq!(folder.history[ItemKind::Artist as usize], [15]);
+		assert!(folder.catalog(ItemKind::Artist).is_empty());
+		assert_eq!(folder.catalog(ItemKind::Album), [42]);
+	}
 
 	#[sqlx::test]
 	async fn nested_entries_reuse_history_without_changing_order(
@@ -183,7 +230,10 @@ mod tests {
 			child: Some(vec![song("42"), song("15"), song("42")]),
 			..Default::default()
 		});
-		assert_eq!(Ids::collect(&mut resp).0, [vec![15, 42], vec![42], vec![]]);
+		let ids = Ids::collect(&mut resp);
+		assert_eq!(ids.history, [vec![15, 42], vec![42], vec![]]);
+		assert!(ids.catalog(ItemKind::Album).is_empty());
+		assert_eq!(ids.catalog(ItemKind::Song), [15, 42]);
 		resp.enrich(&ctx).await;
 		let mut json = Vec::new();
 		serialize_subsonic_json_into(&resp, &mut json)?;

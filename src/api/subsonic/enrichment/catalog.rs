@@ -68,6 +68,9 @@ async fn request(api: &TidalApi, scope: &Scope, page: &[i64]) {
 
 pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Arc<Fields>> {
 	let mut result = HashMap::new();
+	if !ids.needs_catalog.contains(&true) {
+		return result;
+	}
 	let Some(account) = api.user_id() else {
 		return result;
 	};
@@ -80,7 +83,7 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Arc<Fields>>
 		};
 		let mut pending = Vec::new();
 		let mut lookup = (scope.clone(), 0);
-		for &id in &ids.0[kind as usize] {
+		for &id in ids.catalog(kind) {
 			lookup.1 = id;
 			if let Some(fields) = CATALOG.get(&lookup) {
 				result.insert((kind, id), fields);
