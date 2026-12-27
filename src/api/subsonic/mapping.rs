@@ -554,29 +554,6 @@ fn map_album(
 	result
 }
 
-pub(crate) fn map_tidal_albums_batch(
-	albums: impl IntoIterator<Item = TidalAlbum>,
-	subsonic_ctx: &SubsonicContext,
-	artists: Option<&[TidalArtist]>,
-	cache_missing: bool,
-) -> Vec<Album> {
-	let iter = albums.into_iter();
-	let mut result = Vec::with_capacity(iter.size_hint().0);
-	let starred_lookup = subsonic_ctx.starred_lookup();
-	let starred = starred_lookup.read();
-	for album in iter {
-		if cache_missing && !ALBUM_CACHE.contains_key(&album.id) {
-			let cached = album.into_cached_arc();
-			result.push(map_tidal_album_ref_with_starred(&cached, &starred, artists));
-		} else {
-			result.push(map_tidal_album_into_subsonic_with_starred(
-				album, &starred, artists,
-			));
-		}
-	}
-	result
-}
-
 pub(crate) fn map_tidal_albums_ref_batch<A: Borrow<TidalAlbum>>(
 	albums: impl IntoIterator<Item = A>,
 	subsonic_ctx: &SubsonicContext,
