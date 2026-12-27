@@ -112,11 +112,15 @@ async fn wait_for_list(tickets: &[batch::Ticket]) {
 	.await;
 }
 
-pub(super) fn prime_album_list(api: &TidalApi, ids: &[i64]) {
+pub(in crate::api::subsonic) struct AlbumListPrefetch {
+	_tickets: Vec<batch::Ticket>,
+}
+
+pub(super) fn prime_album_list(api: &TidalApi, ids: &[i64]) -> Option<AlbumListPrefetch> {
 	if ids.len() > MAX_IDS_PER_KIND {
-		return;
+		return None;
 	}
-	let Some(account) = api.user_id() else { return };
+	let account = api.user_id()?;
 	let mut key = (
 		Scope {
 			account,
@@ -134,7 +138,9 @@ pub(super) fn prime_album_list(api: &TidalApi, ids: &[i64]) {
 			len += 1;
 		}
 	}
-	fill_list(api, &key.0, &pending[..len]);
+	(len > 0).then(|| AlbumListPrefetch {
+		_tickets: fill_list(api, &key.0, &pending[..len]),
+	})
 }
 
 async fn fetch(api: &TidalApi, scope: &Scope, page: &[i64]) {
@@ -303,7 +309,7 @@ mod tests {
 		};
 		let last = MAX_IDS_PER_KIND as i64 + 1;
 		let mut page: Vec<_> = (1..=last).rev().collect();
-		prime_album_list(&api, &page);
+		assert!(prime_album_list(&api, &page).is_none());
 		page.reverse();
 		let queue = batch::Queue::for_scope(&scope);
 		let tickets = queue.subscribe(&page[..MAX_IDS_PER_KIND]);
@@ -342,7 +348,7 @@ mod tests {
 			resume.await.expect("resume fill");
 			CATALOG.insert((scope, 12), Fields::Empty);
 		});
-		prime_album_list(&api, &[11, 12]);
+		let _prefetch = prime_album_list(&api, &[11, 12]);
 		let (first, second) = timeout(Duration::from_secs(1), async {
 			tokio::join!(load(&api, &ids, true), load(&api, &ids, true))
 		})
@@ -359,6 +365,26 @@ mod tests {
 			.expect("fill completes");
 		assert!(tickets[0].done.initialized());
 		assert_eq!(load(&api, &ids, true).await.len(), 2);
+	}
+
+	#[tokio::test]
+	async fn a_failed_prefetch_is_retried_only_after_the_page_finishes() {
+		let mut session = Session::new(SessionOptions::default(), None);
+		session.user_id = Some(973103);
+		let api = TidalApi::new(Arc::new(session), false);
+		let scope = Scope {
+			account: 973103,
+			country: api.catalog_country(),
+			kind: ItemKind::Album,
+		};
+		let queue = batch::Queue::for_scope(&scope);
+		let tickets = queue.subscribe(&[13]);
+		tickets[0].done.set(()).expect("finished without metadata");
+		let prefetch = prime_album_list(&api, &[13]);
+		drop(tickets);
+		assert!(queue.subscribe(&[13])[0].done.initialized());
+		drop(prefetch);
+		assert!(!queue.subscribe(&[13])[0].done.initialized());
 	}
 
 	#[tokio::test]

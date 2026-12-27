@@ -15,10 +15,14 @@ pub(super) use read_ahead::remember_albums;
 use std::collections::HashMap;
 use visit::Visit;
 
-pub(super) fn prime_album_list(ctx: &SubsonicContext, ids: &[i64]) {
-	if ctx.db.is_some() && !ids.is_empty() && ctx.visibility.is_empty() {
-		catalog::prime_album_list(&ctx.tidal_api, ids);
+pub(super) fn prime_album_list(
+	ctx: &SubsonicContext,
+	ids: &[i64],
+) -> Option<catalog::AlbumListPrefetch> {
+	if ctx.db.is_none() || ids.is_empty() || !ctx.visibility.is_empty() {
+		return None;
 	}
+	catalog::prime_album_list(&ctx.tidal_api, ids)
 }
 
 pub(super) async fn prime_album(ctx: &SubsonicContext, album_id: i64) {

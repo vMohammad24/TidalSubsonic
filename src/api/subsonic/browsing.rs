@@ -1501,9 +1501,6 @@ async fn fetch_paginated_visible_albums(
 	size: usize,
 ) -> Vec<Album> {
 	let filtered = !subsonic_ctx.visibility.is_empty();
-	if !filtered && let Some(page) = album_ids.get(offset..) {
-		super::enrichment::prime_album_list(subsonic_ctx, &page[..page.len().min(size)]);
-	}
 	let albums = fetch_paginated_items_with(
 		album_ids,
 		offset,
@@ -1558,6 +1555,7 @@ pub async fn get_album_list(
 	);
 
 	let mut subsonic_albums = Vec::new();
+	let mut local_ids = None;
 	let mut fetched_via_external = false;
 	let mut total_count = None;
 
@@ -1671,11 +1669,7 @@ pub async fn get_album_list(
 			if !subsonic_ctx.visibility.filters_albums() {
 				total_count = Some(ids.len());
 			}
-			if size > 0 {
-				subsonic_albums =
-					fetch_paginated_visible_albums(api, &subsonic_ctx, ids, offset as usize, size)
-						.await;
-			}
+			local_ids = Some(ids);
 		} else if effective_type == "starred" {
 			let ctx_ref = &*subsonic_ctx;
 			if subsonic_ctx.use_favorites {
@@ -1703,14 +1697,7 @@ pub async fn get_album_list(
 				if !ctx_ref.visibility.filters_albums() {
 					total_count = Some(parsed_album_ids.len());
 				}
-				subsonic_albums = fetch_paginated_visible_albums(
-					api,
-					ctx_ref,
-					parsed_album_ids,
-					offset as usize,
-					size,
-				)
-				.await;
+				local_ids = Some(parsed_album_ids);
 			} else if let Some(user_id) = api.user_id() {
 				match visible_page(
 					offset,
@@ -1752,10 +1739,7 @@ pub async fn get_album_list(
 				total_count = Some(scrobbles.len());
 			}
 			if size > 0 {
-				let ids = history_album_ids(&subsonic_ctx, scrobbles, frequent).await;
-				subsonic_albums =
-					fetch_paginated_visible_albums(api, &subsonic_ctx, ids, offset as usize, size)
-						.await;
+				local_ids = Some(history_album_ids(&subsonic_ctx, scrobbles, frequent).await);
 			}
 		} else {
 			(subsonic_albums, total_count) = cached_album_page(
@@ -1766,6 +1750,17 @@ pub async fn get_album_list(
 				size,
 			);
 		}
+	}
+	let offset = offset as usize;
+	let _prefetch = local_ids
+		.as_deref()
+		.and_then(|ids| ids.get(offset..))
+		.and_then(|page| {
+			super::enrichment::prime_album_list(&subsonic_ctx, &page[..page.len().min(size)])
+		});
+	if let Some(ids) = local_ids {
+		subsonic_albums =
+			fetch_paginated_visible_albums(api, &subsonic_ctx, ids, offset, size).await;
 	}
 	album_list_response(req.path(), subsonic_albums, total_count, &subsonic_ctx).await
 }
