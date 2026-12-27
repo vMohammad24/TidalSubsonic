@@ -159,7 +159,7 @@ impl Child {
 	}
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
 	#[serde(rename = "@id")]
@@ -168,6 +168,14 @@ pub struct Directory {
 	pub parent: Option<Cow<'static, str>>,
 	#[serde(rename = "@name")]
 	pub name: Cow<'static, str>,
+	#[serde(rename = "@coverArt", skip_serializing_if = "Option::is_none")]
+	pub cover_art: Option<String>,
+	#[serde(rename = "@albumCount", skip_serializing_if = "Option::is_none")]
+	pub album_count: Option<usize>,
+	#[serde(rename = "@songCount", skip_serializing_if = "Option::is_none")]
+	pub song_count: Option<usize>,
+	#[serde(rename = "@starred", skip_serializing_if = "Option::is_none")]
+	pub starred: Option<String>,
 	#[serde(rename = "child", skip_serializing_if = "Option::is_none")]
 	pub child: Option<Vec<Child>>,
 }
@@ -214,6 +222,8 @@ pub struct SubsonicResponse {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub similar_songs: Option<SimilarSongs>,
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub similar_songs2: Option<SimilarSongs>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub music_folders: Option<MusicFolders>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub indexes: Option<Indexes>,
@@ -249,8 +259,6 @@ pub struct SubsonicResponse {
 	pub artist_info2: Option<ArtistInfoBase>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub album_info: Option<AlbumInfo>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub album_info2: Option<AlbumInfo>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub license: Option<License>,
 	#[serde(skip_serializing_if = "Option::is_none")]

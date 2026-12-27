@@ -362,6 +362,8 @@ pub struct RecommendationItem {
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Category {
+	pub has_tracks: Option<bool>,
+	pub has_albums: Option<bool>,
 	pub id: String,
 	pub name: String,
 	pub path: String,

@@ -10,7 +10,7 @@ use crate::tidal::{
 	models::{
 		Album, Artist, ArtistBio, Category, JsonApiDocument, Lyrics, MixEndpointResponse,
 		MixIncluded, MixPlaylistInfo, MixPlaylistResource, Playlist, PlaylistDetailIncluded,
-		SearchResult, Track, TrackContributor, entities::ArtworkAttrs,
+		SearchResult, SearchResultItems, Track, TrackContributor, entities::ArtworkAttrs,
 	},
 	session::{ApiVersion, Session},
 };
@@ -181,6 +181,33 @@ static USER_MIXES_CACHE: LazyLock<Cache<i64, Arc<[MixPlaylistInfo]>>> = LazyLock
 		.build()
 });
 
+type AlbumReviewCache = Cache<(Arc<str>, i64), Option<Arc<str>>>;
+
+static ALBUM_REVIEW_CACHE: LazyLock<AlbumReviewCache> = LazyLock::new(|| {
+	Cache::builder()
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+		.weigher(|_, review: &Option<Arc<str>>| {
+			clamp_weight(64 + review.as_deref().map_or(0, str::len))
+		})
+		.max_capacity(4 * 1024 * 1024)
+		.build()
+});
+
+#[derive(Clone, Copy, Default)]
+pub struct GenreTotals {
+	pub songs: i32,
+	pub albums: i32,
+}
+
+type GenreTotalsCache = Cache<(Arc<str>, Box<str>, &'static str), i32>;
+
+static GENRE_TOTALS: LazyLock<GenreTotalsCache> = LazyLock::new(|| {
+	Cache::builder()
+		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+		.max_capacity(4096)
+		.build()
+});
+
 static CATEGORIES_CACHE: LazyLock<Cache<Arc<str>, Arc<[Category]>>> = LazyLock::new(|| {
 	Cache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
@@ -266,6 +293,47 @@ fn best_artwork_url_owned(attrs: ArtworkAttrs) -> Option<String> {
 	Some(files.swap_remove(idx).href)
 }
 
+pub async fn collect_pages<T, F, Fut>(mut fetch: F) -> Result<Vec<T>, TidalError>
+where
+	F: FnMut(u32, u32) -> Fut,
+	Fut: Future<Output = Result<SearchResultItems<T>, TidalError>>,
+{
+	const PAGE_SIZE: u32 = 500;
+	let mut items = Vec::new();
+	for _ in 0..512 {
+		let offset = items.len() as u32;
+		let page = fetch(PAGE_SIZE, offset).await?;
+		if page.items.is_empty() {
+			return Ok(items);
+		}
+		if page.offset.is_some_and(|start| start != offset as i32) {
+			return Err(TidalError::Unexpected(
+				"Inconsistent Tidal page offset".into(),
+			));
+		}
+		let received = page.items.len();
+		let limit = page
+			.limit
+			.filter(|&n| n > 0)
+			.map_or(PAGE_SIZE, |n| n as u32);
+		let total = page
+			.total_number_of_items
+			.and_then(|n| usize::try_from(n).ok());
+		if offset == 0 {
+			items = page.items;
+			if let Some(total) = total {
+				items.reserve(total.min(10_000).saturating_sub(items.len()));
+			}
+		} else {
+			items.extend(page.items);
+		}
+		if total.map_or(received < limit as usize, |n| items.len() >= n) {
+			return Ok(items);
+		}
+	}
+	Err(TidalError::Unexpected("Too many Tidal pages".into()))
+}
+
 #[derive(Clone)]
 pub struct TidalApi {
 	session: Arc<Session>,
@@ -310,20 +378,20 @@ impl TidalApi {
 
 			handle.spawn(async move {
 				let (albums_res, tracks_res, artists_res) = tokio::join!(
-					api.get_favorite_albums(user_id, 5000, 0),
-					api.get_favorite_tracks(user_id, 5000, 0),
-					api.get_favorite_artists(user_id, 5000, 0),
+					collect_pages(|limit, offset| api.get_favorite_albums(user_id, limit, offset)),
+					collect_pages(|limit, offset| api.get_favorite_tracks(user_id, limit, offset)),
+					collect_pages(|limit, offset| api.get_favorite_artists(user_id, limit, offset)),
 				);
 
-				let cap = albums_res.as_ref().map_or(0, |r| r.items.len())
-					+ tracks_res.as_ref().map_or(0, |r| r.items.len())
-					+ artists_res.as_ref().map_or(0, |r| r.items.len());
+				let cap = albums_res.as_ref().map_or(0, Vec::len)
+					+ tracks_res.as_ref().map_or(0, Vec::len)
+					+ artists_res.as_ref().map_or(0, Vec::len);
 				let mut favorites: HashMap<i64, CompactDate> = HashMap::with_capacity(cap);
 				let mut favorite_track_ids: Vec<i64> = Vec::with_capacity(5);
 				let mut favorite_artist_ids: Vec<i64> = Vec::with_capacity(20);
 
 				if let Ok(albums) = albums_res {
-					for album in albums.items {
+					for album in albums {
 						let id = album.item.id;
 						album.item.cache_owned();
 						favorites.insert(id, CompactDate::from_string(album.created));
@@ -331,7 +399,7 @@ impl TidalApi {
 				}
 
 				if let Ok(tracks) = tracks_res {
-					for track in tracks.items {
+					for track in tracks {
 						let id = track.item.id;
 						track.item.cache_owned();
 						favorites.insert(id, CompactDate::from_string(track.created));
@@ -342,7 +410,7 @@ impl TidalApi {
 				}
 
 				if let Ok(artists) = artists_res {
-					for artist in artists.items {
+					for artist in artists {
 						let id = artist.item.id;
 						artist.item.cache_owned();
 						favorites.insert(id, CompactDate::from_string(artist.created));
@@ -472,6 +540,32 @@ impl TidalApi {
 			},
 		)
 		.await
+	}
+
+	pub async fn get_album_review(&self, album_id: i64) -> Result<Option<Arc<str>>, TidalError> {
+		let key = (self.session.country_code_arc(), album_id);
+		if let Some(review) = ALBUM_REVIEW_CACHE.get(&key).await {
+			return Ok(review);
+		}
+		#[derive(serde::Deserialize)]
+		struct Review {
+			text: Option<String>,
+		}
+		let mut path = StackStr::<64>::new();
+		path.push_str("/albums/");
+		path.push_i64(album_id);
+		path.push_str("/review");
+		let review = match self
+			.session
+			.request::<Review>(Method::GET, path.as_str(), None, None, ApiVersion::V1)
+			.await
+		{
+			Ok(review) => review.text.filter(|s| !s.trim().is_empty()).map(Arc::from),
+			Err(TidalError::ResourceNotFound(..)) => None,
+			Err(error) => return Err(error),
+		};
+		ALBUM_REVIEW_CACHE.insert(key, review.clone()).await;
+		Ok(review)
 	}
 
 	pub async fn get_album(&self, album_id: i64) -> Result<Album, TidalError> {
@@ -1561,21 +1655,74 @@ impl TidalApi {
 			.await
 	}
 
+	pub async fn get_genre_totals(
+		&self,
+		category: &Category,
+	) -> Result<GenreTotals, Arc<TidalError>> {
+		let path = category.path.trim();
+		let mut totals = GenreTotals::default();
+		if category.has_tracks != Some(false) {
+			totals.songs = self.genre_total::<Track>(path, "/tracks").await?;
+		}
+		if category.has_albums != Some(false) {
+			totals.albums = self.genre_total::<Album>(path, "/albums").await?;
+		}
+		Ok(totals)
+	}
+
+	async fn genre_total<T: serde::de::DeserializeOwned + Default>(
+		&self,
+		path: &str,
+		suffix: &'static str,
+	) -> Result<i32, Arc<TidalError>> {
+		let key = (self.session.country_code_arc(), path.into(), suffix);
+		GENRE_TOTALS
+			.try_get_with(key, async {
+				match self.get_genre_items::<T>(path, suffix, 0, 0).await {
+					Ok(page) => Ok(page.total_number_of_items.unwrap_or_default().max(0)),
+					Err(TidalError::ResourceNotFound(..)) => Ok(0),
+					Err(error) => Err(error),
+				}
+			})
+			.await
+	}
+
 	pub async fn get_genre_tracks(
 		&self,
 		genre_id: &str,
 		limit: u32,
 		offset: u32,
-	) -> Result<crate::tidal::models::SearchResultItems<Track>, TidalError> {
-		let genre_id = encode_path_segment(genre_id)?;
+	) -> Result<SearchResultItems<Track>, TidalError> {
+		self.get_genre_items(genre_id, "/tracks", limit, offset)
+			.await
+	}
+
+	pub async fn get_genre_albums(
+		&self,
+		genre_id: &str,
+		limit: u32,
+		offset: u32,
+	) -> Result<SearchResultItems<Album>, TidalError> {
+		self.get_genre_items(genre_id, "/albums", limit, offset)
+			.await
+	}
+
+	async fn get_genre_items<T: serde::de::DeserializeOwned + Default>(
+		&self,
+		genre_id: &str,
+		suffix: &'static str,
+		limit: u32,
+		offset: u32,
+	) -> Result<SearchResultItems<T>, TidalError> {
 		let mut path = StackStr::<96>::new();
 		path.push_str("/genres/");
-		path.push_str(&genre_id);
-		path.push_str("/tracks");
+		path.push_str(&encode_path_segment(genre_id)?);
+		path.push_str(suffix);
 		let mut limit_buf = IntBuf::new();
 		let mut offset_buf = IntBuf::new();
-		self.session
-			.request::<crate::tidal::models::SearchResultItems<Track>>(
+		let page = self
+			.session
+			.request::<SearchResultItems<T>>(
 				Method::GET,
 				path.as_str(),
 				Some(&[
@@ -1585,7 +1732,14 @@ impl TidalApi {
 				None,
 				ApiVersion::V1,
 			)
-			.await
+			.await?;
+		if limit > 0
+			&& let Some(total) = page.total_number_of_items.filter(|&n| n >= 0)
+		{
+			let key = (self.session.country_code_arc(), genre_id.into(), suffix);
+			GENRE_TOTALS.insert(key, total).await;
+		}
+		Ok(page)
 	}
 
 	pub async fn get_categories_arc(&self) -> Result<Arc<[Category]>, TidalError> {
@@ -1879,6 +2033,136 @@ mod tests {
 		let mut h2 = DefaultHasher::new();
 		borrowed.hash(&mut h2);
 		assert_eq!(h1.finish(), h2.finish());
+	}
+
+	#[tokio::test]
+	async fn collection_pages_follow_actual_offsets_and_server_limits() {
+		for total in [Some(7), None] {
+			let mut offsets = Vec::new();
+			let result = collect_pages(|_, offset| {
+				offsets.push(offset);
+				async move {
+					Ok(SearchResultItems {
+						items: (offset..(offset + 3).min(7)).collect(),
+						offset: Some(offset as i32),
+						limit: Some(3),
+						total_number_of_items: total,
+					})
+				}
+			})
+			.await
+			.expect("collection");
+			assert_eq!(result, [0, 1, 2, 3, 4, 5, 6]);
+			assert_eq!(offsets, [0, 3, 6]);
+		}
+		let repeated = collect_pages(|_, _| async {
+			Ok(SearchResultItems {
+				items: vec![7],
+				offset: Some(0),
+				limit: Some(1),
+				total_number_of_items: Some(2),
+			})
+		})
+		.await;
+		assert!(matches!(repeated, Err(TidalError::Unexpected(_))));
+	}
+
+	fn browsing_api(server: &MockServer, country: &str) -> TidalApi {
+		let session = Session::new(
+			SessionOptions {
+				country_code: Some(country.to_owned()),
+				access_token: Some("tok".into()),
+				credentials: Some(TidalCredentials::new("api-tok", "cid", "csec")),
+				..Default::default()
+			},
+			None,
+		)
+		.with_test_endpoints(server.base_url.clone(), server.base_url.clone());
+		TidalApi::new(Arc::new(session), false)
+	}
+
+	#[tokio::test]
+	async fn genre_totals_coalesce_per_country_and_use_metadata_only_requests() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				if req.path.starts_with("/genres/R%26B/albums?") && req.path.contains("limit=3") {
+					return MockResponse::json(
+						200,
+						r#"{"totalNumberOfItems":8,"items":[{"id":37}]}"#,
+					);
+				}
+				assert!(req.path.contains("limit=0"), "{}", req.path);
+				assert!(req.path.contains("offset=0"));
+				let total = if req.path.starts_with("/genres/R%26B/tracks?") {
+					270
+				} else {
+					283
+				};
+				MockResponse::json(
+					200,
+					format!(r#"{{"totalNumberOfItems":{total},"items":[]}}"#),
+				)
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "COUNTS_TEST_A");
+		let genre = Category {
+			path: "R&B".into(),
+			has_albums: Some(true),
+			has_tracks: Some(true),
+			..Default::default()
+		};
+		let (a, b) = tokio::join!(api.get_genre_totals(&genre), api.get_genre_totals(&genre));
+		let (a, b) = (a.expect("first lookup"), b.expect("coalesced lookup"));
+		assert_eq!((a.songs, b.albums), (270, 283));
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+		let other = browsing_api(&server, "COUNTS_TEST_B");
+		let albums = other.get_genre_albums("R&B", 3, 0).await.expect("albums");
+		assert_eq!(albums.items[0].id, 37);
+		let albums_only = Category {
+			has_tracks: Some(false),
+			..genre
+		};
+		let counts = other
+			.get_genre_totals(&albums_only)
+			.await
+			.expect("stored album count");
+		assert_eq!((counts.songs, counts.albums), (0, 8));
+		assert_eq!(calls.load(Ordering::SeqCst), 3);
+	}
+
+	#[tokio::test]
+	async fn album_reviews_cache_both_found_and_missing_text() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				if req.path.starts_with("/albums/18/review?") {
+					MockResponse::json(200, r#"{"text":"Review.","summary":"Summary."}"#)
+				} else {
+					MockResponse::json(404, "{}")
+				}
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "REVIEWS_TEST");
+		for _ in 0..2 {
+			assert_eq!(
+				api.get_album_review(18).await.expect("review").as_deref(),
+				Some("Review.")
+			);
+			assert!(
+				api.get_album_review(19)
+					.await
+					.expect("missing review")
+					.is_none()
+			);
+		}
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
 	}
 
 	#[tokio::test]

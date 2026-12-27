@@ -36,6 +36,7 @@ const EXTENSIONS: &[OpenSubsonicExtension] = &[
 	extension("songLyrics"),
 	extension("formPost"),
 	extension("indexBasedQueue"),
+	extension("topSongsByArtistId"),
 ];
 
 pub async fn get_open_subsonic_extensions() -> impl Responder {
@@ -121,7 +122,8 @@ mod tests {
 			serde_json::json!([
 				{ "name": "songLyrics", "versions": [1] },
 				{ "name": "formPost", "versions": [1] },
-				{ "name": "indexBasedQueue", "versions": [1] }
+				{ "name": "indexBasedQueue", "versions": [1] },
+				{ "name": "topSongsByArtistId", "versions": [1] }
 			])
 		);
 	}

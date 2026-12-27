@@ -1,8 +1,9 @@
 use actix_web::{Responder, web};
 use serde::Deserialize;
 
+use crate::api::subsonic::browsing::LibraryQuery;
 use crate::api::subsonic::mapping::{
-	map_tidal_album_into_subsonic_with_starred, map_tidal_album_ref_with_starred,
+	format_date, map_tidal_album_into_subsonic_with_starred, map_tidal_album_ref_with_starred,
 	map_tidal_artist_into_subsonic_with_starred, map_tidal_artist_ref_with_starred,
 	map_tidal_track_into_subsonic_with_starred, map_tidal_track_ref_with_starred,
 };
@@ -10,14 +11,59 @@ use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{Starred, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::DbManager;
-use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, TRACK_CACHE};
+use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, TRACK_CACHE, collect_pages};
+use crate::tidal::error::TidalError;
+use crate::tidal::models::FavoriteItem;
 use crate::util::http_client::QsQuery;
 
+fn visible_favorites<T>(
+	result: Result<Vec<FavoriteItem<T>>, TidalError>,
+	kind: &'static str,
+	visible: impl Fn(&T) -> bool,
+) -> Vec<FavoriteItem<T>> {
+	let mut items = result.unwrap_or_else(|error| {
+		tracing::warn!(kind, %error, "Failed to fetch Tidal favorites");
+		Vec::new()
+	});
+	items.retain(|favorite| visible(&favorite.item));
+	items.sort_unstable_by(|a, b| b.created.cmp(&a.created));
+	items
+}
+
+fn favorite_date(created: &str, cached: Option<String>) -> Option<String> {
+	let date = format_date(Some(created));
+	if date.is_empty() { cached } else { Some(date) }
+}
+
+pub(super) fn map_favorite_albums(
+	albums: Vec<FavoriteItem<crate::tidal::models::Album>>,
+	ctx: &SubsonicContext,
+) -> Vec<super::models::Album> {
+	let lookup = ctx.starred_lookup();
+	let starred = lookup.read();
+	albums
+		.into_iter()
+		.map(|fav| {
+			let mut album = if ALBUM_CACHE.contains_key(&fav.item.id) {
+				map_tidal_album_into_subsonic_with_starred(fav.item, &starred, None)
+			} else {
+				map_tidal_album_ref_with_starred(&fav.item.into_cached_arc(), &starred, None)
+			};
+			album.starred = favorite_date(&fav.created, album.starred);
+			album
+		})
+		.collect()
+}
+
 pub async fn get_starred(
+	query: QsQuery<LibraryQuery>,
 	req: actix_web::HttpRequest,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> impl Responder {
+	if let Some(error) = query.music_folder_id.error() {
+		return error;
+	}
 	let api = &subsonic_ctx.tidal_api;
 
 	if subsonic_ctx.use_favorites {
@@ -30,7 +76,7 @@ pub async fn get_starred(
 				.get_local_favorite_tracks(&subsonic_ctx.user)
 				.await
 				.unwrap_or_default();
-			crate::util::fetch_concurrently(track_ids, 50, |id_str| async move {
+			crate::util::fetch_concurrently(track_ids, 8, |id_str| async move {
 				let id = id_str
 					.parse::<i64>()
 					.map_err(
@@ -60,7 +106,7 @@ pub async fn get_starred(
 				.get_local_favorite_albums(&subsonic_ctx.user)
 				.await
 				.unwrap_or_default();
-			crate::util::fetch_concurrently(album_ids, 50, |id_str| async move {
+			crate::util::fetch_concurrently(album_ids, 8, |id_str| async move {
 				let id = id_str
 					.parse::<i64>()
 					.map_err(
@@ -88,7 +134,7 @@ pub async fn get_starred(
 				.get_local_favorite_artists(&subsonic_ctx.user)
 				.await
 				.unwrap_or_default();
-			crate::util::fetch_concurrently(artist_ids, 50, |id_str| async move {
+			crate::util::fetch_concurrently(artist_ids, 8, |id_str| async move {
 				let id = id_str
 					.parse::<i64>()
 					.map_err(
@@ -129,113 +175,56 @@ pub async fn get_starred(
 	}
 
 	if let Some(user_id) = api.user_id() {
-		let (fav_tracks_res, fav_albums_res, fav_artists_res) = tokio::join!(
-			api.get_favorite_tracks(user_id, 5000, 0),
-			api.get_favorite_albums(user_id, 500, 0),
-			api.get_favorite_artists(user_id, 500, 0),
+		let (tracks, albums, artists) = tokio::join!(
+			collect_pages(|limit, offset| api.get_favorite_tracks(user_id, limit, offset)),
+			collect_pages(|limit, offset| api.get_favorite_albums(user_id, limit, offset)),
+			collect_pages(|limit, offset| api.get_favorite_artists(user_id, limit, offset)),
 		);
+
+		let tracks = visible_favorites(tracks, "tracks", |t| {
+			subsonic_ctx.visibility.allows_track(t)
+		});
+		let albums = visible_favorites(albums, "albums", |a| {
+			subsonic_ctx.visibility.allows_album(a)
+		});
+		let artists = visible_favorites(artists, "artists", |a| {
+			subsonic_ctx.visibility.allows_artist(a)
+		});
 
 		let starred_lookup = subsonic_ctx.starred_lookup();
 		let starred = starred_lookup.read();
-
-		let songs = match fav_tracks_res {
-			Ok(mut fav_tracks) => {
-				if !subsonic_ctx.visibility.is_empty() {
-					fav_tracks
-						.items
-						.retain(|fav| subsonic_ctx.visibility.allows_track(&fav.item));
-				}
-				fav_tracks
-					.items
-					.sort_unstable_by(|a, b| b.created.cmp(&a.created));
-				let mut out = Vec::with_capacity(fav_tracks.items.len());
-				for fav in fav_tracks.items {
-					let track = fav.item;
-					if !TRACK_CACHE.contains_key(&track.id) {
-						let cached = track.into_cached_arc();
-						out.push(map_tidal_track_ref_with_starred(
-							&cached, &starred, None, None,
-						));
-					} else {
-						out.push(map_tidal_track_into_subsonic_with_starred(
-							track, &starred, None, None,
-						));
-					}
-				}
-				out
-			}
-			Err(error) => {
-				tracing::warn!(
-					user = %subsonic_ctx.user,
-					error = %error,
-					"Failed to fetch Tidal favorite tracks"
-				);
-				Vec::new()
-			}
-		};
-
-		let albums = match fav_albums_res {
-			Ok(fav_albums) => {
-				let mut out = Vec::with_capacity(fav_albums.items.len());
-				for fav in fav_albums.items {
-					let tidal_album = fav.item;
-					if !subsonic_ctx.visibility.allows_album(&tidal_album) {
-						continue;
-					}
-					if !ALBUM_CACHE.contains_key(&tidal_album.id) {
-						let cached = tidal_album.into_cached_arc();
-						out.push(map_tidal_album_ref_with_starred(&cached, &starred, None));
-					} else {
-						out.push(map_tidal_album_into_subsonic_with_starred(
-							tidal_album,
-							&starred,
-							None,
-						));
-					}
-				}
-				out
-			}
-			Err(error) => {
-				tracing::warn!(
-					user = %subsonic_ctx.user,
-					error = %error,
-					"Failed to fetch Tidal favorite albums"
-				);
-				Vec::new()
-			}
-		};
-
-		let artists = match fav_artists_res {
-			Ok(fav_artists) => {
-				let mut out = Vec::with_capacity(fav_artists.items.len());
-				for fav in fav_artists.items {
-					let tidal_artist = fav.item;
-					if !subsonic_ctx.visibility.allows_artist(&tidal_artist) {
-						continue;
-					}
-					if !ARTIST_CACHE.contains_key(&tidal_artist.id) {
-						let cached = tidal_artist.into_cached_arc();
-						out.push(map_tidal_artist_ref_with_starred(&cached, &starred));
-					} else {
-						out.push(map_tidal_artist_into_subsonic_with_starred(
-							tidal_artist,
-							&starred,
-						));
-					}
-				}
-				out
-			}
-			Err(error) => {
-				tracing::warn!(
-					user = %subsonic_ctx.user,
-					error = %error,
-					"Failed to fetch Tidal favorite artists"
-				);
-				Vec::new()
-			}
-		};
+		let songs = tracks
+			.into_iter()
+			.map(|fav| {
+				let mut song = if TRACK_CACHE.contains_key(&fav.item.id) {
+					map_tidal_track_into_subsonic_with_starred(fav.item, &starred, None, None)
+				} else {
+					map_tidal_track_ref_with_starred(
+						&fav.item.into_cached_arc(),
+						&starred,
+						None,
+						None,
+					)
+				};
+				song.starred = favorite_date(&fav.created, song.starred);
+				song
+			})
+			.collect();
+		let artists = artists
+			.into_iter()
+			.map(|fav| {
+				let mut artist = if ARTIST_CACHE.contains_key(&fav.item.id) {
+					map_tidal_artist_into_subsonic_with_starred(fav.item, &starred)
+				} else {
+					map_tidal_artist_ref_with_starred(&fav.item.into_cached_arc(), &starred)
+				};
+				artist.starred = favorite_date(&fav.created, artist.starred);
+				artist
+			})
+			.collect();
 
 		drop(starred);
+		let albums = map_favorite_albums(albums, &subsonic_ctx);
 
 		let starred_node = Starred {
 			song: songs,
@@ -533,6 +522,31 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn remote_favorites_use_the_upstream_timestamp_even_before_preload() {
+		assert_eq!(
+			favorite_date("2025-12-10T13:00:00Z", None).as_deref(),
+			Some("2025-12-10T13:00:00+00:00")
+		);
+		assert_eq!(
+			favorite_date("", Some("existing".into())).as_deref(),
+			Some("existing")
+		);
+		let raw = ["2024", "2026", "2025"]
+			.into_iter()
+			.enumerate()
+			.map(|(item, created)| FavoriteItem {
+				item,
+				created: created.into(),
+			})
+			.collect();
+		let visible = visible_favorites(Ok(raw), "track", |&item| item != 1);
+		assert_eq!(
+			visible.iter().map(|fav| fav.item).collect::<Vec<_>>(),
+			[2, 0]
+		);
+	}
+
+	#[test]
 	fn test_star_query_multi_value_parsing() {
 		let qs = "u=alice&v=1.16.1&id=101&id=202&id=101&albumId=301&albumId=302&artistId=401,402";
 		let query: StarQuery = serde_qs::from_str(qs).unwrap();
@@ -549,7 +563,6 @@ mod tests {
 			vec![("401".to_string(), 401), ("402".to_string(), 402)]
 		);
 
-		// Single values and invalid entries filtered out cleanly
 		let single: StarQuery =
 			serde_qs::from_str("id=555&albumId=not_a_number&artistId=777").unwrap();
 		assert_eq!(
@@ -562,7 +575,6 @@ mod tests {
 			vec![("777".to_string(), 777)]
 		);
 
-		// Missing all IDs
 		let empty: StarQuery = serde_qs::from_str("u=alice&v=1.16.1").unwrap();
 		assert!(parse_star_ids_owned(empty.id).is_empty());
 		assert!(parse_star_ids_owned(empty.album_id).is_empty());

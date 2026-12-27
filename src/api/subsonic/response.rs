@@ -807,7 +807,7 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 			cap = cap.saturating_add(entries.len().saturating_mul(512));
 		}
 	}
-	if let Some(similar) = &resp.similar_songs {
+	if let Some(similar) = resp.similar_songs.as_ref().or(resp.similar_songs2.as_ref()) {
 		cap = cap.saturating_add(similar.song.len().saturating_mul(512));
 	}
 	if let Some(indexes) = &resp.indexes {
@@ -1384,6 +1384,7 @@ mod tests {
 				Child::from_album(album, "30"),
 				Child::from_song(song, "20"),
 			]),
+			..Directory::default()
 		});
 
 		let json_req = test::TestRequest::get()
@@ -1616,6 +1617,7 @@ mod tests {
 				Child::from_album(album, "300"),
 				Child::from_song(song, "200"),
 			]),
+			..Directory::default()
 		});
 
 		let mut streamed = Vec::with_capacity(estimate_response_capacity(&wrapper.response));

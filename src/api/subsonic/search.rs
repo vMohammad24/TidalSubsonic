@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+use crate::api::subsonic::browsing::MusicFolderFilter;
 use crate::api::subsonic::mapping::{
 	map_tidal_album_ref_with_starred, map_tidal_artist_ref_with_starred,
 	map_tidal_track_ref_with_starred,
@@ -39,6 +40,8 @@ struct VisibleSearchResults {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchQuery {
+	#[serde(default)]
+	pub music_folder_id: MusicFolderFilter,
 	pub query: Option<String>,
 	pub artist_count: Option<i32>,
 	pub artist_offset: Option<i32>,
@@ -67,6 +70,9 @@ async fn handle_search(
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	version: u8,
 ) -> impl Responder {
+	if let Some(error) = query.music_folder_id.error() {
+		return error.customize();
+	}
 	let api = &subsonic_ctx.tidal_api;
 	let song_limit = query.song_count.unwrap_or(20).clamp(0, 500) as usize;
 	let album_limit = query.album_count.unwrap_or(20).clamp(0, 500) as usize;
@@ -75,6 +81,14 @@ async fn handle_search(
 	let song_offset = query.song_offset.unwrap_or(0).max(0) as usize;
 	let album_offset = query.album_offset.unwrap_or(0).max(0) as usize;
 	let artist_offset = query.artist_offset.unwrap_or(0).max(0) as usize;
+
+	let target = |offset: usize, limit| {
+		if limit == 0 {
+			0
+		} else {
+			offset.saturating_add(limit)
+		}
+	};
 
 	let (songs, albums, artists): (Vec<_>, Vec<_>, Vec<_>) = if let Some(q) = query
 		.query
@@ -86,9 +100,9 @@ async fn handle_search(
 			q,
 			&subsonic_ctx.visibility,
 			SearchTargets {
-				songs: song_offset.saturating_add(song_limit),
-				albums: album_offset.saturating_add(album_limit),
-				artists: artist_offset.saturating_add(artist_limit),
+				songs: target(song_offset, song_limit),
+				albums: target(album_offset, album_limit),
+				artists: target(artist_offset, artist_limit),
 			},
 		)
 		.await
@@ -375,7 +389,7 @@ impl<T> Ord for CachedEntry<T> {
 	}
 }
 
-fn paginate_cache<T, P, M, R>(
+pub(super) fn paginate_cache<T, P, M, R>(
 	cache: &moka::sync::Cache<i64, Arc<T>>,
 	offset: usize,
 	limit: usize,
@@ -477,7 +491,6 @@ mod tests {
 		cache.run_pending_tasks();
 
 		let page = paginate_cache(&cache, 1, 3, |v| *v % 100 != 0, |v| *v);
-		// Allowed IDs sorted: 5 (50), 15 (150), 25 (250), 35 (350) -> skip 1, take 3
 		assert_eq!(page, vec![150, 250, 350]);
 
 		let all = paginate_cache(&cache, 0, 20, |_| true, |v| *v);

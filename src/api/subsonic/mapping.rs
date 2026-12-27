@@ -1026,6 +1026,7 @@ mod tests {
 				Child::from_album(album, "15"),
 				Child::from_song(song, "114"),
 			]),
+			..Default::default()
 		});
 		let json = serde_json::to_value(&wrapper.response)?;
 		let album = &json["directory"]["child"][0];

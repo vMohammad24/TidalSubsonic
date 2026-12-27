@@ -57,6 +57,7 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 	sub_route!(scope, "/getIndexes", browsing::get_indexes);
 	sub_route!(scope, "/getTopSongs", browsing::get_top_songs);
 	sub_route!(scope, "/getSimilarSongs", browsing::get_similar_songs);
+	sub_route!(scope, "/getSimilarSongs2", browsing::get_similar_songs);
 	sub_route!(scope, "/getArtists", browsing::get_artists);
 	sub_route!(scope, "/getArtistInfo", browsing::get_artist_info);
 	sub_route!(scope, "/getArtistInfo2", browsing::get_artist_info);
