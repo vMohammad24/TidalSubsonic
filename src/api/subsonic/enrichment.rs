@@ -140,12 +140,7 @@ impl SubsonicResponseWrapper {
 		};
 		self.response.visit(&mut |item| {
 			if let Some(key) = item.key() {
-				item.apply(
-					&ctx.tidal_api,
-					key.1,
-					states.get(&key),
-					catalog.get(&key).map(AsRef::as_ref),
-				);
+				item.apply(&ctx.tidal_api, key.1, states.get(&key), catalog.get(&key));
 			}
 		});
 	}
