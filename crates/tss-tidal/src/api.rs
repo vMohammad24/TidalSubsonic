@@ -1,4 +1,5 @@
 pub mod catalog;
+mod playlists;
 
 use crate::stack_buf::{IntBuf, StackStr};
 use crate::tidal::{
@@ -8,9 +9,9 @@ use crate::tidal::{
 		set_favorites_compact_map,
 	},
 	models::{
-		Album, Artist, ArtistBio, Category, JsonApiDocument, Lyrics, MixEndpointResponse,
-		MixIncluded, MixPlaylistInfo, MixPlaylistResource, Playlist, PlaylistDetailIncluded,
-		SearchResult, SearchResultItems, Track, TrackContributor, entities::ArtworkAttrs,
+		Album, Artist, ArtistBio, Category, Lyrics, MixEndpointResponse, MixIncluded,
+		MixPlaylistInfo, MixPlaylistResource, Playlist, SearchResult, SearchResultItems, Track,
+		TrackContributor, entities::ArtworkAttrs,
 	},
 	session::{ApiVersion, Session},
 };
@@ -936,76 +937,6 @@ impl TidalApi {
 		value.is_empty().then_some(total)
 	}
 
-	pub async fn get_openapi_playlist_detail(
-		&self,
-		playlist_id: &str,
-	) -> Result<crate::tidal::models::entities::PlaylistDetail, TidalError> {
-		let playlist_id = encode_path_segment(playlist_id)?;
-		let mut path = StackStr::<96>::new();
-		path.push_str("/playlists/");
-		path.push_str(&playlist_id);
-
-		let doc = self
-			.session
-			.request::<JsonApiDocument<crate::tidal::models::PlaylistAttributesV2, PlaylistDetailIncluded>>(
-				Method::GET,
-				path.as_str(),
-				Some(&[("include", "items,coverArt")]),
-				None,
-				ApiVersion::OpenApi,
-			)
-			.await?;
-
-		let attrs = doc.data.attributes;
-		let mut duration_secs: i64 = 0;
-		let initial_cap = attrs
-			.number_of_items
-			.and_then(|n| usize::try_from(n).ok())
-			.unwrap_or(0);
-		let mut track_ids = Vec::with_capacity(initial_cap);
-		let mut cover_art: Option<String> = None;
-
-		if let Some(included) = doc.included {
-			for item in included {
-				match item {
-					PlaylistDetailIncluded::Track { id, attributes } => {
-						track_ids.push(id);
-						if let Some(duration) = attributes
-							.duration
-							.as_deref()
-							.and_then(Self::playlist_duration)
-						{
-							duration_secs = duration_secs.saturating_add(duration);
-						}
-					}
-					PlaylistDetailIncluded::Artwork { attributes } => {
-						if cover_art.is_none() {
-							cover_art = best_artwork_url_owned(attributes);
-						}
-					}
-					PlaylistDetailIncluded::Unknown => {}
-				}
-			}
-		}
-
-		Ok(crate::tidal::models::entities::PlaylistDetail {
-			id: doc.data.id,
-			name: attrs.name,
-			description: attrs.description,
-			created: attrs.created,
-			last_updated: attrs.last_updated,
-			public_playlist: playlist_public(attrs.access_type.as_deref()),
-			song_count: attrs.number_of_items.unwrap_or(track_ids.len() as i32),
-			duration_secs: attrs
-				.duration
-				.as_deref()
-				.and_then(Self::playlist_duration)
-				.unwrap_or(duration_secs),
-			cover_art,
-			track_ids,
-		})
-	}
-
 	pub fn get_image_url(&self, id: &str, width: u32, height: u32) -> String {
 		const PREFIX: &str = "https://resources.tidal.com/images/";
 		let mut w_buf = IntBuf::new();
@@ -1024,25 +955,6 @@ impl TidalApi {
 		out.push_str(h_str);
 		out.push_str(".jpg");
 		out
-	}
-
-	pub async fn get_user_playlists(
-		&self,
-		user_id: i64,
-	) -> Result<crate::tidal::models::SearchResultItems<Playlist>, TidalError> {
-		let mut path = StackStr::<64>::new();
-		path.push_str("/users/");
-		path.push_i64(user_id);
-		path.push_str("/playlists");
-		self.session
-			.request::<crate::tidal::models::SearchResultItems<Playlist>>(
-				Method::GET,
-				path.as_str(),
-				None,
-				None,
-				ApiVersion::V1,
-			)
-			.await
 	}
 
 	pub async fn search_arc(
@@ -2092,7 +2004,7 @@ mod tests {
 		assert!(matches!(repeated, Err(TidalError::Unexpected(_))));
 	}
 
-	fn browsing_api(server: &MockServer, country: &str) -> TidalApi {
+	pub(super) fn browsing_api(server: &MockServer, country: &str) -> TidalApi {
 		let session = Session::new(
 			SessionOptions {
 				country_code: Some(country.to_owned()),
@@ -2281,7 +2193,8 @@ mod tests {
 						r#"{"data":{"type":"playlists","id":"m-daily",
 						"attributes":{"name":"Daily","accessType":"PRIVATE",
 						"createdAt":"2026-01-01T00:00:00Z","lastModifiedAt":"2026-01-02T00:00:00Z",
-						"duration":"PT1H2M3S","numberOfItems":15}}}"#,
+						"duration":"PT1H2M3S","numberOfItems":15},
+						"relationships":{"items":{"data":[{"type":"tracks","id":"31"}]}}}}"#,
 					)
 				} else if req.path.starts_with("/userDiscoveryMixes/me") {
 					MockResponse::json(
