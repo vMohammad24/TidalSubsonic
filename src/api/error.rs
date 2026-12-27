@@ -23,17 +23,22 @@ pub enum AppError {
 	Internal(String),
 }
 
+pub(crate) fn upstream_response(error: &TidalError) -> (i32, &'static str) {
+	match error {
+		TidalError::ResourceNotFound(..) | TidalError::ApiError(404, _) => (70, "Item not found"),
+		TidalError::RateLimit | TidalError::RateLimitAfter(_) | TidalError::ApiError(429, _) => {
+			(0, "Tidal rate limit exceeded")
+		}
+		_ => (0, "Upstream dependency failed"),
+	}
+}
+
 impl AppError {
 	pub fn into_subsonic_code_and_msg(self) -> (i32, std::borrow::Cow<'static, str>) {
 		match self {
-			AppError::Tidal(e) => {
-				tracing::error!("Upstream Tidal Error: {:?}", e);
-				let msg = if cfg!(debug_assertions) {
-					format!("Tidal API Error: {:?}", e).into()
-				} else {
-					"Upstream dependency failed".into()
-				};
-				(0, msg)
+			AppError::Tidal(error) => {
+				let (code, message) = upstream_response(&error);
+				(code, message.into())
 			}
 			AppError::Database(e) => {
 				tracing::error!("Database Error: {:?}", e);
@@ -50,6 +55,23 @@ impl AppError {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn upstream_errors_preserve_not_found_without_exposing_upstream_payloads() {
+		for (upstream, expected) in [
+			(
+				TidalError::ResourceNotFound("track".into(), "hidden".into()),
+				70,
+			),
+			(TidalError::ApiError(404, "hidden".into()), 70),
+			(TidalError::ApiError(500, "hidden".into()), 0),
+			(TidalError::RateLimitAfter(60), 0),
+		] {
+			let (code, message) = AppError::Tidal(upstream).into_subsonic_code_and_msg();
+			assert_eq!(code, expected);
+			assert!(!message.contains("hidden"));
+		}
+	}
 
 	#[test]
 	fn test_app_error_subsonic_code_mapping() {

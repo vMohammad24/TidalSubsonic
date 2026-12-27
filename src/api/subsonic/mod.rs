@@ -142,10 +142,15 @@ mod tests {
 		let app = test::init_service(App::new().configure(config)).await;
 		for req in [
 			test::TestRequest::get().uri("/rest/getOpenSubsonicExtensions.view?f=json"),
+			test::TestRequest::get().uri("/rest/getOpenSubsonicExtensions?u=expired&f=json"),
 			test::TestRequest::post()
 				.uri("/rest/getOpenSubsonicExtensions")
 				.insert_header((header::CONTENT_TYPE, "application/x-www-form-urlencoded"))
 				.set_payload("f=json"),
+			test::TestRequest::post()
+				.uri("/rest/getOpenSubsonicExtensions.view")
+				.insert_header((header::CONTENT_TYPE, "application/x-www-form-urlencoded"))
+				.set_payload("u=alice&p=wrong&f=json"),
 		] {
 			let body: serde_json::Value =
 				test::call_and_read_body_json(&app, req.to_request()).await;
@@ -163,7 +168,7 @@ mod tests {
 			"/rest/ping?f=json",
 			"/rest/ping.view?f=json",
 			"/rest/getLicense?f=json",
-			"/rest/getOpenSubsonicExtensions?f=json",
+			"/rest/tokenInfo?f=json",
 		] {
 			let get_req = test::TestRequest::get()
 				.uri(uri)

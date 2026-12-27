@@ -666,8 +666,15 @@ where
 
 		Box::pin(async move {
 			let path = req.path().strip_suffix(".view").unwrap_or(req.path());
-			let allow_anonymous =
-				path.ends_with("/getCoverArt") || path.ends_with("/getOpenSubsonicExtensions");
+			let discovery = path.ends_with("/getOpenSubsonicExtensions");
+			let cover_art = path.ends_with("/getCoverArt");
+			let authenticate = |req: &ServiceRequest, query: &str| {
+				if discovery {
+					FastAuthOutcome::Public
+				} else {
+					evaluate_auth_sync(req, query, cover_art)
+				}
+			};
 
 			let outcome = if is_form_urlencoded(&req) {
 				let form_body = match read_form_body(&mut req).await {
@@ -694,11 +701,11 @@ where
 						s
 					}
 				};
-				let outcome = evaluate_auth_sync(&req, &merged, allow_anonymous);
+				let outcome = authenticate(&req, &merged);
 				req.extensions_mut().insert(MergedQueryString(merged));
 				outcome
 			} else {
-				evaluate_auth_sync(&req, req.query_string(), allow_anonymous)
+				authenticate(&req, req.query_string())
 			};
 
 			let (username, format, use_playlists, use_favorites, use_event_batch, span) =
@@ -1147,7 +1154,6 @@ mod tests {
 		)
 		.await;
 
-		// Credentials + f=json supplied purely in application/x-www-form-urlencoded body
 		let req_auth = test::TestRequest::post()
 			.uri("/rest/ping")
 			.peer_addr(SocketAddr::new(
@@ -1164,10 +1170,8 @@ mod tests {
 		assert_eq!(res_auth.status(), actix_web::http::StatusCode::OK);
 		let json_val: serde_json::Value = test::read_body_json(res_auth).await;
 		assert_eq!(json_val["subsonic-response"]["status"], "failed");
-		// Code 40 (not 10) proves u and p were extracted from the POST form body, and JSON proves f=json was merged.
 		assert_eq!(json_val["subsonic-response"]["error"]["code"], 40);
 
-		// URL query string + form body merged and forwarded to QsQuery handler
 		let req_merged = test::TestRequest::post()
 			.uri("/rest/getCoverArt?size=300")
 			.peer_addr(SocketAddr::new(

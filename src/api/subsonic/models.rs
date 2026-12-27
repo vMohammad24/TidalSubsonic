@@ -918,13 +918,9 @@ impl SubsonicResponseWrapper {
 		resp
 	}
 
-	pub fn from_upstream_error<E: std::fmt::Debug>(err: &E) -> Self {
-		let msg: Cow<'static, str> = if cfg!(debug_assertions) {
-			Cow::Owned(format!("Tidal API Error: {:?}", err))
-		} else {
-			Cow::Borrowed("Upstream dependency failed")
-		};
-		Self::error(0, msg)
+	pub fn from_upstream_error(err: &crate::tidal::error::TidalError) -> Self {
+		let (code, message) = crate::api::error::upstream_response(err);
+		Self::error(code, message)
 	}
 
 	pub fn with_lyrics(mut self, lyrics: SubsonicLyrics) -> Self {
