@@ -1,10 +1,8 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use moka::future::Cache;
-
-use super::upstream::fetch_upstream_once_bytes;
 
 const COVER_ART_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const COVER_ART_MAX_CACHED_BYTES: usize = 2 * 1024 * 1024;
@@ -123,25 +121,155 @@ pub async fn fetch_cover_art(
 	size: CoverArtSize,
 ) -> Option<Bytes> {
 	let url = resolve_tidal_cover_art_url(cover_ref, size)?;
-	if let Some(cached) = COVER_ART_CACHE.get(&url).await {
-		return Some(cached);
+	fetch_cover_url(client, &url).await
+}
+
+enum UncachedCover {
+	Unavailable,
+	Large(Bytes),
+}
+
+async fn fetch_cover_url(client: &reqwest::Client, url: &str) -> Option<Bytes> {
+	let result = COVER_ART_CACHE
+		.try_get_with_by_ref(url, async {
+			let bytes = read_cover(client, url, COVER_ART_MAX_FETCH_BYTES)
+				.await
+				.filter(|bytes| !bytes.is_empty())
+				.ok_or(UncachedCover::Unavailable)?;
+			if bytes.len() > COVER_ART_MAX_CACHED_BYTES {
+				return Err(UncachedCover::Large(bytes));
+			}
+			Ok(bytes)
+		})
+		.await;
+	match result {
+		Ok(bytes) => Some(bytes),
+		Err(miss) => match miss.as_ref() {
+			UncachedCover::Unavailable => None,
+			UncachedCover::Large(bytes) => Some(bytes.clone()),
+		},
 	}
-	let bytes = fetch_upstream_once_bytes(client, &url, None, Duration::from_secs(3))
+}
+
+async fn read_cover(client: &reqwest::Client, url: &str, limit: usize) -> Option<Bytes> {
+	let mut response = client
+		.get(url)
+		.timeout(Duration::from_secs(3))
+		.send()
 		.await
-		.ok()
-		.map(|res| res.bytes)?;
-	if bytes.len() > COVER_ART_MAX_FETCH_BYTES {
+		.ok()?;
+	if response.status() != reqwest::StatusCode::OK {
 		return None;
 	}
-	if !bytes.is_empty() && bytes.len() <= COVER_ART_MAX_CACHED_BYTES {
-		COVER_ART_CACHE.insert(url, bytes.clone()).await;
+	if let Some(length) = response.content_length() {
+		if length > limit as u64 {
+			return None;
+		}
+		return response
+			.bytes()
+			.await
+			.ok()
+			.filter(|bytes| bytes.len() as u64 == length);
 	}
-	Some(bytes)
+	let first = response.chunk().await.ok()??;
+	if first.len() > limit {
+		return None;
+	}
+	let Some(next) = response.chunk().await.ok()? else {
+		return Some(first);
+	};
+	if next.len() > limit - first.len() {
+		return None;
+	}
+	let mut bytes = BytesMut::with_capacity(first.len() + next.len());
+	bytes.extend_from_slice(&first);
+	bytes.extend_from_slice(&next);
+	while let Some(next) = response.chunk().await.ok()? {
+		if next.len() > limit - bytes.len() {
+			return None;
+		}
+		bytes.extend_from_slice(&next);
+	}
+	Some(bytes.freeze())
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::net::TcpListener;
+
+	async fn fixture(response: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+		let listener = TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("bind fixture");
+		let url = format!("http://{}/cover", listener.local_addr().expect("address"));
+		let server = tokio::spawn(async move {
+			let (mut client, _) = listener.accept().await.expect("fixture connection");
+			drop(listener);
+			let mut buf = [0; 1024];
+			let size = client.read(&mut buf).await.expect("fixture request");
+			assert!(size > 0);
+			client.write_all(response).await.expect("fixture response");
+			let _ = client.read(&mut buf).await;
+		});
+		(url, server)
+	}
+
+	#[tokio::test]
+	async fn cover_rejects_oversize_responses_before_the_body_finishes() {
+		let client = reqwest::Client::builder()
+			.no_proxy()
+			.build()
+			.expect("client");
+		for response in [
+			b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n".as_slice(),
+			b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n4\r\n6789\r\n",
+		] {
+			let (url, server) = fixture(response).await;
+			let result = tokio::time::timeout(Duration::from_secs(1), read_cover(&client, &url, 8))
+				.await
+				.expect("stop at the limit without waiting for the last byte");
+			assert!(result.is_none());
+			server.abort();
+		}
+	}
+
+	#[tokio::test]
+	async fn cover_accepts_chunked_response_at_the_limit() {
+		let client = reqwest::Client::builder()
+			.no_proxy()
+			.build()
+			.expect("client");
+		let (url, server) = fixture(
+			b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+			  2\r\n12\r\n2\r\n34\r\n4\r\n5678\r\n0\r\n\r\n",
+		)
+		.await;
+		let bytes = read_cover(&client, &url, 8).await.expect("chunked cover");
+		assert_eq!(bytes.as_ref(), b"12345678");
+		server.abort();
+	}
+
+	#[tokio::test]
+	async fn cover_coalesces_concurrent_misses_and_reuses_cached_bytes() {
+		let client = reqwest::Client::builder()
+			.no_proxy()
+			.build()
+			.expect("client");
+		let (url, server) = fixture(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ncover").await;
+		let (a, b) = tokio::join!(
+			fetch_cover_url(&client, &url),
+			fetch_cover_url(&client, &url)
+		);
+		server.abort();
+		let first = a.expect("first");
+		assert_eq!(first.as_ref(), b"cover");
+		assert_eq!(first.as_ptr(), b.expect("second").as_ptr());
+		let hit = fetch_cover_url(&client, &url).await.expect("cached");
+		assert_eq!(first.as_ptr(), hit.as_ptr());
+		COVER_ART_CACHE.invalidate(url.as_str()).await;
+	}
 
 	#[test]
 	fn test_resolve_cover_art_sizes() {

@@ -141,7 +141,6 @@ impl RateLimiter {
 	}
 }
 
-/// Stack-allocated peer IP key (fits any IPv4/IPv6 address or `"unknown"` without heap allocation).
 pub struct PeerKeyBuf {
 	buf: [u8; 46],
 	len: usize,

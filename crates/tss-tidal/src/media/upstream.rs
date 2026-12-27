@@ -318,15 +318,6 @@ pub async fn fetch_upstream_once(
 	fetch_upstream_once_inner(client, url, range, timeout, true).await
 }
 
-pub(crate) async fn fetch_upstream_once_bytes(
-	client: &reqwest::Client,
-	url: &str,
-	range: Option<(u64, u64)>,
-	timeout: Duration,
-) -> Result<UpstreamResponse, ChunkError> {
-	fetch_upstream_once_inner(client, url, range, timeout, false).await
-}
-
 async fn fetch_upstream_once_inner(
 	client: &reqwest::Client,
 	url: &str,
@@ -1034,7 +1025,6 @@ async fn resolve_partial_bts_mp4_stream(
 		));
 	}
 
-	// Mp4PrefixLayout::NeedMoreBytes: accumulate only until `moov` finishes (or fallback).
 	let mut buffered_len = raw_first_bytes.len();
 	let mut chunks = vec![raw_first_bytes];
 	let mut layout = initial_layout;
@@ -1492,7 +1482,6 @@ mod tests {
 		.await
 		.unwrap();
 
-		// Only the initial chunk should have been fetched before returning the stream!
 		assert_eq!(hits.load(Ordering::SeqCst), 1);
 		assert!(!resolved.accept_ranges);
 

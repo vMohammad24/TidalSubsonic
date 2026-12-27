@@ -47,64 +47,79 @@ fn resolve_cover_art_size(size: Option<u32>) -> CoverArtSize {
 	}
 }
 
-pub async fn get_cover_art(
-	query: QsQuery<GetCoverArtQuery>,
-	req: actix_web::HttpRequest,
-) -> impl Responder {
-	let id = query.id.trim();
-	let cover_size = resolve_cover_art_size(query.size);
-
-	if let Some(image_url) = resolve_tidal_cover_art_url(id, cover_size) {
-		return HttpResponse::Found()
-			.append_header((header::LOCATION, image_url))
-			.finish();
+fn cover_lookup<T>(result: Result<T, TidalError>) -> Result<Option<T>, TidalError> {
+	match result {
+		Ok(value) => Ok(Some(value)),
+		Err(TidalError::ResourceNotFound(..)) => Ok(None),
+		Err(error) => Err(error),
 	}
+}
 
-	if let Ok(numeric_id) = id.parse::<i64>() {
-		let api = req
-			.extensions()
-			.get::<crate::api::subsonic::middleware::SubsonicContext>()
-			.map(|ctx| ctx.tidal_api.clone());
-
-		if let Some(api) = api {
-			let mut image_url = None;
-
-			if let Ok(track) = api.get_track_arc(numeric_id).await {
-				image_url = track
-					.album
-					.cover
-					.as_deref()
-					.and_then(|reference| resolve_tidal_cover_art_url(reference, cover_size));
-			}
-
-			if image_url.is_none()
-				&& let Ok(album) = api.get_album_arc(numeric_id).await
-			{
-				image_url = album
-					.cover
-					.as_deref()
-					.and_then(|reference| resolve_tidal_cover_art_url(reference, cover_size));
-			}
-
-			if image_url.is_none()
-				&& let Ok(artist) = api.get_artist_arc(numeric_id).await
-			{
-				image_url = artist
-					.picture
-					.as_deref()
-					.or(artist.selected_album_cover_fallback.as_deref())
-					.and_then(|reference| resolve_tidal_cover_art_url(reference, cover_size));
-			}
-
-			if let Some(image_url) = image_url {
-				return HttpResponse::Found()
-					.append_header((header::LOCATION, image_url))
-					.finish();
-			}
+async fn catalog_cover_url(
+	ctx: &super::middleware::SubsonicContext,
+	id: i64,
+	size: CoverArtSize,
+) -> Result<Option<String>, TidalError> {
+	if id <= 0 {
+		return Ok(None);
+	}
+	let api = &ctx.tidal_api;
+	let resolve = |reference: &str| resolve_tidal_cover_art_url(reference, size);
+	if let Some(track) = cover_lookup(api.get_track_arc(id).await)? {
+		if !ctx.visibility.allows_track(&track) {
+			return Ok(None);
+		}
+		if let Some(url) = track.album.cover.as_deref().and_then(resolve) {
+			return Ok(Some(url));
 		}
 	}
+	if let Some(album) = cover_lookup(api.get_album_arc(id).await)? {
+		if !ctx.visibility.allows_album(&album) {
+			return Ok(None);
+		}
+		if let Some(url) = album.cover.as_deref().and_then(resolve) {
+			return Ok(Some(url));
+		}
+	}
+	Ok(cover_lookup(api.get_artist_arc(id).await)?
+		.filter(|artist| ctx.visibility.allows_artist(artist))
+		.and_then(|artist| {
+			artist
+				.picture
+				.as_deref()
+				.or(artist.selected_album_cover_fallback.as_deref())
+				.and_then(resolve)
+		}))
+}
 
-	HttpResponse::NotFound().finish()
+pub async fn get_cover_art(query: QsQuery<GetCoverArtQuery>, req: HttpRequest) -> impl Responder {
+	let id = query.id.trim();
+	let size = resolve_cover_art_size(query.size);
+	let url = if let Ok(id) = id.parse::<i64>() {
+		let Some(ctx) = req
+			.extensions()
+			.get::<super::middleware::SubsonicContext>()
+			.cloned()
+		else {
+			return HttpResponse::NotFound().finish();
+		};
+		match catalog_cover_url(&ctx, id, size).await {
+			Ok(url) => url,
+			Err(TidalError::RateLimitAfter(seconds)) => {
+				return media_error_to_response(ChunkError::RateLimitAfter(seconds));
+			}
+			Err(TidalError::RateLimit) => return HttpResponse::TooManyRequests().finish(),
+			Err(_) => return HttpResponse::BadGateway().finish(),
+		}
+	} else {
+		resolve_tidal_cover_art_url(id, size)
+	};
+	match url {
+		Some(url) => HttpResponse::Found()
+			.insert_header((header::LOCATION, url))
+			.finish(),
+		None => HttpResponse::NotFound().finish(),
+	}
 }
 
 #[derive(Deserialize)]
@@ -1319,6 +1334,92 @@ mod tests {
 		);
 		assert_eq!(parse_range_header("bytes=0-10, 20-30"), None);
 		assert_eq!(parse_range_header("items=0-10"), None);
+	}
+
+	#[::core::prelude::v1::test]
+	fn cover_lookup_only_falls_back_on_missing_resources() {
+		let missing = TidalError::ResourceNotFound("track".into(), "12".into());
+		assert!(matches!(cover_lookup::<()>(Err(missing)), Ok(None)));
+		for error in [
+			TidalError::RateLimit,
+			TidalError::RateLimitAfter(30),
+			TidalError::Authentication(String::new()),
+			TidalError::ApiError(503, String::new()),
+		] {
+			assert!(cover_lookup::<()>(Err(error)).is_err());
+		}
+	}
+
+	#[actix_web::test]
+	async fn numeric_cover_requires_authentication_and_visible_metadata() {
+		use super::super::middleware::{SubsonicContext, SubsonicContextInner};
+		use super::super::visibility::VisibilityPolicy;
+		use crate::tidal::api::TRACK_CACHE;
+		use crate::tidal::session::{Session, SessionOptions};
+
+		let id = 9_777_123_456i64;
+		let req = test::TestRequest::get().to_http_request();
+		let query = || {
+			QsQuery(GetCoverArtQuery {
+				id: id.to_string(),
+				size: None,
+			})
+		};
+		let response = get_cover_art(query(), req.clone()).await.respond_to(&req);
+		assert_eq!(response.status(), actix_web::http::StatusCode::NOT_FOUND);
+
+		TRACK_CACHE.insert(
+			id,
+			Arc::new(Track {
+				id,
+				album: Album {
+					cover: Some("12345678-1234-1234-1234-1234567890ab".to_owned()),
+					..Default::default()
+				},
+				..Default::default()
+			}),
+		);
+		let session = Arc::new(Session::new(SessionOptions::default(), None));
+		let context = |visibility| {
+			SubsonicContext::new(SubsonicContextInner {
+				db: None,
+				user: "alice".to_owned(),
+				format: "xml",
+				tidal_api: TidalApi::new(Arc::clone(&session), false),
+				use_playlists: true,
+				use_favorites: true,
+				use_event_batch: false,
+				visibility,
+			})
+		};
+		let uuid = "12345678-1234-1234-1234-1234567890ab";
+		let expected = resolve_tidal_cover_art_url(uuid, CoverArtSize::Medium).expect("cover URL");
+		req.extensions_mut()
+			.insert(context(VisibilityPolicy::default()));
+		for request in [
+			query(),
+			QsQuery(GetCoverArtQuery {
+				id: uuid.into(),
+				size: None,
+			}),
+		] {
+			let response = get_cover_art(request, req.clone()).await.respond_to(&req);
+			assert_eq!(response.status(), actix_web::http::StatusCode::FOUND);
+			assert_eq!(
+				response.headers().get(header::LOCATION).expect("location"),
+				expected.as_str()
+			);
+			assert!(
+				actix_web::body::to_bytes(response.into_body())
+					.await
+					.is_ok_and(|body| body.is_empty())
+			);
+		}
+		req.extensions_mut()
+			.insert(context(VisibilityPolicy::new([], [], [id])));
+		let response = get_cover_art(query(), req.clone()).await.respond_to(&req);
+		TRACK_CACHE.invalidate(&id);
+		assert_eq!(response.status(), actix_web::http::StatusCode::NOT_FOUND);
 	}
 
 	#[actix_web::test]
