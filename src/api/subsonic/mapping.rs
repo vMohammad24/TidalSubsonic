@@ -5,6 +5,7 @@ use crate::api::subsonic::middleware::{StarredGuard, SubsonicContext};
 use crate::api::subsonic::models::{
 	Album, Artist, ArtistRef, Contributor, ItemDate, ItemGenre, Playlist, ReplayGain, Song,
 };
+use crate::api::subsonic::visibility::VisibilityPolicy;
 use crate::db::LocalPlaylistWithCount;
 use crate::tidal::api::{ALBUM_CACHE, ARTIST_ALBUM_COUNT_CACHE, ARTIST_CACHE, TRACK_CACHE};
 use crate::tidal::models::entities::{
@@ -794,104 +795,87 @@ pub(crate) fn map_tidal_tracks_ref_batch<T: Borrow<TidalTrack>>(
 	result
 }
 
-#[cfg(test)]
-pub fn map_tidal_playlist_to_subsonic(
-	playlist: &TidalPlaylist,
-	owner_name: Option<&str>,
-) -> Playlist {
-	let owner = match playlist
-		.creator
-		.as_ref()
-		.and_then(|c| c.name.as_deref())
-		.or(owner_name)
-	{
-		Some(name) => Some(Cow::Owned(name.to_string())),
-		None => Some(Cow::Borrowed("Unknown")),
-	};
-
-	Playlist {
-		id: playlist.uuid.clone(),
-		name: playlist.title.clone(),
-		owner,
-		public: Some(false),
-		song_count: playlist.number_of_tracks,
-		duration: playlist.duration,
-		created: Cow::Owned(format_date(playlist.created.as_deref())),
-		changed: Some(format_date(playlist.last_updated.as_deref())),
-		cover_art: Some(
-			playlist
-				.custom_image_url
-				.as_deref()
-				.or(playlist.square_image.as_deref())
-				.or(playlist.image.as_deref())
-				.unwrap_or_default()
-				.to_string(),
-		),
-		comment: playlist.description.clone(),
-		entry: None,
-	}
-}
-
 pub(crate) fn map_tidal_playlist_into_subsonic(
 	playlist: TidalPlaylist,
-	owner_name: Option<&str>,
+	username: &str,
+	user_id: Option<i64>,
 ) -> Playlist {
+	let curated = matches!(
+		playlist.playlist_type.as_deref(),
+		Some("ARTIST" | "EDITORIAL" | "MIX" | "TIDAL")
+	);
+	let foreign = playlist
+		.creator
+		.as_ref()
+		.zip(user_id)
+		.is_some_and(|(creator, user)| creator.id > 0 && creator.id != user);
 	let owner = match playlist.creator.and_then(|c| c.name) {
-		Some(name) => Some(Cow::Owned(name)),
-		None => match owner_name {
-			Some(name) => Some(Cow::Owned(name.to_string())),
-			None => Some(Cow::Borrowed("Unknown")),
-		},
+		Some(name) => Cow::Owned(name),
+		None if curated => Cow::Borrowed("Tidal"),
+		None if foreign => Cow::Borrowed("Unknown"),
+		None => Cow::Owned(username.to_owned()),
 	};
-	let cover_art = playlist
-		.custom_image_url
-		.or(playlist.square_image)
-		.or(playlist.image)
-		.unwrap_or_default();
-
 	Playlist {
 		id: playlist.uuid,
 		name: playlist.title,
-		owner,
-		public: Some(false),
+		owner: Some(owner),
+		public: playlist.public_playlist,
+		readonly: curated || foreign,
 		song_count: playlist.number_of_tracks,
 		duration: playlist.duration,
 		created: Cow::Owned(format_date(playlist.created.as_deref())),
-		changed: Some(format_date(playlist.last_updated.as_deref())),
-		cover_art: Some(cover_art),
+		changed: playlist
+			.last_updated
+			.as_deref()
+			.map(|date| format_date(Some(date)))
+			.filter(|date| !date.is_empty()),
+		cover_art: playlist
+			.custom_image_url
+			.or(playlist.square_image)
+			.or(playlist.image)
+			.filter(|reference| !reference.is_empty()),
 		comment: playlist.description,
 		entry: None,
 	}
 }
 
-#[cfg(test)]
-pub fn map_local_playlist_to_subsonic(playlist: &LocalPlaylistWithCount) -> Playlist {
-	Playlist {
-		id: playlist.id.to_string(),
-		name: playlist.name.clone(),
-		owner: Some(Cow::Owned(playlist.username.clone())),
-		public: Some(false),
-		song_count: playlist.song_count as i32,
-		duration: playlist.duration,
-		created: Cow::Owned(playlist.created_at.to_rfc3339()),
-		changed: Some(playlist.updated_at.to_rfc3339()),
-		cover_art: None,
-		comment: playlist.comment.clone(),
-		entry: None,
+fn local_playlist_cover(id: String, visibility: &VisibilityPolicy) -> Option<String> {
+	let track_id = id.parse::<i64>().ok()?;
+	if track_id <= 0 || !visibility.allows_track_id(track_id) {
+		return None;
 	}
+	let Some(track) = TRACK_CACHE.get(&track_id) else {
+		return visibility.is_empty().then_some(id);
+	};
+	if !visibility.allows_track(&track) {
+		return None;
+	}
+	track
+		.album
+		.cover
+		.as_ref()
+		.filter(|cover| !cover.is_empty())
+		.cloned()
+		.or(Some(id))
 }
 
-pub(crate) fn map_local_playlist_into_subsonic(playlist: LocalPlaylistWithCount) -> Playlist {
+pub(crate) fn map_local_playlist_into_subsonic(
+	playlist: LocalPlaylistWithCount,
+	visibility: &VisibilityPolicy,
+) -> Playlist {
 	Playlist {
 		id: playlist.id.to_string(),
 		name: playlist.name,
 		owner: Some(Cow::Owned(playlist.username)),
 		public: Some(false),
+		readonly: false,
 		song_count: playlist.song_count as i32,
 		duration: playlist.duration,
 		created: Cow::Owned(playlist.created_at.to_rfc3339()),
 		changed: Some(playlist.updated_at.to_rfc3339()),
-		cover_art: None,
+		cover_art: playlist
+			.first_track_id
+			.and_then(|id| local_playlist_cover(id, visibility)),
 		comment: playlist.comment,
 		entry: None,
 	}
@@ -1312,6 +1296,7 @@ mod tests {
 			uuid: "pl-123".to_string(),
 			title: "Synthwave Beats".to_string(),
 			number_of_tracks: 15,
+			public_playlist: Some(true),
 			duration: 2700,
 			description: Some("Retro vibes".to_string()),
 			created: Some("2021-04-01T10:00:00Z".to_string()),
@@ -1320,7 +1305,7 @@ mod tests {
 			..Default::default()
 		};
 
-		let mapped = map_tidal_playlist_to_subsonic(&playlist, Some("DJ Synth"));
+		let mapped = map_tidal_playlist_into_subsonic(playlist, "DJ Synth", Some(42));
 		assert_eq!(mapped.id, "pl-123");
 		assert_eq!(mapped.name, "Synthwave Beats");
 		assert_eq!(mapped.owner.as_deref(), Some("DJ Synth"));
@@ -1332,12 +1317,22 @@ mod tests {
 		);
 		assert_eq!(mapped.comment.as_deref(), Some("Retro vibes"));
 
-		let owned = map_tidal_playlist_into_subsonic(playlist, Some("DJ Synth"));
-		assert_eq!(owned.id, mapped.id);
-		assert_eq!(owned.name, mapped.name);
-		assert_eq!(owned.owner, mapped.owner);
-		assert_eq!(owned.cover_art, mapped.cover_art);
-		assert_eq!(owned.comment, mapped.comment);
+		assert_eq!(mapped.public, Some(true));
+		assert!(!mapped.readonly);
+	}
+
+	#[test]
+	fn editorial_and_other_users_playlists_are_readonly() {
+		for raw in [
+			r#"{"type":"EDITORIAL","publicPlaylist":true}"#,
+			r#"{"type":"USER","publicPlaylist":true,"creator":{"id":24}}"#,
+		] {
+			let playlist = serde_json::from_str(raw).expect("Tidal playlist");
+			let mapped = map_tidal_playlist_into_subsonic(playlist, "alice", Some(42));
+			assert!(mapped.readonly);
+			assert_eq!(mapped.public, Some(true));
+			assert_ne!(mapped.owner.as_deref(), Some("alice"));
+		}
 	}
 
 	#[test]
@@ -1351,19 +1346,22 @@ mod tests {
 			updated_at: chrono::DateTime::UNIX_EPOCH,
 			song_count: 8,
 			duration: 1600,
+			first_track_id: Some("410000001".into()),
 		};
 
-		let mapped = map_local_playlist_to_subsonic(&local_pl);
+		let mapped = map_local_playlist_into_subsonic(local_pl, &VisibilityPolicy::default());
 		assert_eq!(mapped.id, "00000000-0000-0000-0000-000000000000");
 		assert_eq!(mapped.name, "Local Favorites");
 		assert_eq!(mapped.owner.as_deref(), Some("alice"));
 		assert_eq!(mapped.song_count, 8);
 		assert_eq!(mapped.duration, 1600);
 
-		let owned = map_local_playlist_into_subsonic(local_pl);
-		assert_eq!(owned.id, mapped.id);
-		assert_eq!(owned.name, mapped.name);
-		assert_eq!(owned.owner, mapped.owner);
-		assert_eq!(owned.comment, mapped.comment);
+		assert_eq!(mapped.public, Some(false));
+		assert!(!mapped.readonly);
+		assert_eq!(mapped.cover_art.as_deref(), Some("410000001"));
+		assert!(
+			local_playlist_cover("410000001".into(), &VisibilityPolicy::new([12], [], []))
+				.is_none()
+		);
 	}
 }

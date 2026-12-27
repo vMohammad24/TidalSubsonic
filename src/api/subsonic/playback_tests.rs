@@ -4,11 +4,12 @@ use super::interaction::{
 };
 use super::middleware::{SubsonicContext, SubsonicContextInner};
 use super::now_playing::{get_now_playing, start};
+use super::playlists::{create_playlist, get_playlist, get_playlists};
 use super::response::{SubsonicResponder, serialize_subsonic_json_into};
 use super::visibility::VisibilityPolicy;
 use crate::db::DbManager;
 use crate::tidal::api::TidalApi;
-use crate::tidal::models::entities::Track;
+use crate::tidal::models::entities::{Album, Track};
 use crate::tidal::session::{Session, SessionOptions};
 use crate::util::http_client::QsQuery;
 use actix_web::{FromRequest, HttpMessage, test, web};
@@ -48,6 +49,11 @@ async fn setup(pool: sqlx::PgPool) -> Result<(web::Data<DbManager>, Context), sq
 		Track {
 			id,
 			title: format!("Song {id}"),
+			album: Album {
+				id: id + 10,
+				cover: Some(format!("cover-{id}")),
+				..Default::default()
+			},
 			duration: 120,
 			..Default::default()
 		}
@@ -221,5 +227,64 @@ async fn now_playing_expires_and_clears_only_on_matching_submission(
 	super::middleware::invalidate_subsonic_user_cache(&ctx.user);
 	let (invalidated, _) = render(get_now_playing(ctx).await);
 	assert_eq!(invalidated["nowPlaying"]["entry"], json!([]));
+	Ok(())
+}
+
+#[sqlx::test]
+async fn playlist_writes_return_visible_entries_and_matching_cover_art(
+	pool: sqlx::PgPool,
+) -> Result<(), sqlx::Error> {
+	let (db, _) = setup(pool).await?;
+	let ctx = context("alice", 42, &[940001]).await;
+	db.block_entity(
+		"alice",
+		crate::db::BlockedEntityKind::Track,
+		"940001",
+		None,
+		None,
+		None,
+	)
+	.await?;
+	let create = params("name=Test&songId=940001&songId=940002&songId=940002");
+	let (initial, xml) = render(create_playlist(create, ctx.clone(), db.clone()).await);
+	let playlist = &initial["playlist"];
+	let id = playlist["id"].as_str().expect("playlist ID");
+	assert_eq!(playlist["songCount"], 2);
+	assert_eq!(playlist["duration"], 240);
+	assert_eq!(playlist["entry"][0]["id"], "940002");
+	assert_eq!(playlist["entry"][1]["id"], "940002");
+	assert_eq!(playlist["coverArt"], "cover-940002");
+	assert_eq!(playlist["readonly"], false);
+	assert_eq!(playlist["public"], false);
+	assert!(xml.contains("readonly=\"false\""));
+	assert!(!xml.contains("940001"));
+	let (list, _) = render(get_playlists(ctx.clone(), db.clone()).await);
+	let summary = &list["playlists"]["playlist"][0];
+	assert_eq!(summary["coverArt"], playlist["coverArt"]);
+	assert_eq!(summary["songCount"], 2);
+	assert!(summary.get("entry").is_none());
+	let q = params(&format!("id={id}"));
+	let (detail, _) = render(get_playlist(q, ctx.clone(), db.clone()).await);
+	assert_eq!(detail["playlist"], *playlist);
+	let replacement = params(&format!("playlistId={id}&songId=940002"));
+	let (updated, _) = render(create_playlist(replacement, ctx.clone(), db.clone()).await);
+	assert_eq!(updated["playlist"]["songCount"], 1);
+	assert_eq!(updated["playlist"]["entry"][0]["id"], "940002");
+	let rename = params(&format!("playlistId={id}&name=Renamed"));
+	let (renamed, _) = render(create_playlist(rename, ctx.clone(), db.clone()).await);
+	assert_eq!(renamed["playlist"]["name"], "Renamed");
+	assert_eq!(renamed["playlist"]["entry"], updated["playlist"]["entry"]);
+	let other = context("bob", 42, &[]).await;
+	let q = params(&format!("id={id}"));
+	let (private, _) = render(get_playlist(q, other, db.clone()).await);
+	assert_eq!(private["error"]["code"], 70);
+	let clear = params(&format!("playlistId={id}"));
+	let (empty, _) = render(create_playlist(clear, ctx.clone(), db.clone()).await);
+	assert_eq!(empty["playlist"]["entry"], json!([]));
+	assert!(empty["playlist"].get("coverArt").is_none());
+	let (list, _) = render(get_playlists(ctx, db).await);
+	let summary = &list["playlists"]["playlist"][0];
+	assert_eq!(summary["songCount"], 0);
+	assert!(summary.get("coverArt").is_none());
 	Ok(())
 }

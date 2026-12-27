@@ -339,6 +339,14 @@ pub struct TidalApi {
 	session: Arc<Session>,
 }
 
+fn playlist_public(access_type: Option<&str>) -> Option<bool> {
+	match access_type? {
+		"PUBLIC" => Some(true),
+		"PRIVATE" | "UNLISTED" => Some(false),
+		_ => None,
+	}
+}
+
 impl TidalApi {
 	pub fn new(session: Arc<Session>, preload: bool) -> Self {
 		let api = Self { session };
@@ -825,6 +833,16 @@ impl TidalApi {
 					id: pl.id,
 					name: pl.attributes.name.unwrap_or_else(|| "Mix".to_string()),
 					description: pl.attributes.description,
+					created: pl.attributes.created_at,
+					last_updated: pl.attributes.last_modified_at,
+					public_playlist: playlist_public(pl.attributes.access_type.as_deref()),
+					song_count: pl.attributes.number_of_items.unwrap_or_default(),
+					duration_secs: pl
+						.attributes
+						.duration
+						.as_deref()
+						.and_then(Self::playlist_duration)
+						.unwrap_or_default(),
 					cover_art,
 				});
 			}
@@ -900,29 +918,22 @@ impl TidalApi {
 		self.get_user_mixes_arc().await.map(|mixes| mixes.to_vec())
 	}
 
-	fn parse_iso_duration(s: &str) -> (i64, i64) {
-		let Some(s) = s.strip_prefix("PT") else {
-			tracing::warn!(raw = %s, "ISO duration missing PT prefix, expected track duration");
-			return (0, 0);
-		};
-		let mut minutes = 0i64;
-		let mut seconds = 0i64;
-		let remaining = if let Some(h_pos) = s.find('H') {
-			minutes += s[..h_pos].parse::<i64>().unwrap_or(0) * 60;
-			&s[h_pos + 1..]
-		} else {
-			s
-		};
-		if let Some(m_pos) = remaining.find('M') {
-			minutes += remaining[..m_pos].parse().unwrap_or(0);
-			let after = &remaining[m_pos + 1..];
-			if let Some(s_pos) = after.find('S') {
-				seconds = after[..s_pos].parse().unwrap_or(0);
+	fn playlist_duration(value: &str) -> Option<i64> {
+		let mut value = value.strip_prefix("PT")?;
+		let mut total = 0i64;
+		for (unit, scale) in [('H', 3600), ('M', 60), ('S', 1)] {
+			if let Some((raw, rest)) = value.split_once(unit) {
+				let whole = if unit == 'S' {
+					raw.split_once('.').map_or(raw, |(seconds, _)| seconds)
+				} else {
+					raw
+				};
+				let amount = whole.parse::<i64>().ok().filter(|n| *n >= 0)?;
+				total = total.checked_add(amount.checked_mul(scale)?)?;
+				value = rest;
 			}
-		} else if let Some(s_pos) = remaining.find('S') {
-			seconds = remaining[..s_pos].parse().unwrap_or(0);
 		}
-		(minutes, seconds)
+		value.is_empty().then_some(total)
 	}
 
 	pub async fn get_openapi_playlist_detail(
@@ -959,9 +970,12 @@ impl TidalApi {
 				match item {
 					PlaylistDetailIncluded::Track { id, attributes } => {
 						track_ids.push(id);
-						if let Some(dur_str) = attributes.duration {
-							let (m, s) = Self::parse_iso_duration(&dur_str);
-							duration_secs += m * 60 + s;
+						if let Some(duration) = attributes
+							.duration
+							.as_deref()
+							.and_then(Self::playlist_duration)
+						{
+							duration_secs = duration_secs.saturating_add(duration);
 						}
 					}
 					PlaylistDetailIncluded::Artwork { attributes } => {
@@ -978,8 +992,15 @@ impl TidalApi {
 			id: doc.data.id,
 			name: attrs.name,
 			description: attrs.description,
+			created: attrs.created,
+			last_updated: attrs.last_updated,
+			public_playlist: playlist_public(attrs.access_type.as_deref()),
 			song_count: attrs.number_of_items.unwrap_or(track_ids.len() as i32),
-			duration_secs,
+			duration_secs: attrs
+				.duration
+				.as_deref()
+				.and_then(Self::playlist_duration)
+				.unwrap_or(duration_secs),
 			cover_art,
 			track_ids,
 		})
@@ -1545,12 +1566,15 @@ impl TidalApi {
 			)
 			.await?;
 
+		let attrs = response.data.attributes;
 		Ok(Playlist {
 			uuid: response.data.id,
-			title: response.data.attributes.name,
-			description: response.data.attributes.description,
-			number_of_tracks: 0,
-			duration: 0,
+			title: attrs.name,
+			description: attrs.description,
+			created: attrs.created,
+			last_updated: attrs.last_updated,
+			playlist_type: attrs.playlist_type,
+			public_playlist: playlist_public(attrs.access_type.as_deref()),
 			..Default::default()
 		})
 	}
@@ -1838,11 +1862,12 @@ mod tests {
 
 	#[test]
 	fn test_parse_iso_duration_variations() {
-		assert_eq!(TidalApi::parse_iso_duration("PT3M45S"), (3, 45));
-		assert_eq!(TidalApi::parse_iso_duration("PT1H20M30S"), (80, 30));
-		assert_eq!(TidalApi::parse_iso_duration("PT45S"), (0, 45));
-		assert_eq!(TidalApi::parse_iso_duration("PT10M"), (10, 0));
-		assert_eq!(TidalApi::parse_iso_duration("invalid_string"), (0, 0));
+		assert_eq!(TidalApi::playlist_duration("PT3M45S"), Some(225));
+		assert_eq!(TidalApi::playlist_duration("PT1H20M30S"), Some(4830));
+		assert_eq!(TidalApi::playlist_duration("PT45.123S"), Some(45));
+		assert_eq!(TidalApi::playlist_duration("PT10M"), Some(600));
+		assert_eq!(TidalApi::playlist_duration("PT9223372036854775807H"), None);
+		assert_eq!(TidalApi::playlist_duration("invalid_string"), None);
 	}
 
 	static CACHE_TTL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -2245,7 +2270,18 @@ mod tests {
 				} else if req.path.starts_with("/userDailyMixes/me") {
 					MockResponse::json(
 						200,
-						r#"{"included":[{"type":"playlists","id":"m-daily","attributes":{"name":"Daily"}}]}"#,
+						r#"{"included":[{"type":"playlists","id":"m-daily","attributes":{
+							"name":"Daily","duration":"PT1H2M3S","numberOfItems":15,
+							"accessType":"PRIVATE","createdAt":"2026-01-01T00:00:00Z",
+							"lastModifiedAt":"2026-01-02T00:00:00Z"}}]}"#,
+					)
+				} else if req.path.starts_with("/playlists/m-daily") {
+					MockResponse::json(
+						200,
+						r#"{"data":{"type":"playlists","id":"m-daily",
+						"attributes":{"name":"Daily","accessType":"PRIVATE",
+						"createdAt":"2026-01-01T00:00:00Z","lastModifiedAt":"2026-01-02T00:00:00Z",
+						"duration":"PT1H2M3S","numberOfItems":15}}}"#,
 					)
 				} else if req.path.starts_with("/userDiscoveryMixes/me") {
 					MockResponse::json(
@@ -2303,6 +2339,20 @@ mod tests {
 
 		// 1 bio + 1 lyrics + 1 contributors + 4 mix endpoints = 7 upstream calls total.
 		assert_eq!(calls.load(Ordering::SeqCst), 7);
+		let mix = &mix1[0];
+		assert_eq!(mix.song_count, 15);
+		assert_eq!(mix.duration_secs, 3723);
+		assert_eq!(mix.created.as_deref(), Some("2026-01-01T00:00:00Z"));
+		assert_eq!(mix.last_updated.as_deref(), Some("2026-01-02T00:00:00Z"));
+		assert_eq!(mix.public_playlist, Some(false));
+		let detail = api
+			.get_openapi_playlist_detail(&mix.id)
+			.await
+			.expect("mix detail");
+		assert_eq!(detail.created, mix.created);
+		assert_eq!(detail.last_updated, mix.last_updated);
+		assert_eq!(detail.duration_secs, mix.duration_secs);
+		assert_eq!(detail.public_playlist, mix.public_playlist);
 	}
 
 	#[tokio::test]

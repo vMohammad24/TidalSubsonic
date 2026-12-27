@@ -811,6 +811,8 @@ pub struct Playlist {
 	pub owner: Option<Cow<'static, str>>,
 	#[serde(rename = "@public", skip_serializing_if = "Option::is_none")]
 	pub public: Option<bool>,
+	#[serde(rename = "@readonly", default)]
+	pub readonly: bool,
 	#[serde(rename = "@songCount")]
 	pub song_count: i32,
 	#[serde(rename = "@duration")]

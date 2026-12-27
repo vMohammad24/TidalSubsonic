@@ -105,6 +105,9 @@ pub struct MediaMetadata {
 pub struct Playlist {
 	pub uuid: String,
 	pub title: String,
+	#[serde(rename = "type")]
+	pub playlist_type: Option<String>,
+	pub public_playlist: Option<bool>,
 	#[serde(rename = "numberOfTracks")]
 	pub number_of_tracks: i32,
 	pub duration: i64,
@@ -146,7 +149,10 @@ pub struct PlaylistAttributesV2 {
 	pub name: String,
 	pub description: Option<String>,
 	pub playlist_type: Option<String>,
+	pub access_type: Option<String>,
+	#[serde(rename = "createdAt", alias = "created")]
 	pub created: Option<String>,
+	#[serde(rename = "lastModifiedAt", alias = "lastUpdated")]
 	pub last_updated: Option<String>,
 	pub duration: Option<String>,
 	pub number_of_items: Option<i32>,
@@ -177,6 +183,9 @@ pub struct PlaylistDetail {
 	pub id: String,
 	pub name: String,
 	pub description: Option<String>,
+	pub created: Option<String>,
+	pub last_updated: Option<String>,
+	pub public_playlist: Option<bool>,
 	pub song_count: i32,
 	pub duration_secs: i64,
 	pub cover_art: Option<String>,
@@ -189,6 +198,11 @@ pub struct MixPlaylistInfo {
 	pub name: String,
 	pub description: Option<String>,
 	pub cover_art: Option<String>,
+	pub created: Option<String>,
+	pub last_updated: Option<String>,
+	pub public_playlist: Option<bool>,
+	pub song_count: i32,
+	pub duration_secs: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -222,6 +236,11 @@ pub struct MixPlaylistResource {
 pub struct MixPlaylistAttrs {
 	pub name: Option<String>,
 	pub description: Option<String>,
+	pub created_at: Option<String>,
+	pub last_modified_at: Option<String>,
+	pub access_type: Option<String>,
+	pub number_of_items: Option<i32>,
+	pub duration: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -552,6 +571,7 @@ impl Playlist {
 	pub(crate) fn heap_bytes(&self) -> usize {
 		self.uuid.capacity()
 			+ self.title.capacity()
+			+ opt_string_bytes(&self.playlist_type)
 			+ opt_string_bytes(&self.description)
 			+ self
 				.creator
@@ -682,6 +702,8 @@ impl MixPlaylistInfo {
 			+ self.id.capacity()
 			+ self.name.capacity()
 			+ opt_string_bytes(&self.description)
+			+ opt_string_bytes(&self.created)
+			+ opt_string_bytes(&self.last_updated)
 			+ opt_string_bytes(&self.cover_art)
 	}
 }

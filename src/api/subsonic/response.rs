@@ -1183,7 +1183,6 @@ mod tests {
 			})
 		);
 
-		// Verify $text -> value mapping even when no @-prefixed attributes are present
 		let bare_lyrics = SubsonicLyrics {
 			artist: None,
 			title: None,
@@ -1567,6 +1566,7 @@ mod tests {
 			name: "Mix".to_string(),
 			owner: Some(Cow::Borrowed("Tidal")),
 			public: Some(false),
+			readonly: false,
 			song_count: 1,
 			duration: 248,
 			created: Cow::Borrowed("1970-01-01T00:00:00Z"),

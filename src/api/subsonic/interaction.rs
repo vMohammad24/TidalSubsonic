@@ -7,7 +7,7 @@ use super::now_playing;
 use crate::api::listenbrainz::{LISTENBRAINZ_CLIENT, ScrobbleTrack};
 use crate::api::subsonic::mapping::map_tidal_track_ref_with_starred;
 use crate::api::subsonic::middleware::SubsonicContext;
-use crate::api::subsonic::models::{PlayQueue, SubsonicResponseWrapper};
+use crate::api::subsonic::models::{PlayQueue, Song, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::{DbManager, PlayQueue as DbPlayQueue};
 use crate::tidal::event_batch::PlaybackEvent;
@@ -502,6 +502,36 @@ pub async fn get_play_queue_by_index(
 	get_play_queue_impl(&ctx, &db, QueueMode::Index).await
 }
 
+pub(super) async fn ordered_songs(
+	ctx: &SubsonicContext,
+	track_ids: &[String],
+	selected: Option<usize>,
+) -> (Vec<Song>, Option<usize>) {
+	let mut tracks: HashMap<_, _> = track_ids.iter().map(|id| (id.as_str(), None)).collect();
+	futures_util::stream::iter(&mut tracks)
+		.for_each_concurrent(25, |(&id, slot)| async move {
+			*slot = visible_track(ctx, id).await;
+		})
+		.await;
+
+	let mut visible_index = None;
+	let mut songs = Vec::with_capacity(track_ids.len());
+	let starred = ctx.starred_lookup();
+	let starred = starred.read();
+	for (original_index, id) in track_ids.iter().enumerate() {
+		let Some(Some(track)) = tracks.get(id.as_str()) else {
+			continue;
+		};
+		if Some(original_index) == selected {
+			visible_index = Some(songs.len());
+		}
+		songs.push(map_tidal_track_ref_with_starred(
+			track, &starred, None, None,
+		));
+	}
+	(songs, visible_index)
+}
+
 async fn read_queue(ctx: &SubsonicContext, queue: DbPlayQueue, mode: QueueMode) -> PlayQueue {
 	let selected = queue
 		.current_index
@@ -514,42 +544,13 @@ async fn read_queue(ctx: &SubsonicContext, queue: DbPlayQueue, mode: QueueMode) 
 				.and_then(|id| queue.track_ids.iter().position(|track_id| track_id == id))
 		});
 
-	let mut tracks: HashMap<_, _> = queue
-		.track_ids
-		.iter()
-		.map(|id| (id.as_str(), None))
-		.collect();
-	futures_util::stream::iter(&mut tracks)
-		.for_each_concurrent(25, |(&id, slot)| async move {
-			*slot = visible_track(ctx, id).await;
-		})
-		.await;
-
-	let mut current = None;
-	let mut current_index = None;
-	let mut position = None;
-	let mut songs = Vec::with_capacity(queue.track_ids.len());
-	let starred = ctx.starred_lookup();
-	let starred = starred.read();
-	for (original_index, id) in queue.track_ids.iter().enumerate() {
-		let Some(Some(track)) = tracks.get(id.as_str()) else {
-			continue;
-		};
-		let song = map_tidal_track_ref_with_starred(track, &starred, None, None);
-		if Some(original_index) == selected {
-			match mode {
-				QueueMode::Id => current = Some(song.id.clone()),
-				QueueMode::Index => current_index = Some(songs.len()),
-			}
-			position = Some(queue.position_ms.unwrap_or_default());
-		}
-		songs.push(song);
-	}
-
+	let (songs, visible_index) = ordered_songs(ctx, &queue.track_ids, selected).await;
 	PlayQueue {
-		current,
-		current_index,
-		position,
+		current: queue
+			.current_track_id
+			.filter(|_| mode == QueueMode::Id && visible_index.is_some()),
+		current_index: visible_index.filter(|_| mode == QueueMode::Index),
+		position: visible_index.map(|_| queue.position_ms.unwrap_or_default()),
 		username: queue.username,
 		changed: Cow::Owned(queue.updated_at.to_rfc3339()),
 		changed_by: queue.changed_by,

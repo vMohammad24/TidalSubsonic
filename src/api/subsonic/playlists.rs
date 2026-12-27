@@ -1,22 +1,25 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use actix_web::{Responder, web};
-use futures_util::future::join_all;
+use actix_web::web;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
 use uuid::Uuid;
 
+use crate::api::subsonic::interaction::ordered_songs;
 use crate::api::subsonic::mapping::{
-	map_local_playlist_into_subsonic, map_tidal_playlist_into_subsonic,
-	map_tidal_track_ref_with_starred, map_tidal_tracks_batch,
+	map_local_playlist_into_subsonic, map_tidal_playlist_into_subsonic, map_tidal_tracks_batch,
+	map_tidal_tracks_ref_batch,
 };
 use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{
 	Playlist as SubsonicPlaylist, Playlists, Song, SubsonicResponseWrapper,
 };
 use crate::api::subsonic::response::SubsonicResponder;
+use crate::db::DbManager;
+use crate::tidal::api::TRACK_CACHE;
 use crate::tidal::error::TidalError;
+use crate::tidal::models::entities::{MixPlaylistInfo, Playlist as TidalPlaylist};
 use crate::util::http_client::QsQuery;
 
 const PLAYLIST_TRACKS_PAGE_SIZE: u32 = 500;
@@ -212,8 +215,8 @@ pub struct CreatePlaylistQuery {
 pub async fn create_playlist(
 	query: QsQuery<CreatePlaylistQuery>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<crate::db::DbManager>,
-) -> impl Responder {
+	db: web::Data<DbManager>,
+) -> SubsonicResponder {
 	let api = &subsonic_ctx.tidal_api;
 	let desc = query.description.as_deref().or(query.comment.as_deref());
 	let existing_playlist_id = query
@@ -301,31 +304,7 @@ pub async fn create_playlist(
 				}
 			}
 
-			match db.get_local_playlist(id, &subsonic_ctx.user).await {
-				Ok(Some(full_playlist)) => {
-					let mut resp = SubsonicResponseWrapper::ok();
-					resp.response.playlist = Some(map_local_playlist_into_subsonic(full_playlist));
-					return SubsonicResponder(resp);
-				}
-				Ok(None) => {
-					return SubsonicResponder(SubsonicResponseWrapper::error(
-						70,
-						"Playlist not found",
-					));
-				}
-				Err(e) => {
-					tracing::error!(
-						playlist_id = %id,
-						user = %subsonic_ctx.user,
-						error = %e,
-						"Failed to fetch updated local playlist"
-					);
-					return SubsonicResponder(SubsonicResponseWrapper::error(
-						0,
-						"Failed to fetch local playlist",
-					));
-				}
-			}
+			return SubsonicResponder(local_playlist(id, &subsonic_ctx, &db).await);
 		}
 
 		let existing_playlist = match api.get_playlist(playlist_id).await {
@@ -394,12 +373,8 @@ pub async fn create_playlist(
 			.get_playlist(playlist_id)
 			.await
 			.unwrap_or(existing_playlist);
-		let mut resp = SubsonicResponseWrapper::ok();
-		resp.response.playlist = Some(map_tidal_playlist_into_subsonic(
-			updated_playlist,
-			Some(&subsonic_ctx.user),
-		));
-		return SubsonicResponder(resp);
+		let submitted = replace_tracks.then(|| query.song_ids.as_deref().unwrap_or_default());
+		return SubsonicResponder(tidal_playlist(updated_playlist, submitted, &subsonic_ctx).await);
 	}
 
 	let Some(name) = query
@@ -420,29 +395,26 @@ pub async fn create_playlist(
 			.await
 		{
 			Ok(playlist) => {
-				if let Some(ids) = &query.song_ids
-					&& let Err(e) = db
+				if let Some(ids) = query.song_ids.as_deref() {
+					if let Err(e) = db
 						.add_tracks_to_local_playlist(playlist.id, &subsonic_ctx.user, ids)
 						.await
-				{
-					tracing::error!(
-						playlist_id = %playlist.id,
-						user = %subsonic_ctx.user,
-						error = %e,
-						"Failed to add initial tracks to local playlist"
-					);
-					return SubsonicResponder(SubsonicResponseWrapper::error(
-						0,
-						"Failed to add tracks to local playlist",
-					));
+					{
+						tracing::error!(
+							playlist_id = %playlist.id, error = %e, "Failed to add initial tracks"
+						);
+						return SubsonicResponder(SubsonicResponseWrapper::error(
+							0,
+							"Failed to add tracks to local playlist",
+						));
+					}
+					local_playlist(playlist.id, &subsonic_ctx, &db).await
+				} else {
+					with_entries(
+						map_local_playlist_into_subsonic(playlist, &subsonic_ctx.visibility),
+						Vec::new(),
+					)
 				}
-				let mut resp = SubsonicResponseWrapper::ok();
-				if let Ok(Some(full_playlist)) =
-					db.get_local_playlist(playlist.id, &subsonic_ctx.user).await
-				{
-					resp.response.playlist = Some(map_local_playlist_into_subsonic(full_playlist));
-				}
-				resp
 			}
 			Err(e) => {
 				tracing::error!(
@@ -478,12 +450,8 @@ pub async fn create_playlist(
 					.await
 					.unwrap_or(returned_playlist);
 			}
-			let mut resp = SubsonicResponseWrapper::ok();
-			resp.response.playlist = Some(map_tidal_playlist_into_subsonic(
-				returned_playlist,
-				Some(&subsonic_ctx.user),
-			));
-			resp
+			let submitted = query.song_ids.as_deref().unwrap_or_default();
+			tidal_playlist(returned_playlist, Some(submitted), &subsonic_ctx).await
 		}
 		Err(e) => {
 			tracing::error!(error = %e, "Failed to create playlist");
@@ -502,8 +470,8 @@ pub struct DeletePlaylistQuery {
 pub async fn delete_playlist(
 	query: QsQuery<DeletePlaylistQuery>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<crate::db::DbManager>,
-) -> impl Responder {
+	db: web::Data<DbManager>,
+) -> SubsonicResponder {
 	if subsonic_ctx.use_playlists {
 		let id = match Uuid::parse_str(&query.id) {
 			Ok(uuid) => uuid,
@@ -567,8 +535,8 @@ pub struct UpdatePlaylistQuery {
 pub async fn update_playlist(
 	query: QsQuery<UpdatePlaylistQuery>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<crate::db::DbManager>,
-) -> impl Responder {
+	db: web::Data<DbManager>,
+) -> SubsonicResponder {
 	let mut query = query.into_inner();
 	let api = &subsonic_ctx.tidal_api;
 	let desc = query.description.as_deref().or(query.comment.as_deref());
@@ -737,16 +705,22 @@ pub struct GetPlaylistQuery {
 
 pub async fn get_playlists(
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<crate::db::DbManager>,
-) -> impl Responder {
+	db: web::Data<DbManager>,
+) -> SubsonicResponder {
 	let api = &subsonic_ctx.tidal_api;
 	let mut all_playlists = Vec::new();
 
 	if subsonic_ctx.use_playlists {
-		if let Ok(playlists) = db.get_local_playlists(&subsonic_ctx.user).await {
-			all_playlists.reserve(playlists.len());
-			for p in playlists {
-				all_playlists.push(map_local_playlist_into_subsonic(p));
+		match db.get_local_playlists(&subsonic_ctx.user).await {
+			Ok(playlists) => all_playlists.extend(playlists.into_iter().map(|playlist| {
+				map_local_playlist_into_subsonic(playlist, &subsonic_ctx.visibility)
+			})),
+			Err(error) => {
+				tracing::error!(%error, "Failed to load local playlists");
+				return SubsonicResponder(SubsonicResponseWrapper::error(
+					0,
+					"Failed to load local playlists",
+				));
 			}
 		}
 	} else {
@@ -759,41 +733,13 @@ pub async fn get_playlists(
 		};
 		let (playlists_opt, mixes_res) = tokio::join!(user_playlists_fut, api.get_user_mixes_arc());
 
-		if let Some(playlists_result) = playlists_opt {
-			all_playlists.reserve(playlists_result.items.len());
-			for p in playlists_result.items {
-				all_playlists.push(map_tidal_playlist_into_subsonic(
-					p,
-					Some(&subsonic_ctx.user),
-				));
-			}
+		if let Some(playlists) = playlists_opt {
+			all_playlists.extend(playlists.items.into_iter().map(|playlist| {
+				map_tidal_playlist_into_subsonic(playlist, &subsonic_ctx.user, api.user_id())
+			}));
 		}
-
 		if let Ok(mixes) = mixes_res {
-			let fetch_futures = mixes
-				.iter()
-				.map(|mix| async move { api.get_openapi_playlist_detail(&mix.id).await.ok() });
-			let details = join_all(fetch_futures).await;
-
-			all_playlists.reserve(details.len());
-			for detail in details.into_iter().flatten() {
-				let mut id = String::with_capacity(3 + detail.id.len());
-				id.push_str("v2_");
-				id.push_str(&detail.id);
-				all_playlists.push(SubsonicPlaylist {
-					id,
-					name: detail.name,
-					owner: Some(Cow::Borrowed("Tidal")),
-					public: Some(false),
-					song_count: detail.song_count,
-					duration: detail.duration_secs,
-					created: Cow::Borrowed(EPOCH_CREATED_UTC),
-					changed: None,
-					cover_art: detail.cover_art,
-					comment: detail.description,
-					entry: None,
-				});
-			}
+			all_playlists.extend(mixes.iter().cloned().map(mix_playlist));
 		}
 	}
 
@@ -807,166 +753,158 @@ pub async fn get_playlists(
 pub async fn get_playlist(
 	query: QsQuery<GetPlaylistQuery>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<crate::db::DbManager>,
-) -> impl Responder {
+	db: web::Data<DbManager>,
+) -> SubsonicResponder {
 	let api = &subsonic_ctx.tidal_api;
-	let playlist_id = query.0.id;
-
-	if let Some(actual_id) = playlist_id.strip_prefix("v2_") {
-		let resp = match api.get_openapi_playlist_detail(actual_id).await {
+	let id = &query.id;
+	let response = if let Some(mix_id) = id.strip_prefix("v2_") {
+		match api.get_openapi_playlist_detail(mix_id).await {
 			Ok(detail) => {
-				let ctx = &*subsonic_ctx;
-				let cover = detail.cover_art;
-				let starred_lookup = ctx.starred_lookup();
-				let starred_ref = &starred_lookup;
-
-				let songs = crate::util::fetch_concurrently(detail.track_ids, 50, |track_id| async move {
-					let track_id_i64 = track_id
-						.parse::<i64>()
-						.map_err(|e| tracing::error!(track_id = %track_id, error = ?e, "Failed to parse mix track ID"))
-						.ok()?;
-					let track = api
-						.get_track_arc(track_id_i64)
-						.await
-						.map_err(|e| tracing::warn!(track_id = %track_id_i64, error = ?e, "Failed to fetch track for mix playlist"))
-						.ok()?;
-					if !ctx.visibility.allows_track(&track) {
-						return None;
-					}
-					let starred = starred_ref.read();
-					Some(map_tidal_track_ref_with_starred(
-						&track, &starred, None, None,
-					))
-				})
-				.await;
-
-				let mut sub_playlist = SubsonicPlaylist {
-					id: playlist_id,
+				let (songs, _) = ordered_songs(&subsonic_ctx, &detail.track_ids, None).await;
+				let playlist = mix_playlist(MixPlaylistInfo {
+					id: detail.id,
 					name: detail.name,
-					owner: Some(Cow::Borrowed("Tidal")),
-					public: Some(false),
+					description: detail.description,
+					cover_art: detail.cover_art,
+					created: detail.created,
+					last_updated: detail.last_updated,
+					public_playlist: detail.public_playlist,
 					song_count: detail.song_count,
-					duration: detail.duration_secs,
-					created: Cow::Borrowed(EPOCH_CREATED_UTC),
-					changed: None,
-					cover_art: cover,
-					comment: detail.description,
-					entry: Some(songs),
-				};
-				set_playlist_entries(&mut sub_playlist);
-				let mut resp = SubsonicResponseWrapper::ok();
-				resp.response.playlist = Some(sub_playlist);
-				resp
+					duration_secs: detail.duration_secs,
+				});
+				with_entries(playlist, songs)
 			}
-			Err(e) => {
-				tracing::warn!(playlist_id = %actual_id, error = %e, "Failed to fetch v2 mix playlist");
-				SubsonicResponseWrapper::error(70, "Mix playlist not found")
-			}
-		};
-		return SubsonicResponder(resp);
-	}
-
-	if subsonic_ctx.use_playlists {
-		let id = match Uuid::parse_str(&playlist_id) {
-			Ok(uuid) => uuid,
-			Err(_) => {
-				return SubsonicResponder(SubsonicResponseWrapper::error(
-					10,
-					"Invalid playlist ID format",
-				));
-			}
-		};
-
-		match db
-			.get_local_playlist_with_tracks(id, &subsonic_ctx.user)
-			.await
-		{
-			Ok(Some((playlist, track_ids))) => {
-				let mut sub_playlist = map_local_playlist_into_subsonic(playlist);
-
-				let ctx = &*subsonic_ctx;
-				let starred_lookup = ctx.starred_lookup();
-				let starred_ref = &starred_lookup;
-
-				let songs = crate::util::fetch_concurrently(track_ids, 50, |track_id| async move {
-					let track_id_i64 = track_id
-						.parse::<i64>()
-						.map_err(|e| tracing::error!(track_id = %track_id, error = ?e, "Failed to parse track ID"))
-						.ok()?;
-					let track = api
-						.get_track_arc(track_id_i64)
-						.await
-						.map_err(|e| tracing::warn!(track_id = %track_id_i64, error = ?e, "Failed to fetch track for playlist"))
-						.ok()?;
-					if !ctx.visibility.allows_track(&track) {
-						return None;
-					}
-					let starred = starred_ref.read();
-					Some(map_tidal_track_ref_with_starred(
-						&track, &starred, None, None,
-					))
-				})
-				.await;
-
-				sub_playlist.entry = Some(songs);
-				set_playlist_entries(&mut sub_playlist);
-
-				let mut resp = SubsonicResponseWrapper::ok();
-				resp.response.playlist = Some(sub_playlist);
-				return SubsonicResponder(resp);
-			}
-			Ok(None) => {
-				return SubsonicResponder(SubsonicResponseWrapper::error(70, "Playlist not found"));
-			}
-			Err(e) => {
-				tracing::error!(
-					playlist_id = %id,
-					user = %subsonic_ctx.user,
-					error = %e,
-					"Failed to load local playlist"
-				);
-				return SubsonicResponder(SubsonicResponseWrapper::error(
-					0,
-					"Failed to load local playlist",
-				));
-			}
+			Err(error) => map_tidal_playlist_error(&error),
 		}
-	} else if let Ok(playlist) = api.get_playlist(&playlist_id).await {
-		let mut sub_playlist = map_tidal_playlist_into_subsonic(playlist, Some(&subsonic_ctx.user));
-
-		if let Ok(tracks) = fetch_all_playlist_tracks(api, &playlist_id).await {
-			let songs = map_tidal_tracks_batch(
-				tracks
-					.into_iter()
-					.filter(|item| subsonic_ctx.visibility.allows_track(item)),
-				&subsonic_ctx,
-				None,
-				true,
-			);
-
-			sub_playlist.entry = Some(songs);
-			set_playlist_entries(&mut sub_playlist);
+	} else if subsonic_ctx.use_playlists {
+		match Uuid::parse_str(id) {
+			Ok(id) => local_playlist(id, &subsonic_ctx, &db).await,
+			Err(_) => SubsonicResponseWrapper::error(10, "Invalid playlist ID format"),
 		}
-
-		let mut resp = SubsonicResponseWrapper::ok();
-		resp.response.playlist = Some(sub_playlist);
-		return SubsonicResponder(resp);
-	}
-
-	SubsonicResponder(SubsonicResponseWrapper::error(70, "Playlist not found"))
+	} else {
+		match api.get_playlist(id).await {
+			Ok(playlist) => tidal_playlist(playlist, None, &subsonic_ctx).await,
+			Err(error) => map_tidal_playlist_error(&error),
+		}
+	};
+	SubsonicResponder(response)
 }
 
-fn set_playlist_entries(playlist: &mut SubsonicPlaylist) {
-	let Some(entries) = &playlist.entry else {
-		return;
+fn mix_playlist(mix: MixPlaylistInfo) -> SubsonicPlaylist {
+	let mut id = mix.id;
+	id.insert_str(0, "v2_");
+	SubsonicPlaylist {
+		id,
+		name: mix.name,
+		owner: Some(Cow::Borrowed("Tidal")),
+		public: mix.public_playlist,
+		readonly: true,
+		song_count: mix.song_count,
+		duration: mix.duration_secs,
+		created: mix
+			.created
+			.map(Cow::Owned)
+			.unwrap_or(Cow::Borrowed(EPOCH_CREATED_UTC)),
+		changed: mix.last_updated,
+		cover_art: mix.cover_art,
+		comment: mix.description,
+		entry: None,
+	}
+}
+
+async fn local_playlist(
+	id: Uuid,
+	ctx: &SubsonicContext,
+	db: &DbManager,
+) -> SubsonicResponseWrapper {
+	match db.get_local_playlist_with_tracks(id, &ctx.user).await {
+		Ok(Some((playlist, ids))) => {
+			let (songs, _) = ordered_songs(ctx, &ids, None).await;
+			with_entries(
+				map_local_playlist_into_subsonic(playlist, &ctx.visibility),
+				songs,
+			)
+		}
+		Ok(None) => SubsonicResponseWrapper::error(70, "Playlist not found"),
+		Err(error) => {
+			tracing::error!(playlist_id = %id, %error, "Failed to load local playlist");
+			SubsonicResponseWrapper::error(0, "Failed to load local playlist")
+		}
+	}
+}
+
+async fn tidal_playlist(
+	playlist: TidalPlaylist,
+	submitted: Option<&[String]>,
+	ctx: &SubsonicContext,
+) -> SubsonicResponseWrapper {
+	let api = &ctx.tidal_api;
+	let playlist = map_tidal_playlist_into_subsonic(playlist, &ctx.user, api.user_id());
+	if matches!(submitted, Some([])) {
+		return with_entries(playlist, Vec::new());
+	}
+	let songs = match fetch_all_playlist_tracks(api, &playlist.id).await {
+		Ok(tracks) => map_tidal_tracks_batch(
+			tracks
+				.into_iter()
+				.filter(|track| ctx.visibility.allows_track(track)),
+			ctx,
+			None,
+			true,
+		),
+		Err(error) => {
+			let Some(ids) = submitted else {
+				return map_tidal_playlist_error(&error);
+			};
+			let cached = ids
+				.iter()
+				.filter_map(|id| TRACK_CACHE.get(&id.parse::<i64>().ok()?))
+				.filter(|track| ctx.visibility.allows_track(track));
+			map_tidal_tracks_ref_batch(cached, ctx, None)
+		}
 	};
-	playlist.song_count = entries.len() as i32;
-	playlist.duration = entries.iter().map(|song: &Song| song.duration).sum();
+	with_entries(playlist, songs)
+}
+
+fn with_entries(mut playlist: SubsonicPlaylist, songs: Vec<Song>) -> SubsonicResponseWrapper {
+	playlist.song_count = songs.len() as i32;
+	playlist.duration = songs.iter().map(|song| song.duration).sum();
+	if playlist.cover_art.is_none()
+		&& let Some(first) = songs.first()
+	{
+		playlist.cover_art = Some(first.cover_art.clone());
+	}
+	playlist.entry = Some(songs);
+	let mut resp = SubsonicResponseWrapper::ok();
+	resp.response.playlist = Some(playlist);
+	resp
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn mix_metadata_is_preserved_with_readonly_and_visibility_flags() {
+		let playlist = mix_playlist(MixPlaylistInfo {
+			id: "daily".into(),
+			name: "Daily".into(),
+			description: None,
+			cover_art: None,
+			created: Some("2026-01-01T00:00:00Z".into()),
+			last_updated: Some("2026-01-02T00:00:00Z".into()),
+			public_playlist: Some(false),
+			song_count: 15,
+			duration_secs: 3723,
+		});
+		assert_eq!(playlist.id, "v2_daily");
+		assert!(playlist.readonly);
+		assert_eq!(playlist.public, Some(false));
+		assert_eq!(playlist.created, "2026-01-01T00:00:00Z");
+		assert_eq!(playlist.changed.as_deref(), Some("2026-01-02T00:00:00Z"));
+		assert_eq!(playlist.song_count, 15);
+		assert_eq!(playlist.duration, 3723);
+	}
 
 	#[test]
 	fn update_playlist_query_parses_single_and_repeated_remove_indices() {

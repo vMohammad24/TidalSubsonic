@@ -86,6 +86,7 @@ pub struct LocalPlaylistWithCount {
 	pub updated_at: DateTime<Utc>,
 	pub song_count: i64,
 	pub duration: i64,
+	pub first_track_id: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
@@ -684,16 +685,18 @@ impl DbManager {
 		comment: Option<&str>,
 	) -> Result<LocalPlaylistWithCount, sqlx::Error> {
 		sqlx::query_as!(
-            LocalPlaylistWithCount,
-            r#"INSERT INTO local_playlists (username, name, comment)
-             VALUES ($1, $2, $3)
-             RETURNING id, username, name, comment, created_at, updated_at, 0::bigint as "song_count!", 0::bigint as "duration!""#,
-            username,
-            name,
-            comment
-        )
-        .fetch_one(&self.pool)
-        .await
+			LocalPlaylistWithCount,
+			r#"INSERT INTO local_playlists (username, name, comment)
+			 VALUES ($1, $2, $3)
+			 RETURNING id, username, name, comment, created_at, updated_at,
+				0::bigint AS "song_count!", 0::bigint AS "duration!",
+				NULL::text AS "first_track_id?""#,
+			username,
+			name,
+			comment
+		)
+		.fetch_one(&self.pool)
+		.await
 	}
 
 	pub async fn get_local_playlists(
@@ -702,38 +705,21 @@ impl DbManager {
 	) -> Result<Vec<LocalPlaylistWithCount>, sqlx::Error> {
 		sqlx::query_as!(
 			LocalPlaylistWithCount,
-			r#"SELECT
-                p.id, p.username, p.name, p.comment, p.created_at, p.updated_at,
-                COUNT(t.track_id) as "song_count!",
-                0::bigint as "duration!"
-            FROM local_playlists p
-            LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id
-            WHERE p.username = $1
-            GROUP BY p.id"#,
-			username
+			r#"SELECT DISTINCT ON (p.id)
+				p.id, p.username, p.name, p.comment, p.created_at, p.updated_at,
+				COUNT(t.track_id) OVER (PARTITION BY p.id) AS "song_count!",
+				0::bigint AS "duration!", t.track_id AS "first_track_id?"
+			 FROM local_playlists p
+			 LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id
+				AND NOT EXISTS (
+					SELECT FROM blocked_entities b
+					WHERE b.username = p.username AND b.entity_kind = 'track'
+						AND b.entity_id = t.track_id
+				)
+			 WHERE p.username = $1 ORDER BY p.id, t.position"#,
+			username,
 		)
 		.fetch_all(&self.pool)
-		.await
-	}
-
-	pub async fn get_local_playlist(
-		&self,
-		id: Uuid,
-		username: &str,
-	) -> Result<Option<LocalPlaylistWithCount>, sqlx::Error> {
-		sqlx::query_as::<_, LocalPlaylistWithCount>(
-			"SELECT \
-				p.id, p.username, p.name, p.comment, p.created_at, p.updated_at, \
-				COUNT(t.track_id) AS song_count, \
-				0::bigint AS duration \
-			 FROM local_playlists p \
-			 LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id \
-			 WHERE p.id = $1 AND p.username = $2 \
-			 GROUP BY p.id",
-		)
-		.bind(id)
-		.bind(username)
-		.fetch_optional(&self.pool)
 		.await
 	}
 
@@ -984,6 +970,7 @@ impl DbManager {
 					updated_at: r.updated_at,
 					song_count: r.song_count,
 					duration: r.duration,
+					first_track_id: None,
 				},
 				r.track_ids,
 			)
@@ -1099,7 +1086,6 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-star local tracks in a single DB roundtrip.
 	pub async fn star_tracks_local_batch(
 		&self,
 		username: &str,
@@ -1122,7 +1108,6 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-unstar local tracks in a single DB roundtrip.
 	pub async fn unstar_tracks_local_batch(
 		&self,
 		username: &str,
@@ -1618,7 +1603,7 @@ mod tests {
 		assert_eq!(playlists[0].name, "My Test Playlist");
 
 		assert!(
-			db.get_local_playlist(created_pl.id, &other_user)
+			db.get_local_playlist_with_tracks(created_pl.id, &other_user)
 				.await
 				.expect("Get playlist as other user")
 				.is_none()
