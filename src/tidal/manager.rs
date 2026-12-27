@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,8 +16,10 @@ use chrono::{TimeZone, Utc};
 use moka::notification::RemovalCause;
 use moka::sync::Cache;
 use tokio::sync::mpsc::{Sender, channel};
+use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
+const SESSION_LOCKS: usize = 64;
 const MAX_TIDAL_USER_CLIENTS: u64 = 1024;
 const MAX_SUBSONIC_USER_CLIENTS: u64 = 1000;
 const TIDAL_USER_CLIENT_TTI: Duration = Duration::from_hours(24);
@@ -33,12 +36,9 @@ enum TokenPersistError {
 	Database(#[from] sqlx::Error),
 }
 
-struct CachedSubsonicClient {
-	tidal_user_id: Arc<str>,
-	session: Arc<Session>,
-}
-
 struct ManagerConfig {
+	session_hash: RandomState,
+	session_locks: [Mutex<()>; SESSION_LOCKS],
 	default_country_code: String,
 	request_timeout: Duration,
 	max_http_retries: u32,
@@ -115,7 +115,7 @@ pub struct TidalClientManager {
 	config: Arc<ManagerConfig>,
 	pub db: Arc<DbManager>,
 	token_update_tx: Sender<TokenUpdate>,
-	subsonic_user_cache: Cache<String, Arc<CachedSubsonicClient>>,
+	subsonic_user_cache: Cache<String, Arc<str>>,
 	metrics: Metrics,
 }
 
@@ -215,6 +215,8 @@ impl TidalClientManager {
 			.build();
 
 		let config = Arc::new(ManagerConfig {
+			session_hash: RandomState::new(),
+			session_locks: std::array::from_fn(|_| Mutex::new(())),
 			default_country_code: app_config.default_country_code.clone(),
 			request_timeout,
 			max_http_retries,
@@ -288,7 +290,7 @@ impl TidalClientManager {
 	) -> Result<Arc<Session>, TidalError> {
 		if let Some(entry) = self.subsonic_user_cache.get(subsonic_username) {
 			self.record_subsonic_cache_access("hit");
-			return Ok(Arc::clone(&entry.session));
+			return self.get_client_for_tidal_user(&entry).await;
 		}
 		self.record_subsonic_cache_access("miss");
 
@@ -304,21 +306,35 @@ impl TidalClientManager {
 		};
 
 		let client = self.get_client_for_tidal_user(&tidal_id).await?;
-		self.subsonic_user_cache.insert(
-			subsonic_username.to_string(),
-			Arc::new(CachedSubsonicClient {
-				tidal_user_id: Arc::from(tidal_id),
-				session: Arc::clone(&client),
-			}),
-		);
+		self.subsonic_user_cache
+			.insert(subsonic_username.to_string(), Arc::from(tidal_id));
 		self.update_cache_entries();
 		Ok(client)
+	}
+
+	async fn lock_session(&self, tidal_user_id: &str) -> MutexGuard<'_, ()> {
+		let index = self.config.session_hash.hash_one(tidal_user_id) as usize % SESSION_LOCKS;
+		self.config.session_locks[index].lock().await
 	}
 
 	pub async fn get_client_for_tidal_user(
 		&self,
 		tidal_user_id: &str,
 	) -> Result<Arc<Session>, TidalError> {
+		self.load_client_with(tidal_user_id, || {
+			self.db.get_tokens_by_tidal_id(tidal_user_id)
+		})
+		.await
+	}
+
+	async fn load_client_with<F>(
+		&self,
+		tidal_user_id: &str,
+		load: impl FnOnce() -> F,
+	) -> Result<Arc<Session>, TidalError>
+	where
+		F: Future<Output = Result<Option<StoredTokens>, sqlx::Error>>,
+	{
 		if let Some(client) = self.user_clients.get(tidal_user_id) {
 			self.metrics
 				.record_cache_access("tidal_user", "hit", self.user_clients.entry_count());
@@ -327,9 +343,12 @@ impl TidalClientManager {
 		self.metrics
 			.record_cache_access("tidal_user", "miss", self.user_clients.entry_count());
 
-		let stored_tokens = self
-			.db
-			.get_tokens_by_tidal_id(tidal_user_id)
+		let _guard = self.lock_session(tidal_user_id).await;
+		if let Some(client) = self.user_clients.get(tidal_user_id) {
+			return Ok(client);
+		}
+
+		let stored_tokens = load()
 			.await
 			.map_err(|e| TidalError::Unexpected(e.to_string()))?;
 
@@ -357,11 +376,8 @@ impl TidalClientManager {
 		}
 		let client = Arc::new(session);
 
-		let client = self
-			.user_clients
-			.entry_by_ref(tidal_user_id)
-			.or_insert(client)
-			.into_value();
+		self.user_clients
+			.insert(tidal_user_id.to_string(), Arc::clone(&client));
 		self.user_clients.run_pending_tasks();
 		self.metrics
 			.set_tidal_clients_loaded(self.user_clients.entry_count() as usize);
@@ -391,11 +407,14 @@ impl TidalClientManager {
 		self.metrics
 			.set_tidal_clients_loaded(self.user_clients.entry_count() as usize);
 
+		if fresh_tokens.is_none() {
+			crate::api::subsonic::middleware::invalidate_tidal_account(tidal_user_id);
+		}
 		let cached_usernames: HashSet<String> = self
 			.subsonic_user_cache
 			.iter()
 			.filter_map(|(username, entry)| {
-				(entry.tidal_user_id.as_ref() == tidal_user_id).then(|| (*username).clone())
+				(entry.as_ref() == tidal_user_id).then(|| (*username).clone())
 			})
 			.collect();
 		for username in &cached_usernames {
@@ -447,6 +466,7 @@ impl TidalClientManager {
 				|e| TidalError::Unexpected(format!("Failed to encrypt Tidal tokens: {e}")),
 			)?;
 
+		let _guard = self.lock_session(tidal_user_id).await;
 		self.db
 			.save_tokens(
 				tidal_user_id,
@@ -471,6 +491,7 @@ impl TidalClientManager {
 	}
 
 	pub async fn clear_tokens_for_tidal_user(&self, tidal_user_id: &str) -> Result<(), TidalError> {
+		let _guard = self.lock_session(tidal_user_id).await;
 		self.evict_cached_sessions_for_tidal_user(tidal_user_id, None)
 			.await;
 
@@ -512,6 +533,79 @@ mod tests {
 		let (manager, _handle) =
 			TidalClientManager::new(app_config, Some(creds), db, cancel.clone(), metrics);
 		(manager, cancel)
+	}
+
+	#[tokio::test]
+	async fn concurrent_session_requests_load_tokens_once_per_account() {
+		let _lock = GLOBAL_CONFIG_TEST_LOCK.lock().await;
+		let (manager, cancel) = make_test_manager(&AppConfig::from_env());
+		let calls = std::cell::Cell::new(0);
+		let load = || async {
+			calls.set(calls.get() + 1);
+			tokio::task::yield_now().await;
+			Ok(None)
+		};
+		let (a, b, c) = tokio::join!(
+			manager.load_client_with("10", load),
+			manager.load_client_with("10", load),
+			manager.load_client_with("20", load),
+		);
+		let first = a.expect("first session");
+		assert!(Arc::ptr_eq(&first, &b.expect("shared session")));
+		let other = c.expect("other session");
+		assert_eq!(first.user_id, Some(10));
+		assert_eq!(other.user_id, Some(20));
+		assert_eq!(calls.get(), 2);
+
+		manager
+			.subsonic_user_cache
+			.insert("alice".into(), Arc::from("10"));
+		let portal = manager
+			.get_client_for_subsonic_user("alice")
+			.await
+			.expect("portal session");
+		assert!(Arc::ptr_eq(&first, &portal));
+		cancel.cancel();
+	}
+
+	#[tokio::test]
+	async fn failed_token_load_allows_retry() {
+		let _lock = GLOBAL_CONFIG_TEST_LOCK.lock().await;
+		let (manager, cancel) = make_test_manager(&AppConfig::from_env());
+		let error = manager
+			.load_client_with("10", || async { Err(sqlx::Error::PoolClosed) })
+			.await;
+		assert!(matches!(error, Err(TidalError::Unexpected(_))));
+		assert!(!manager.user_clients.contains_key("10"));
+		let session = manager
+			.load_client_with("10", || async { Ok(None) })
+			.await
+			.expect("retry");
+		assert_eq!(session.user_id, Some(10));
+		cancel.cancel();
+	}
+
+	#[tokio::test]
+	async fn clearing_tokens_waits_for_pending_session_loads() {
+		let _lock = GLOBAL_CONFIG_TEST_LOCK.lock().await;
+		let (manager, cancel) = make_test_manager(&AppConfig::from_env());
+		manager.db.pool.close().await;
+		let (started, wait) = tokio::sync::oneshot::channel();
+		let (session, clear) = tokio::join!(
+			manager.load_client_with("10", || async {
+				started.send(()).expect("notify clear task");
+				tokio::task::yield_now().await;
+				Ok(None)
+			}),
+			async {
+				wait.await.expect("load started");
+				manager.clear_tokens_for_tidal_user("10").await
+			}
+		);
+		assert!(session.is_ok());
+		assert!(clear.is_err());
+		assert!(!manager.user_clients.contains_key("10"));
+		cancel.cancel();
 	}
 
 	#[tokio::test]
@@ -570,20 +664,12 @@ mod tests {
 		manager
 			.user_clients
 			.insert("99999".to_string(), Arc::clone(&other_session));
-		manager.subsonic_user_cache.insert(
-			"alice".to_string(),
-			Arc::new(CachedSubsonicClient {
-				tidal_user_id: Arc::from("12345"),
-				session: Arc::clone(&stale_session),
-			}),
-		);
-		manager.subsonic_user_cache.insert(
-			"bob".to_string(),
-			Arc::new(CachedSubsonicClient {
-				tidal_user_id: Arc::from("99999"),
-				session: Arc::clone(&other_session),
-			}),
-		);
+		manager
+			.subsonic_user_cache
+			.insert("alice".to_string(), Arc::from("12345"));
+		manager
+			.subsonic_user_cache
+			.insert("bob".to_string(), Arc::from("99999"));
 
 		manager
 			.evict_in_memory_sessions_for_tidal_user(
@@ -592,15 +678,13 @@ mod tests {
 			)
 			.await;
 
-		// Evicted from user_clients and subsonic_user_cache for tidal user 12345.
 		assert!(!manager.user_clients.contains_key("12345"));
 		assert!(manager.user_clients.contains_key("99999"));
 		assert!(manager.subsonic_user_cache.get("alice").is_none());
 		assert!(manager.subsonic_user_cache.get("bob").is_some());
 
-		// Any in-flight holder of the previous Arc<Session> also gets fresh tokens.
 		{
-			let opts = stale_session.options.read().unwrap();
+			let opts = stale_session.options.read().expect("session options");
 			assert_eq!(opts.access_token.as_deref(), Some("fresh_access"));
 			assert_eq!(opts.refresh_token.as_deref(), Some("fresh_refresh"));
 			assert_eq!(opts.token_expiry, Some(999_999));
@@ -614,22 +698,12 @@ mod tests {
 		let _lock = GLOBAL_CONFIG_TEST_LOCK.lock().await;
 		let config = AppConfig::from_env();
 		let (manager, cancel) = make_test_manager(&config);
-		let session = manager.get_global_client();
-
-		manager.subsonic_user_cache.insert(
-			"alice".to_string(),
-			Arc::new(CachedSubsonicClient {
-				tidal_user_id: Arc::from("1"),
-				session: Arc::clone(&session),
-			}),
-		);
-		manager.subsonic_user_cache.insert(
-			"bob".to_string(),
-			Arc::new(CachedSubsonicClient {
-				tidal_user_id: Arc::from("1"),
-				session,
-			}),
-		);
+		manager
+			.subsonic_user_cache
+			.insert("alice".to_string(), Arc::from("1"));
+		manager
+			.subsonic_user_cache
+			.insert("bob".to_string(), Arc::from("1"));
 
 		manager.invalidate_subsonic_user("alice").await;
 
@@ -645,6 +719,7 @@ mod tests {
 		let (manager, cancel) = make_test_manager(&config);
 
 		let cleared_user = "manager-clear-test-target";
+		let auth_only_user = "manager-clear-test-auth-only";
 		let preserved_user = "manager-clear-test-other";
 		let target_session = Arc::new(Session::new(
 			SessionOptions {
@@ -663,19 +738,15 @@ mod tests {
 		manager
 			.user_clients
 			.insert("tidal-keep-2".to_string(), Arc::clone(&other_session));
-		manager.subsonic_user_cache.insert(
-			cleared_user.to_string(),
-			Arc::new(CachedSubsonicClient {
-				tidal_user_id: Arc::from("tidal-clear-1"),
-				session: Arc::clone(&target_session),
-			}),
-		);
-		manager.subsonic_user_cache.insert(
-			preserved_user.to_string(),
-			Arc::new(CachedSubsonicClient {
-				tidal_user_id: Arc::from("tidal-keep-2"),
-				session: Arc::clone(&other_session),
-			}),
+		manager
+			.subsonic_user_cache
+			.insert(cleared_user.to_string(), Arc::from("tidal-clear-1"));
+		manager
+			.subsonic_user_cache
+			.insert(preserved_user.to_string(), Arc::from("tidal-keep-2"));
+		crate::api::subsonic::middleware::insert_test_subsonic_user_cache(
+			auth_only_user,
+			"tidal-clear-1",
 		);
 		crate::api::subsonic::middleware::insert_test_subsonic_user_cache(
 			cleared_user,
@@ -693,13 +764,16 @@ mod tests {
 		assert!(manager.subsonic_user_cache.get(cleared_user).is_none());
 		assert!(manager.subsonic_user_cache.get(preserved_user).is_some());
 		assert!(!crate::api::subsonic::middleware::is_subsonic_user_cached(
+			auth_only_user
+		));
+		assert!(!crate::api::subsonic::middleware::is_subsonic_user_cached(
 			cleared_user
 		));
 		assert!(crate::api::subsonic::middleware::is_subsonic_user_cached(
 			preserved_user
 		));
 		{
-			let opts = target_session.options.read().unwrap();
+			let opts = target_session.options.read().expect("session options");
 			assert!(opts.access_token.is_none());
 			assert!(opts.refresh_token.is_none());
 			assert!(opts.token_expiry.is_none());

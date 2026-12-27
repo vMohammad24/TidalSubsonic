@@ -26,6 +26,7 @@ use std::future::{Ready, ready};
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 use tracing::Instrument;
 
 const MAX_FORM_BODY_BYTES: usize = 256 * 1024;
@@ -38,19 +39,20 @@ const STACK_USER_KEY_CAP: usize = 192;
 const STACK_ENC_PASSWORD_CAP: usize = 256;
 
 struct CachedSubsonicUser {
+	tidal_user_id: String,
 	enc_password: String,
 	use_playlists: bool,
 	use_favorites: bool,
 	use_event_batch: bool,
 }
 
-static SUBSONIC_USER_CACHE: LazyLock<Cache<String, Arc<CachedSubsonicUser>>> =
-	LazyLock::new(|| {
-		Cache::builder()
-			.max_capacity(USER_CACHE_MAX_CAPACITY)
-			.time_to_live(Duration::from_secs(USER_CACHE_TTL_SECS))
-			.build()
-	});
+type UserSlot = Arc<OnceCell<Option<Arc<CachedSubsonicUser>>>>;
+static SUBSONIC_USER_CACHE: LazyLock<Cache<String, UserSlot>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(USER_CACHE_MAX_CAPACITY)
+		.time_to_live(Duration::from_secs(USER_CACHE_TTL_SECS))
+		.build()
+});
 
 static AUTH_FAILURE_IP_LIMITER: LazyLock<RateLimiter> =
 	LazyLock::new(|| RateLimiter::new(AUTH_FAILURE_IP_LIMIT, AUTH_FAILURE_WINDOW_SECS));
@@ -77,16 +79,74 @@ pub fn invalidate_subsonic_user_cache(username: &str) {
 	super::now_playing::invalidate(username);
 }
 
+pub(crate) fn invalidate_tidal_account(tidal_user_id: &str) {
+	for (username, slot) in SUBSONIC_USER_CACHE.iter() {
+		if slot
+			.get()
+			.and_then(Option::as_ref)
+			.is_some_and(|details| details.tidal_user_id == tidal_user_id)
+		{
+			invalidate_subsonic_user_cache(&username);
+		}
+	}
+}
+
+async fn load_subsonic_user<F>(
+	username: &str,
+	load: impl Fn() -> F,
+) -> Result<Option<Arc<CachedSubsonicUser>>, sqlx::Error>
+where
+	F: Future<Output = Result<Option<(String, String, bool, bool, bool)>, sqlx::Error>>,
+{
+	let read = || async {
+		let Some((tidal_user_id, enc_password, use_playlists, use_favorites, use_event_batch)) =
+			load().await?
+		else {
+			return Ok(None);
+		};
+		Ok(Some(Arc::new(CachedSubsonicUser {
+			tidal_user_id,
+			enc_password,
+			use_playlists,
+			use_favorites,
+			use_event_batch,
+		})))
+	};
+	let slot = SUBSONIC_USER_CACHE.get_with_by_ref(username, UserSlot::default);
+	let result = slot.get_or_try_init(read).await;
+	if let Ok(Some(user)) = result {
+		if SUBSONIC_USER_CACHE
+			.get(username)
+			.is_some_and(|current| Arc::ptr_eq(&slot, &current))
+		{
+			return Ok(Some(Arc::clone(user)));
+		}
+		return read().await;
+	}
+	SUBSONIC_USER_CACHE
+		.entry_by_ref(username)
+		.and_compute_with(|entry| {
+			if entry.is_some_and(|e| Arc::ptr_eq(e.value(), &slot)) {
+				moka::ops::compute::Op::Remove
+			} else {
+				moka::ops::compute::Op::Nop
+			}
+		});
+	result.cloned()
+}
+
 #[cfg(test)]
-pub(crate) fn insert_test_subsonic_user_cache(username: &str, _tidal_user_id: &str) {
+pub(crate) fn insert_test_subsonic_user_cache(username: &str, tidal_user_id: &str) {
+	let details = Arc::new(CachedSubsonicUser {
+		tidal_user_id: tidal_user_id.to_owned(),
+		enc_password: "enc-pw".to_string(),
+		use_playlists: true,
+		use_favorites: true,
+		use_event_batch: false,
+	});
 	SUBSONIC_USER_CACHE.insert(
 		username.to_string(),
-		Arc::new(CachedSubsonicUser {
-			enc_password: "enc-pw".to_string(),
-			use_playlists: true,
-			use_favorites: true,
-			use_event_batch: false,
-		}),
+		Arc::new(OnceCell::new_with(Some(Some(details)))),
 	);
 }
 
@@ -474,9 +534,7 @@ enum FastAuthOutcome {
 	Authenticated {
 		username: String,
 		format: &'static str,
-		use_playlists: bool,
-		use_favorites: bool,
-		use_event_batch: bool,
+		details: Arc<CachedSubsonicUser>,
 		span: tracing::Span,
 	},
 	FailedCached {
@@ -553,7 +611,10 @@ fn evaluate_auth_sync(
 		};
 	}
 
-	if let Some(cached) = SUBSONIC_USER_CACHE.get(username) {
+	if let Some(cached) = SUBSONIC_USER_CACHE
+		.get(username)
+		.and_then(|slot| slot.get().and_then(Option::as_ref).cloned())
+	{
 		if let Some(metrics) = metrics {
 			metrics.record_cache_access(
 				"subsonic_user_details",
@@ -584,9 +645,7 @@ fn evaluate_auth_sync(
 			FastAuthOutcome::Authenticated {
 				username: username_cow.into_owned(),
 				format,
-				use_playlists: cached.use_playlists,
-				use_favorites: cached.use_favorites,
-				use_event_batch: cached.use_event_batch,
+				details: cached,
 				span,
 			}
 		} else {
@@ -708,115 +767,83 @@ where
 				authenticate(&req, req.query_string())
 			};
 
-			let (username, format, use_playlists, use_favorites, use_event_batch, span) =
-				match outcome {
-					FastAuthOutcome::Public => {
-						record_auth_attempt(
-							req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
-							"bypassed",
-						);
-						return service
-							.call(req)
+			let (username, format, details, span) = match outcome {
+				FastAuthOutcome::Public => {
+					record_auth_attempt(
+						req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
+						"bypassed",
+					);
+					return service
+						.call(req)
+						.await
+						.map(ServiceResponse::map_into_left_body);
+				}
+				FastAuthOutcome::InvalidRequest(msg) => {
+					record_auth_attempt(
+						req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
+						"invalid_request",
+					);
+					return Ok(subsonic_error_response(req, 10, msg));
+				}
+				FastAuthOutcome::RateLimited {
+					username,
+					peer_key,
+					span,
+				} => {
+					let _entered = span.enter();
+					record_auth_attempt(
+						req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
+						"rate_limited",
+					);
+					tracing::warn!(
+						username = %username,
+						peer = %peer_key,
+						"Subsonic authentication rate limited"
+					);
+					return Ok(subsonic_error_response(
+						req,
+						40,
+						"Too many failed authentication attempts",
+					));
+				}
+				FastAuthOutcome::FailedCached {
+					username,
+					peer_key,
+					user_key,
+					span,
+				} => {
+					let _entered = span.enter();
+					return Ok(handle_auth_failure(req, &username, peer_key, user_key));
+				}
+				FastAuthOutcome::Authenticated {
+					username,
+					format,
+					details,
+					span,
+				} => (username, format, details, span),
+				FastAuthOutcome::CacheMiss {
+					username,
+					p,
+					t,
+					s,
+					format,
+					peer_key,
+					user_key,
+					span,
+				} => {
+					let cached = if let Some(db) = req.app_data::<web::Data<DbManager>>() {
+						match load_subsonic_user(&username, || db.get_user_details(&username))
+							.instrument(span.clone())
 							.await
-							.map(ServiceResponse::map_into_left_body);
-					}
-					FastAuthOutcome::InvalidRequest(msg) => {
-						record_auth_attempt(
-							req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
-							"invalid_request",
-						);
-						return Ok(subsonic_error_response(req, 10, msg));
-					}
-					FastAuthOutcome::RateLimited {
-						username,
-						peer_key,
-						span,
-					} => {
-						let _entered = span.enter();
-						record_auth_attempt(
-							req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
-							"rate_limited",
-						);
-						tracing::warn!(
-							username = %username,
-							peer = %peer_key,
-							"Subsonic authentication rate limited"
-						);
-						return Ok(subsonic_error_response(
-							req,
-							40,
-							"Too many failed authentication attempts",
-						));
-					}
-					FastAuthOutcome::FailedCached {
-						username,
-						peer_key,
-						user_key,
-						span,
-					} => {
-						let _entered = span.enter();
-						return Ok(handle_auth_failure(req, &username, peer_key, user_key));
-					}
-					FastAuthOutcome::Authenticated {
-						username,
-						format,
-						use_playlists,
-						use_favorites,
-						use_event_batch,
-						span,
-					} => (
-						username,
-						format,
-						use_playlists,
-						use_favorites,
-						use_event_batch,
-						span,
-					),
-					FastAuthOutcome::CacheMiss {
-						username,
-						p,
-						t,
-						s,
-						format,
-						peer_key,
-						user_key,
-						span,
-					} => {
-						let db = req.app_data::<web::Data<DbManager>>().cloned();
-						let loaded = async {
-							if let Some(ref db) = db {
-								match db.get_user_details(&username).await {
-									Ok(Some((_, enc_password, up, uf, ueb))) => {
-										let cached = Arc::new(CachedSubsonicUser {
-											enc_password,
-											use_playlists: up,
-											use_favorites: uf,
-											use_event_batch: ueb,
-										});
-										SUBSONIC_USER_CACHE
-											.insert(username.clone(), Arc::clone(&cached));
-										Ok(Some(cached))
-									}
-									Ok(None) => Ok(None),
-									Err(error) => {
-										tracing::error!(
-											%error,
-											%username,
-											"Failed to load Subsonic user details"
-										);
-										Err(())
-									}
-								}
-							} else {
-								Ok(None)
-							}
-						}
-						.instrument(span.clone())
-						.await;
-
-						let cached = match loaded {
-							Ok(c) => c,
-							Err(()) => {
+						{
+							Ok(cached) => cached,
+							Err(error) => {
+								tracing::error!(
+									parent: &span,
+									%error,
+									%username,
+									"Failed to load Subsonic user details"
+								);
 								record_auth_attempt(
 									req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
 									"db_error",
@@ -827,56 +854,40 @@ where
 									"Internal server error",
 								));
 							}
-						};
-
-						let (authenticated, use_playlists, use_favorites, use_event_batch) = {
-							let _entered = span.enter();
-							if let Some(cached) = cached {
-								let ok = match verify_encrypted_credentials(
-									&cached.enc_password,
-									p.as_deref(),
-									t.as_deref(),
-									s.as_deref(),
-								) {
-									Ok(ok) => ok,
-									Err(error) => {
-										tracing::error!(
-											%error,
-											%username,
-											"Failed to decrypt Subsonic user password"
-										);
-										false
-									}
-								};
-								(
-									ok,
-									cached.use_playlists,
-									cached.use_favorites,
-									cached.use_event_batch,
-								)
-							} else {
-								(false, true, true, false)
-							}
-						};
-
-						if !authenticated {
-							let _entered = span.enter();
-							return Ok(handle_auth_failure(req, &username, peer_key, user_key));
 						}
-						AUTH_FAILURE_USER_LIMITER.clear(user_key.as_str());
-						(
-							username,
-							format,
-							use_playlists,
-							use_favorites,
-							use_event_batch,
-							span,
-						)
-					}
-				};
+					} else {
+						None
+					};
+
+					let Some(details) = cached.filter(|user| {
+						let _entered = span.enter();
+						match verify_encrypted_credentials(
+							&user.enc_password,
+							p.as_deref(),
+							t.as_deref(),
+							s.as_deref(),
+						) {
+							Ok(ok) => ok,
+							Err(error) => {
+								tracing::error!(
+									%error,
+									%username,
+									"Failed to decrypt Subsonic user password"
+								);
+								false
+							}
+						}
+					}) else {
+						let _entered = span.enter();
+						return Ok(handle_auth_failure(req, &username, peer_key, user_key));
+					};
+					AUTH_FAILURE_USER_LIMITER.clear(user_key.as_str());
+					(username, format, details, span)
+				}
+			};
 
 			async move {
-				if use_favorites
+				if details.use_favorites
 					&& !has_local_favorites(&username)
 					&& let Some(db) = req.app_data::<web::Data<DbManager>>().cloned()
 					&& let Ok(favs) = db.get_all_local_favorites_map(&username).await
@@ -934,7 +945,10 @@ where
 				let tidal_api = if let Some(manager) =
 					req.app_data::<web::Data<TidalClientManager>>().cloned()
 				{
-					match manager.get_client_for_subsonic_user(&username).await {
+					match manager
+						.get_client_for_tidal_user(&details.tidal_user_id)
+						.await
+					{
 						Ok(session) => TidalApi::new(session, true),
 						Err(error) => {
 							tracing::warn!(
@@ -975,9 +989,9 @@ where
 						user: username,
 						format,
 						tidal_api,
-						use_playlists,
-						use_favorites,
-						use_event_batch,
+						use_playlists: details.use_playlists,
+						use_favorites: details.use_favorites,
+						use_event_batch: details.use_event_batch,
 						visibility,
 					}));
 
@@ -1351,7 +1365,6 @@ mod tests {
 		assert!(!verify_credentials(password, Some("enc:ffff"), None, None));
 		assert!(!verify_credentials(password, Some("enc:"), None, None));
 
-		// Long (>256 byte) hex-encoded password exercises heap fallback cleanly
 		let long_pw = "a".repeat(300);
 		let long_enc = format!("enc:{}", hex::encode(long_pw.as_bytes()));
 		assert!(verify_credentials(&long_pw, Some(&long_enc), None, None));
@@ -1374,6 +1387,75 @@ mod tests {
 			format_user_key_heap("2001:db8::1", &long_user),
 			format!("2001:db8::1:{}", "u".repeat(300))
 		);
+	}
+
+	#[tokio::test]
+	async fn invalidation_discards_a_pending_account_lookup() {
+		let user = "cache-race-test-user";
+		let first = std::cell::Cell::new(true);
+		let cached = load_subsonic_user(user, || async {
+			if first.replace(false) {
+				invalidate_subsonic_user_cache(user);
+				return Ok(Some(("old".into(), "old-pw".into(), true, true, false)));
+			}
+			Ok(None)
+		})
+		.await
+		.expect("user lookup");
+		assert!(cached.is_none());
+		assert!(!is_subsonic_user_cached(user));
+	}
+
+	#[tokio::test]
+	async fn evicted_account_lookup_still_authenticates_from_a_fresh_row() {
+		let user = "cache-eviction-test-user";
+		let first = std::cell::Cell::new(true);
+		let details = load_subsonic_user(user, || async {
+			let account = if first.replace(false) {
+				SUBSONIC_USER_CACHE.invalidate(user);
+				"old"
+			} else {
+				"new"
+			};
+			Ok(Some((account.into(), "pw".into(), true, true, false)))
+		})
+		.await
+		.expect("lookup")
+		.expect("fresh user");
+		assert_eq!(details.tidal_user_id, "new");
+		assert!(!is_subsonic_user_cached(user));
+	}
+
+	#[tokio::test]
+	async fn concurrent_auth_loads_share_the_account_row() {
+		let user = "cache-overlap-test-user";
+		let calls = std::cell::Cell::new(0);
+		let load = || async {
+			calls.set(calls.get() + 1);
+			tokio::task::yield_now().await;
+			Ok(Some(("account".into(), "pw".into(), false, true, false)))
+		};
+		let (first, second) = tokio::join!(
+			load_subsonic_user(user, load),
+			load_subsonic_user(user, load)
+		);
+		let first = first.expect("first load").expect("first user");
+		let second = second.expect("second load").expect("second user");
+		assert!(Arc::ptr_eq(&first, &second));
+		assert_eq!(calls.get(), 1);
+		assert_eq!(first.tidal_user_id, "account");
+		invalidate_subsonic_user_cache(user);
+	}
+
+	#[tokio::test]
+	async fn missing_and_failed_auth_lookups_leave_no_cached_user() {
+		let user = "cache-failure-test-user";
+		let missing = load_subsonic_user(user, || async { Ok(None) }).await;
+		assert!(matches!(missing, Ok(None)));
+		assert!(!is_subsonic_user_cached(user));
+		let failed = load_subsonic_user(user, || async { Err(sqlx::Error::PoolClosed) }).await;
+		assert!(failed.is_err());
+		assert!(!is_subsonic_user_cached(user));
 	}
 
 	#[::core::prelude::v1::test]
