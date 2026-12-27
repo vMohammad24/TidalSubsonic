@@ -17,6 +17,24 @@ macro_rules! register_metrics {
 	};
 }
 
+struct CacheMetrics {
+	hits: IntCounter,
+	misses: IntCounter,
+	entries: IntGauge,
+}
+
+impl CacheMetrics {
+	fn record(&self, hits: u64, misses: u64, entries: u64) {
+		if hits != 0 {
+			self.hits.inc_by(hits);
+		}
+		if misses != 0 {
+			self.misses.inc_by(misses);
+		}
+		self.entries.set(entries as i64);
+	}
+}
+
 struct MetricsInner {
 	registry: Registry,
 	subsonic_auth_attempts: IntCounterVec,
@@ -33,19 +51,17 @@ struct MetricsInner {
 	playback_startup_duration: HistogramVec,
 	cache_entries: IntGaugeVec,
 	cache_evictions: IntCounterVec,
-	// Lazily-resolved hot-path metric handles (lock-free after first hit, identical label cardinality)
+	cache_subsonic_user_details: CacheMetrics,
+	cache_subsonic_user: CacheMetrics,
+	cache_tidal_user: CacheMetrics,
+	cache_track: CacheMetrics,
+	cache_album: CacheMetrics,
+	cache_artist: CacheMetrics,
+	cache_album_tracks: CacheMetrics,
+	cache_catalog: CacheMetrics,
 	hot_auth_success: OnceLock<IntCounter>,
 	hot_playback_bytes_proxied: OnceLock<IntCounter>,
 	hot_playback_bytes_dash: OnceLock<IntCounter>,
-	hot_cache_subsonic_details_hit: OnceLock<IntCounter>,
-	hot_cache_subsonic_details_miss: OnceLock<IntCounter>,
-	hot_cache_entries_subsonic_details: OnceLock<IntGauge>,
-	hot_cache_subsonic_user_hit: OnceLock<IntCounter>,
-	hot_cache_subsonic_user_miss: OnceLock<IntCounter>,
-	hot_cache_entries_subsonic_user: OnceLock<IntGauge>,
-	hot_cache_tidal_user_hit: OnceLock<IntCounter>,
-	hot_cache_tidal_user_miss: OnceLock<IntCounter>,
-	hot_cache_entries_tidal_user: OnceLock<IntGauge>,
 	hot_tidal_in_flight_v1: OnceLock<IntGauge>,
 	hot_tidal_in_flight_v2: OnceLock<IntGauge>,
 }
@@ -167,7 +183,23 @@ impl MetricsInner {
 			),
 		))?;
 
+		let bind_cache = |name: &'static str| -> Result<CacheMetrics, prometheus::Error> {
+			Ok(CacheMetrics {
+				hits: cache_accesses.get_metric_with_label_values(&[name, "hit"])?,
+				misses: cache_accesses.get_metric_with_label_values(&[name, "miss"])?,
+				entries: cache_entries.get_metric_with_label_values(&[name])?,
+			})
+		};
+
 		Ok(Self {
+			cache_subsonic_user_details: bind_cache("subsonic_user_details")?,
+			cache_subsonic_user: bind_cache("subsonic_user")?,
+			cache_tidal_user: bind_cache("tidal_user")?,
+			cache_track: bind_cache("track")?,
+			cache_album: bind_cache("album")?,
+			cache_artist: bind_cache("artist")?,
+			cache_album_tracks: bind_cache("album_tracks")?,
+			cache_catalog: bind_cache("catalog")?,
 			registry,
 			subsonic_auth_attempts,
 			cache_accesses,
@@ -186,70 +218,46 @@ impl MetricsInner {
 			hot_auth_success: OnceLock::new(),
 			hot_playback_bytes_proxied: OnceLock::new(),
 			hot_playback_bytes_dash: OnceLock::new(),
-			hot_cache_subsonic_details_hit: OnceLock::new(),
-			hot_cache_subsonic_details_miss: OnceLock::new(),
-			hot_cache_entries_subsonic_details: OnceLock::new(),
-			hot_cache_subsonic_user_hit: OnceLock::new(),
-			hot_cache_subsonic_user_miss: OnceLock::new(),
-			hot_cache_entries_subsonic_user: OnceLock::new(),
-			hot_cache_tidal_user_hit: OnceLock::new(),
-			hot_cache_tidal_user_miss: OnceLock::new(),
-			hot_cache_entries_tidal_user: OnceLock::new(),
 			hot_tidal_in_flight_v1: OnceLock::new(),
 			hot_tidal_in_flight_v2: OnceLock::new(),
 		})
 	}
 
-	fn set_cache_entries(&self, cache: &'static str, entries: u64) {
-		let val = entries as i64;
+	fn cache_metrics(&self, cache: &'static str) -> Option<&CacheMetrics> {
 		match cache {
-			"subsonic_user_details" => self
-				.hot_cache_entries_subsonic_details
-				.get_or_init(|| self.cache_entries.with_label_values(&[cache]))
-				.set(val),
-			"subsonic_user" => self
-				.hot_cache_entries_subsonic_user
-				.get_or_init(|| self.cache_entries.with_label_values(&[cache]))
-				.set(val),
-			"tidal_user" => self
-				.hot_cache_entries_tidal_user
-				.get_or_init(|| self.cache_entries.with_label_values(&[cache]))
-				.set(val),
-			_ => self.cache_entries.with_label_values(&[cache]).set(val),
+			"subsonic_user_details" => Some(&self.cache_subsonic_user_details),
+			"subsonic_user" => Some(&self.cache_subsonic_user),
+			"tidal_user" => Some(&self.cache_tidal_user),
+			"track" => Some(&self.cache_track),
+			"album" => Some(&self.cache_album),
+			"artist" => Some(&self.cache_artist),
+			"album_tracks" => Some(&self.cache_album_tracks),
+			"catalog" => Some(&self.cache_catalog),
+			_ => None,
+		}
+	}
+
+	fn set_cache_entries(&self, cache: &'static str, entries: u64) {
+		if let Some(metrics) = self.cache_metrics(cache) {
+			metrics.entries.set(entries as i64);
+		} else {
+			self.cache_entries
+				.with_label_values(&[cache])
+				.set(entries as i64);
 		}
 	}
 
 	fn record_cache_access(&self, cache: &'static str, result: &'static str, entries: u64) {
-		match (cache, result) {
-			("subsonic_user_details", "hit") => self
-				.hot_cache_subsonic_details_hit
-				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
-				.inc(),
-			("subsonic_user_details", "miss") => self
-				.hot_cache_subsonic_details_miss
-				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
-				.inc(),
-			("subsonic_user", "hit") => self
-				.hot_cache_subsonic_user_hit
-				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
-				.inc(),
-			("subsonic_user", "miss") => self
-				.hot_cache_subsonic_user_miss
-				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
-				.inc(),
-			("tidal_user", "hit") => self
-				.hot_cache_tidal_user_hit
-				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
-				.inc(),
-			("tidal_user", "miss") => self
-				.hot_cache_tidal_user_miss
-				.get_or_init(|| self.cache_accesses.with_label_values(&[cache, result]))
-				.inc(),
-			_ => self
-				.cache_accesses
-				.with_label_values(&[cache, result])
-				.inc(),
+		if let Some(metrics) = self.cache_metrics(cache) {
+			match result {
+				"hit" => return metrics.record(1, 0, entries),
+				"miss" => return metrics.record(0, 1, entries),
+				_ => {}
+			}
 		}
+		self.cache_accesses
+			.with_label_values(&[cache, result])
+			.inc();
 		self.set_cache_entries(cache, entries);
 	}
 
@@ -318,6 +326,10 @@ impl TidalObserver for MetricsInner {
 		self.tidal_auth_refreshes
 			.with_label_values(&[outcome])
 			.inc();
+	}
+
+	fn catalog_cache_accesses(&self, hits: u64, misses: u64, entries: u64) {
+		self.cache_catalog.record(hits, misses, entries);
 	}
 
 	fn cache_access(&self, cache: &'static str, result: &'static str, entries: u64) {
@@ -444,20 +456,10 @@ impl Metrics {
 			.with_label_values(&[cache, cause])
 			.inc();
 		if cause != "replaced" {
-			match cache {
-				"subsonic_user_details" => inner
-					.hot_cache_entries_subsonic_details
-					.get_or_init(|| inner.cache_entries.with_label_values(&[cache]))
-					.dec(),
-				"subsonic_user" => inner
-					.hot_cache_entries_subsonic_user
-					.get_or_init(|| inner.cache_entries.with_label_values(&[cache]))
-					.dec(),
-				"tidal_user" => inner
-					.hot_cache_entries_tidal_user
-					.get_or_init(|| inner.cache_entries.with_label_values(&[cache]))
-					.dec(),
-				_ => inner.cache_entries.with_label_values(&[cache]).dec(),
+			if let Some(metrics) = inner.cache_metrics(cache) {
+				metrics.entries.dec();
+			} else {
+				inner.cache_entries.with_label_values(&[cache]).dec();
 			}
 		}
 	}
@@ -505,6 +507,12 @@ impl TidalObserver for Metrics {
 	fn auth_refresh_finished(&self, outcome: &'static str) {
 		if let Some(inner) = &self.inner {
 			inner.auth_refresh_finished(outcome);
+		}
+	}
+
+	fn catalog_cache_accesses(&self, hits: u64, misses: u64, entries: u64) {
+		if let Some(inner) = &self.inner {
+			inner.catalog_cache_accesses(hits, misses, entries);
 		}
 	}
 
@@ -606,6 +614,7 @@ mod tests {
 		metrics.record_auth_attempt("success");
 		metrics.record_playback_bytes("proxied", 4096);
 		metrics.record_cache_access("subsonic_user_details", "hit", 1);
+		metrics.catalog_cache_accesses(2, 3, 9);
 		let _stream = metrics.start_playback_stream();
 
 		let app = test::init_service(
@@ -621,6 +630,41 @@ mod tests {
 
 		let response = test::call_service(&app, request).await;
 		assert_eq!(response.status(), StatusCode::NOT_FOUND);
+	}
+
+	#[actix_web::test]
+	async fn metadata_metrics_count_queries_and_ignore_cache_inserts() {
+		use tss_tidal::api::TidalApi;
+		use tss_tidal::session::SessionOptions;
+
+		let metrics = Metrics::new(true).expect("metrics");
+		let session = metrics.observe_tidal_session(Session::new(SessionOptions::default(), None));
+		let api = TidalApi::new(Arc::new(session), false);
+		api.observe_catalog_cache(3, 4, 6);
+		api.observe_catalog_cache(2, 0, 7);
+
+		let labels = ["track", "album", "artist", "album_tracks"];
+		for cache in labels {
+			metrics.cache_access(cache, "miss", 1);
+			metrics.cache_access(cache, "hit", 1);
+			metrics.cache_access(cache, "insert", 2);
+		}
+		let registry = metrics.registry().expect("registry");
+		let text = TextEncoder::new()
+			.encode_to_string(&registry.gather())
+			.expect("metrics text");
+		for cache in labels {
+			for result in ["hit", "miss"] {
+				assert!(text.contains(&format!(
+					r#"tss_cache_accesses_total{{cache="{cache}",result="{result}"}} 1"#
+				)));
+			}
+			assert!(text.contains(&format!(r#"tss_cache_entries{{cache="{cache}"}} 2"#)));
+		}
+		assert!(text.contains(r#"tss_cache_accesses_total{cache="catalog",result="hit"} 5"#));
+		assert!(text.contains(r#"tss_cache_accesses_total{cache="catalog",result="miss"} 4"#));
+		assert!(text.contains(r#"tss_cache_entries{cache="catalog"} 7"#));
+		assert!(!text.contains(r#"result="insert""#));
 	}
 
 	#[actix_web::test]

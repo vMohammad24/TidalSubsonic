@@ -309,6 +309,10 @@ fn duration_seconds<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i64, D::E
 }
 
 impl TidalApi {
+	pub fn observe_catalog_cache(&self, hits: u64, misses: u64, entries: u64) {
+		self.session.observe_catalog_cache(hits, misses, entries);
+	}
+
 	pub fn catalog_country(&self) -> Arc<str> {
 		self.session.country_code_arc()
 	}

@@ -568,7 +568,6 @@ impl Session {
 		};
 		let api_token_str = api_token_cow.as_ref();
 
-		// Fast path: lock order is strictly options -> header_cache.
 		{
 			let cache = self.header_cache.read().unwrap_or_else(|e| e.into_inner());
 			if cache.api_token_src.as_deref() == Some(api_token_str)
@@ -597,7 +596,6 @@ impl Session {
 			}
 		}
 
-		// Cold path: populate/refresh cached headers under write lock (still options -> header_cache).
 		let mut cache = self.header_cache.write().unwrap_or_else(|e| e.into_inner());
 		let api_token_header = cache.get_or_update_api_token(api_token_str)?;
 		let country_code = cache.get_or_update_country_code(country_str);
@@ -627,6 +625,10 @@ impl Session {
 		entries: u64,
 	) {
 		self.observer.cache_access(cache, result, entries);
+	}
+
+	pub(crate) fn observe_catalog_cache(&self, hits: u64, misses: u64, entries: u64) {
+		self.observer.catalog_cache_accesses(hits, misses, entries);
 	}
 
 	pub async fn device_authorization(&self) -> Result<DeviceAuthorizationResponse, TidalError> {

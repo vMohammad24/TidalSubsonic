@@ -12,6 +12,8 @@ pub trait TidalObserver: Send + Sync {
 
 	fn auth_refresh_finished(&self, _outcome: &'static str) {}
 
+	fn catalog_cache_accesses(&self, _hits: u64, _misses: u64, _entries: u64) {}
+
 	fn cache_access(&self, _cache: &'static str, _result: &'static str, _entries: u64) {}
 }
 

@@ -75,6 +75,7 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Arc<Fields>>
 		return result;
 	};
 	let country = api.catalog_country();
+	let mut lookups = 0;
 	let missing = KINDS.map(|kind| {
 		let scope = Scope {
 			account,
@@ -83,7 +84,9 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Arc<Fields>>
 		};
 		let mut pending = Vec::new();
 		let mut lookup = (scope.clone(), 0);
-		for &id in ids.catalog(kind) {
+		let requested = ids.catalog(kind);
+		lookups += requested.len();
+		for &id in requested {
 			lookup.1 = id;
 			if let Some(fields) = CATALOG.get(&lookup) {
 				result.insert((kind, id), fields);
@@ -103,6 +106,8 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Arc<Fields>>
 	let fetch =
 		stream::iter(batches).for_each_concurrent(4, |(scope, page)| request(api, scope, page));
 	let _ = tokio::time::timeout(BUDGET, fetch).await;
+	let hits = result.len();
+	api.observe_catalog_cache(hits as u64, (lookups - hits) as u64, CATALOG.entry_count());
 	for (scope, pending) in missing {
 		let mut lookup = (scope, 0);
 		for id in pending {
