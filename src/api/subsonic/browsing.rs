@@ -15,7 +15,8 @@ use crate::api::subsonic::response::{ApiResult, SubsonicResponder};
 use crate::api::subsonic::visibility::VisibilityPolicy;
 use crate::api::subsonic::{mapping, middleware::SubsonicContext};
 use crate::tidal::api::{
-	ALBUM_CACHE, ARTIST_ALBUM_COUNT_CACHE, ARTIST_CACHE, TRACK_CACHE, TidalApi, collect_pages,
+	ALBUM_CACHE, ARTIST_ALBUM_COUNT_CACHE, ARTIST_CACHE, GenrePage, TRACK_CACHE, TidalApi,
+	collect_pages,
 };
 use crate::tidal::error::TidalError;
 use crate::tidal::manager::TidalClientManager;
@@ -826,6 +827,39 @@ where
 	Err(TidalError::Unexpected("Too many Tidal pages".into()))
 }
 
+async fn map_genre_page<T, R, F, Fut>(
+	offset: u32,
+	size: usize,
+	filtered: bool,
+	mut fetch: F,
+	visible: impl Fn(&T) -> bool,
+	map: impl FnOnce(&[Arc<T>]) -> R,
+) -> Result<(R, Option<usize>), TidalError>
+where
+	F: FnMut(u32, u32) -> Fut,
+	Fut: Future<Output = Result<GenrePage<T>, TidalError>>,
+{
+	if !filtered && size > 0 {
+		let page = fetch(size as u32, offset).await?;
+		let total = page
+			.total_number_of_items
+			.and_then(|n| usize::try_from(n).ok());
+		return Ok((map(&page.items), total));
+	}
+	let (items, total) = visible_page(
+		offset,
+		size,
+		filtered,
+		|limit, offset| {
+			let page = fetch(limit, offset);
+			async move { page.await.map(Arc::unwrap_or_clone) }
+		},
+		|item| visible(item),
+	)
+	.await?;
+	Ok((map(&items), total))
+}
+
 pub async fn get_random_songs(
 	query: QsQuery<RandomSongsQuery>,
 	subsonic_ctx: web::ReqData<SubsonicContext>,
@@ -848,20 +882,19 @@ pub async fn get_random_songs(
 		let visible =
 			|track: &Track| subsonic_ctx.visibility.allows_track(track) && q.matches_year(track);
 		match api
-			.get_genre_tracks(path, (size as u32 * 2).clamp(50, 500), 0)
+			.get_genre_tracks_arc(path, (size as u32 * 2).clamp(50, 500), 0)
 			.await
 		{
-			Ok(mut page) => {
-				page.items.retain(visible);
-				let take = size.min(page.items.len());
-				let start = page.items.len() - take;
-				let _ = page.items.partial_shuffle(&mut rand::rng(), take);
-				songs = mapping::map_tidal_tracks_batch(
-					page.items.drain(start..),
-					&subsonic_ctx,
-					None,
-					true,
-				);
+			Ok(page) => {
+				let mut rng = rand::rng();
+				let mut tracks = page
+					.items
+					.iter()
+					.map(Arc::as_ref)
+					.filter(|track| visible(track))
+					.sample(&mut rng, size);
+				tracks.shuffle(&mut rng);
+				songs = mapping::map_tidal_tracks_ref_batch(tracks, &subsonic_ctx, None);
 				let genre = genre_name(path, &categories);
 				for song in &mut songs {
 					song.add_genre(genre);
@@ -918,17 +951,23 @@ pub async fn get_songs_by_genre(
 	{
 		let categories = api.get_categories_arc().await.unwrap_or_default();
 		let path = resolve_genre_path(genre, &categories);
-		match visible_page(
+		match map_genre_page(
 			offset,
 			count,
 			!subsonic_ctx.visibility.is_empty(),
-			|limit, offset| api.get_genre_tracks(path, limit, offset),
+			|limit, offset| api.get_genre_tracks_arc(path, limit, offset),
 			|track| subsonic_ctx.visibility.allows_track(track),
+			|tracks| {
+				mapping::map_tidal_tracks_ref_batch(
+					tracks.iter().map(Arc::as_ref),
+					&subsonic_ctx,
+					None,
+				)
+			},
 		)
 		.await
 		{
-			Ok((tracks, _)) => {
-				let mut songs = mapping::map_tidal_tracks_batch(tracks, &subsonic_ctx, None, true);
+			Ok((mut songs, _)) => {
 				let name = genre_name(path, &categories);
 				for song in &mut songs {
 					song.add_genre(name);
@@ -1609,19 +1648,25 @@ pub async fn get_album_list(
 			if path.contains('/') && !categories.is_empty() {
 				return album_list_response(req.path(), Vec::new(), Some(0), &subsonic_ctx).await;
 			}
-			match visible_page(
+			match map_genre_page(
 				offset,
 				size,
 				!subsonic_ctx.visibility.is_empty(),
-				|limit, offset| api.get_genre_albums(path, limit, offset),
+				|limit, offset| api.get_genre_albums_arc(path, limit, offset),
 				|album| subsonic_ctx.visibility.allows_album(album),
+				|albums| {
+					mapping::map_tidal_albums_ref_batch(
+						albums.iter().map(Arc::as_ref),
+						&subsonic_ctx,
+						None,
+					)
+				},
 			)
 			.await
 			{
 				Ok((albums, total)) => {
 					total_count = total;
-					subsonic_albums =
-						mapping::map_tidal_albums_batch(albums, &subsonic_ctx, None, true);
+					subsonic_albums = albums;
 					let genre = genre_name(path, &categories);
 					for album in &mut subsonic_albums {
 						album.add_genre(genre);
@@ -2142,6 +2187,34 @@ mod tests {
 		assert!(!query.matches_year(&track));
 		track.release_date = Some("2022".into());
 		assert!(query.matches_year(&track));
+	}
+
+	#[tokio::test]
+	async fn genre_pages_borrow_results_and_apply_each_clients_visibility() {
+		let page = Arc::new(SearchResultItems {
+			items: (1..=6).map(Arc::new).collect(),
+			limit: Some(6),
+			offset: Some(0),
+			total_number_of_items: Some(6),
+		});
+		let fetch = |_, _| std::future::ready(Ok(Arc::clone(&page)));
+		let (items, total) = map_genre_page(
+			1,
+			2,
+			true,
+			fetch,
+			|id| id % 2 == 0,
+			|items| items.iter().map(|item| **item).collect::<Vec<_>>(),
+		)
+		.await
+		.expect("filtered genre page");
+		assert_eq!(items, [4, 6]);
+		assert_eq!(total, Some(3));
+		let (ptr, total) = map_genre_page(0, 6, false, fetch, |_| true, |items| items.as_ptr())
+			.await
+			.expect("unfiltered genre page");
+		assert_eq!(ptr, page.items.as_ptr());
+		assert_eq!(total, Some(6));
 	}
 
 	#[tokio::test]
@@ -2746,10 +2819,8 @@ mod tests {
 			"hip-hop-rap"
 		);
 
-		// Category with blank path is ignored; falls back to raw trimmed input
 		assert_eq!(resolve_genre_path("Empty Path", &categories), "Empty Path");
 
-		// Unknown genre falls back to raw trimmed input
 		assert_eq!(
 			resolve_genre_path("  Synthwave  ", &categories),
 			"Synthwave"

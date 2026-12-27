@@ -1,7 +1,10 @@
 mod album_tracks;
 pub mod catalog;
+mod genres;
 mod miss_gate;
 mod playlists;
+
+pub use genres::GenrePage;
 
 use self::miss_gate::MissKey;
 use crate::stack_buf::{IntBuf, StackStr};
@@ -216,7 +219,7 @@ pub struct GenreTotals {
 	pub albums: i32,
 }
 
-type GenreTotalsCache = Cache<(Arc<str>, Box<str>, &'static str), i32>;
+type GenreTotalsCache = Cache<(Option<i64>, Arc<str>, Box<str>, &'static str), i32>;
 
 static GENRE_TOTALS: LazyLock<GenreTotalsCache> = LazyLock::new(|| {
 	Cache::builder()
@@ -1591,23 +1594,24 @@ impl TidalApi {
 		let path = category.path.trim();
 		let mut totals = GenreTotals::default();
 		if category.has_tracks != Some(false) {
-			totals.songs = self.genre_total::<Track>(path, "/tracks").await?;
+			totals.songs = self.genre_total::<Track>(path).await?;
 		}
 		if category.has_albums != Some(false) {
-			totals.albums = self.genre_total::<Album>(path, "/albums").await?;
+			totals.albums = self.genre_total::<Album>(path).await?;
 		}
 		Ok(totals)
 	}
 
-	async fn genre_total<T: serde::de::DeserializeOwned + Default>(
-		&self,
-		path: &str,
-		suffix: &'static str,
-	) -> Result<i32, Arc<TidalError>> {
-		let key = (self.session.country_code_arc(), path.into(), suffix);
+	async fn genre_total<T: genres::GenreItem>(&self, path: &str) -> Result<i32, Arc<TidalError>> {
+		let key = (
+			self.user_id(),
+			self.session.country_code_arc(),
+			path.into(),
+			T::SUFFIX,
+		);
 		GENRE_TOTALS
 			.try_get_with(key, async {
-				match self.get_genre_items::<T>(path, suffix, 0, 0).await {
+				match self.get_genre_items::<T>(path, 0, 0).await {
 					Ok(page) => Ok(page.total_number_of_items.unwrap_or_default().max(0)),
 					Err(TidalError::ResourceNotFound(..)) => Ok(0),
 					Err(error) => Err(error),
@@ -1622,8 +1626,7 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<Track>, TidalError> {
-		self.get_genre_items(genre_id, "/tracks", limit, offset)
-			.await
+		self.get_genre_items(genre_id, limit, offset).await
 	}
 
 	pub async fn get_genre_albums(
@@ -1632,26 +1635,24 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<Album>, TidalError> {
-		self.get_genre_items(genre_id, "/albums", limit, offset)
-			.await
+		self.get_genre_items(genre_id, limit, offset).await
 	}
 
-	async fn get_genre_items<T: serde::de::DeserializeOwned + Default>(
+	async fn get_genre_items<T: genres::GenreItem>(
 		&self,
 		genre_id: &str,
-		suffix: &'static str,
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<T>, TidalError> {
 		let mut path = StackStr::<96>::new();
 		path.push_str("/genres/");
 		path.push_str(&encode_path_segment(genre_id)?);
-		path.push_str(suffix);
+		path.push_str(T::SUFFIX);
 		let mut limit_buf = IntBuf::new();
 		let mut offset_buf = IntBuf::new();
 		let page = self
 			.session
-			.request::<SearchResultItems<T>>(
+			.request::<CollectionPage<T>>(
 				Method::GET,
 				path.as_str(),
 				Some(&[
@@ -1662,13 +1663,29 @@ impl TidalApi {
 				ApiVersion::V1,
 			)
 			.await?;
+		let received = page.items.len();
+		if page.offset.is_some_and(|n| u32::try_from(n) != Ok(offset))
+			|| received > limit as usize
+			|| page.items.iter().any(|item| item.id() <= 0)
+			|| page.total_number_of_items.is_some_and(|total| {
+				total < 0
+					|| (limit > 0 && received == 0 && offset < total as u32)
+					|| (received > 0 && offset.saturating_add(received as u32) > total as u32)
+			}) {
+			return Err(TidalError::Unexpected("Invalid genre page".into()));
+		}
 		if limit > 0
-			&& let Some(total) = page.total_number_of_items.filter(|&n| n >= 0)
+			&& let Some(total) = page.total_number_of_items
 		{
-			let key = (self.session.country_code_arc(), genre_id.into(), suffix);
+			let key = (
+				self.user_id(),
+				self.session.country_code_arc(),
+				genre_id.into(),
+				T::SUFFIX,
+			);
 			GENRE_TOTALS.insert(key, total).await;
 		}
-		Ok(page)
+		Ok(page.into())
 	}
 
 	pub async fn get_categories_arc(&self) -> Result<Arc<[Category]>, TidalError> {
