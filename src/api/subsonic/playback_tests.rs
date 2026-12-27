@@ -26,6 +26,7 @@ async fn context(user: &str, account: i64, blocked: &[i64]) -> Context {
 	let req = test::TestRequest::default().to_http_request();
 	req.extensions_mut()
 		.insert(SubsonicContext::new(SubsonicContextInner {
+			db: None,
 			user: user.to_owned(),
 			format: "json",
 			tidal_api: TidalApi::new(Arc::new(session), false),
@@ -236,6 +237,8 @@ async fn playlist_writes_return_visible_entries_and_matching_cover_art(
 ) -> Result<(), sqlx::Error> {
 	let (db, _) = setup(pool).await?;
 	let ctx = context("alice", 42, &[940001]).await;
+	let (denied, _) = render(get_playlist(params("id=v2_private"), ctx.clone(), db.clone()).await);
+	assert_eq!(denied["error"]["code"], 10);
 	db.block_entity(
 		"alice",
 		crate::db::BlockedEntityKind::Track,

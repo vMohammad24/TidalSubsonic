@@ -161,6 +161,7 @@ impl StarredGuard<'_> {
 }
 
 pub struct SubsonicContextInner {
+	pub db: Option<web::Data<DbManager>>,
 	pub user: String,
 	pub format: &'static str,
 	pub tidal_api: TidalApi,
@@ -963,6 +964,7 @@ where
 				);
 				req.extensions_mut()
 					.insert(SubsonicContext::new(SubsonicContextInner {
+						db: req.app_data::<web::Data<DbManager>>().cloned(),
 						user: username,
 						format,
 						tidal_api,
@@ -1351,7 +1353,6 @@ mod tests {
 		let long_enc = format!("enc:{}", hex::encode(long_pw.as_bytes()));
 		assert!(verify_credentials(&long_pw, Some(&long_enc), None, None));
 
-		// Empty stored password never authenticates
 		assert!(!verify_credentials("", Some(""), None, None));
 		assert!(!verify_credentials("", Some("enc:"), None, None));
 	}

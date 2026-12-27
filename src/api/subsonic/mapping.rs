@@ -1,3 +1,4 @@
+use std::sync::Arc;
 mod playback;
 pub(crate) use playback::{PlaybackProbe, apply_cached_playback};
 
@@ -179,7 +180,7 @@ fn add_genre(genres: &mut Vec<ItemGenre>, name: &str) {
 	let name = name.trim();
 	if !name.is_empty() && !genres.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
 		genres.push(ItemGenre {
-			name: name.to_owned(),
+			name: Arc::from(name),
 		});
 	}
 }
@@ -247,7 +248,7 @@ fn credits<T: Into<ArtistRef>>(
 	refs
 }
 
-fn display_artists(artists: &[ArtistRef]) -> String {
+pub(super) fn display_artists(artists: &[ArtistRef]) -> String {
 	let mut names = artists.iter().map(|a| a.name.as_str());
 	let Some(first) = names.next() else {
 		return String::new();
@@ -271,12 +272,12 @@ pub(crate) fn add_contributor(song: &mut Song, name: &str, role: &str, id: Optio
 	let id = id.filter(|value| !value.is_empty()).or_else(|| {
 		song.artists
 			.iter()
-			.chain(&song.album_artists)
+			.chain(song.album_artists.iter())
 			.find(|artist| artist.name.eq_ignore_ascii_case(name))
 			.and_then(|artist| artist.id.as_deref())
 	});
-	if let Some(existing) = song
-		.contributors
+	let credits = Arc::make_mut(song.contributors.get_or_insert_with(Arc::default));
+	if let Some(existing) = credits
 		.iter_mut()
 		.find(|c| c.artist.name.eq_ignore_ascii_case(name) && c.role.eq_ignore_ascii_case(role))
 	{
@@ -286,13 +287,13 @@ pub(crate) fn add_contributor(song: &mut Song, name: &str, role: &str, id: Optio
 		return;
 	}
 	if role.eq_ignore_ascii_case("composer") {
-		let display = song.display_composer.get_or_insert_with(String::new);
+		let display = Arc::make_mut(song.display_composer.get_or_insert_with(Arc::default));
 		if !display.is_empty() {
 			display.push_str(", ");
 		}
 		display.push_str(name);
 	}
-	song.contributors.push(Contributor {
+	credits.push(Contributor {
 		role: role.to_ascii_lowercase(),
 		sub_role: None,
 		artist: ArtistRef {
@@ -329,7 +330,7 @@ fn audio_format(track: &TidalTrack) -> (&'static str, &'static str, i32) {
 	}
 }
 
-fn artist_roles(types: Option<&[String]>) -> Vec<String> {
+fn artist_roles(types: Option<&[String]>) -> Arc<[String]> {
 	types
 		.unwrap_or_default()
 		.iter()
@@ -401,7 +402,7 @@ pub(crate) fn map_tidal_artist_ref_with_starred(
 		album: None,
 		starred: starred.get(artist.id).map(|d| format_date(Some(d))),
 		artist_image_url,
-		user_rating: None,
+		stats: Default::default(),
 		roles: artist_roles(artist.artist_types.as_deref()),
 	}
 }
@@ -427,7 +428,7 @@ pub(crate) fn map_tidal_artist_into_subsonic_with_starred(
 		album: None,
 		starred: starred.get(artist.id).map(|d| format_date(Some(d))),
 		artist_image_url,
-		user_rating: None,
+		stats: Default::default(),
 		roles: artist_roles(artist.artist_types.as_deref()),
 	}
 }
@@ -497,7 +498,7 @@ fn map_album(
 		media_type: Cow::Borrowed("album"),
 		song_count: album.number_of_tracks.unwrap_or(0),
 		duration: album.duration.unwrap_or(0),
-		created: format_date(release_date),
+		created: format_date(release_date.or(album.stream_start_date.as_deref())),
 		year: extract_year(release_date),
 		release_date: release_date.and_then(ItemDate::parse),
 		starred: starred.get(album.id).map(|d| format_date(Some(d))),
@@ -704,9 +705,10 @@ fn map_track(
 		album_artists,
 		album.artist.as_ref().or(track.album.artist.as_ref()),
 		None,
-	);
+	)
+	.into();
 	if !song.album_artists.is_empty() {
-		song.display_album_artist = Some(display_artists(&song.album_artists));
+		song.display_album_artist = Some(display_artists(&song.album_artists).into());
 	}
 
 	let (title, isrc, refs, embedded_album, contributors) = match track {

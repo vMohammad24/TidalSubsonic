@@ -53,7 +53,7 @@ pub(super) fn start(
 pub(super) fn finish(
 	ctx: &SubsonicContext,
 	client: &str,
-	entries: &[(&str, chrono::DateTime<chrono::Utc>, bool)],
+	entries: &[crate::db::library::Play<'_>],
 	received: Instant,
 ) {
 	PLAYING
@@ -66,7 +66,7 @@ pub(super) fn finish(
 				&& playing.client == client
 				&& entries
 					.iter()
-					.any(|(id, _, _)| id.parse() == Ok(playing.track.id))
+					.any(|entry| entry.track_id.parse() == Ok(playing.track.id))
 			{
 				Op::Remove
 			} else {
@@ -110,5 +110,6 @@ pub(super) async fn get_now_playing(ctx: web::ReqData<SubsonicContext>) -> Subso
 	resp.response.now_playing = Some(NowPlaying {
 		entry: current_entry(&ctx).into_iter().collect(),
 	});
+	resp.enrich(&ctx).await;
 	SubsonicResponder(resp)
 }

@@ -9,7 +9,9 @@ use crate::api::subsonic::mapping::map_tidal_track_ref_with_starred;
 use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{PlayQueue, Song, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
+use crate::db::library::{ItemKind, Play};
 use crate::db::{DbManager, PlayQueue as DbPlayQueue};
+use crate::tidal::error::TidalError;
 use crate::tidal::event_batch::PlaybackEvent;
 use crate::tidal::models::entities::Track;
 use crate::util::http_client::QsQuery;
@@ -22,8 +24,10 @@ const UNIX_EPOCH_RFC3339: &str = "1970-01-01T00:00:00+00:00";
 
 #[derive(Deserialize)]
 pub struct SetRatingQuery {
-	pub id: String,
-	pub rating: i32,
+	id: Option<String>,
+	rating: Option<String>,
+	#[serde(rename = "mediaType", alias = "type")]
+	media_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,15 +146,79 @@ async fn resolve_scrobble_artist(
 	None
 }
 
-pub async fn set_rating(query: QsQuery<SetRatingQuery>) -> impl Responder {
-	tracing::warn!(
-		rating = query.rating,
-		id = %query.id,
-		"Ignoring setRating; Tidal does not support ratings"
-	);
-	SubsonicResponder(SubsonicResponseWrapper::ok())
+async fn rating_kind(
+	ctx: &SubsonicContext,
+	id: i64,
+	hint: Option<ItemKind>,
+) -> Result<Option<ItemKind>, TidalError> {
+	let api = &ctx.tidal_api;
+	for kind in [ItemKind::Song, ItemKind::Album, ItemKind::Artist] {
+		if hint.is_some_and(|hint| hint != kind) {
+			continue;
+		}
+		let allowed = match kind {
+			ItemKind::Song => api
+				.get_track_arc(id)
+				.await
+				.map(|track| ctx.visibility.allows_track(&track)),
+			ItemKind::Album => api
+				.get_album_arc(id)
+				.await
+				.map(|album| ctx.visibility.allows_album(&album)),
+			ItemKind::Artist => api
+				.get_artist_arc(id)
+				.await
+				.map(|artist| ctx.visibility.allows_artist(&artist)),
+		};
+		match allowed {
+			Ok(visible) => return Ok(visible.then_some(kind)),
+			Err(TidalError::ResourceNotFound(..)) => continue,
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(None)
 }
 
+pub async fn set_rating(
+	query: QsQuery<SetRatingQuery>,
+	ctx: web::ReqData<SubsonicContext>,
+	db: web::Data<DbManager>,
+) -> SubsonicResponder {
+	let Some(id) = query
+		.id
+		.as_deref()
+		.and_then(|s| s.parse::<i64>().ok())
+		.filter(|id| *id > 0)
+	else {
+		return SubsonicResponder(SubsonicResponseWrapper::error(10, "Invalid id"));
+	};
+	let Some(rating @ 0..=5) = query.rating.as_deref().and_then(|s| s.parse::<i16>().ok()) else {
+		return SubsonicResponder(SubsonicResponseWrapper::error(
+			10,
+			"Rating must be between 0 and 5",
+		));
+	};
+	let hint = match query.media_type.as_deref() {
+		None => None,
+		Some("song" | "track" | "music") => Some(ItemKind::Song),
+		Some("album") => Some(ItemKind::Album),
+		Some("artist") => Some(ItemKind::Artist),
+		Some(_) => {
+			return SubsonicResponder(SubsonicResponseWrapper::error(10, "Invalid mediaType"));
+		}
+	};
+	let kind = match rating_kind(&ctx, id, hint).await {
+		Ok(Some(kind)) => kind,
+		Ok(None) => return SubsonicResponder(SubsonicResponseWrapper::error(70, "Item not found")),
+		Err(error) => {
+			return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
+		}
+	};
+	match db.set_rating(&ctx.user, kind, id, rating).await {
+		Ok(()) => SubsonicResponder(SubsonicResponseWrapper::ok()),
+		Err(error) => database_error(error),
+	}
+}
 pub async fn scrobble(
 	query: QsQuery<ScrobbleQuery>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
@@ -270,22 +338,23 @@ pub async fn scrobble(
 		} else {
 			Vec::new()
 		};
-		let mut processed = 0usize;
 
-		for (i, id_str) in ids.iter().enumerate() {
-			if processed >= 50 || scrobbles.len() >= 50 {
-				break;
-			}
+		for (i, id_str) in ids.iter().take(max_items).enumerate() {
 			if let Some(track) = visible_track(&subsonic_ctx, id_str).await {
 				let now = chrono::Utc::now();
 				let timestamp = times
 					.get(i)
 					.copied()
 					.flatten()
-					.unwrap_or_else(|| now.timestamp() - (ids.len() - i) as i64 * 180);
+					.unwrap_or_else(|| now.timestamp() - (max_items - i - 1) as i64 * 180);
 
 				let played_at = chrono::DateTime::from_timestamp(timestamp, 0).unwrap_or(now);
-				db_entries.push((id_str.as_str(), played_at, true));
+				db_entries.push(Play {
+					track_id: id_str,
+					album_id: track.album.id,
+					artist_id: track.artist.id,
+					played_at,
+				});
 
 				let track_id = track.id;
 				let duration = track.duration;
@@ -345,17 +414,17 @@ pub async fn scrobble(
 						timestamp,
 					});
 				}
-				if listenbrainz_token.is_none() {
-					processed += 1;
-				}
 			}
 		}
 
 		if !db_entries.is_empty() {
-			now_playing::finish(&subsonic_ctx, &client, &db_entries, received);
-			let _ = db
+			if let Err(error) = db
 				.record_scrobbles_batch(&subsonic_ctx.user, &db_entries)
-				.await;
+				.await
+			{
+				return database_error(error);
+			}
+			now_playing::finish(&subsonic_ctx, &client, &db_entries, received);
 		}
 
 		if !event_batch.is_empty() {
@@ -583,6 +652,7 @@ async fn get_play_queue_impl(
 		QueueMode::Id => resp.response.play_queue = Some(queue),
 		QueueMode::Index => resp.response.play_queue_by_index = Some(queue),
 	}
+	resp.enrich(ctx).await;
 	SubsonicResponder(resp)
 }
 

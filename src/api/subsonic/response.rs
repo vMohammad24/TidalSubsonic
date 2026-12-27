@@ -1332,7 +1332,7 @@ mod tests {
 			media_type: Cow::Borrowed("song"),
 			starred: None,
 			path: Some("tidal/track/10".to_string()),
-			play_count: Some(0),
+
 			disc_number: Some(1),
 			created: Some("2024-01-01T00:00:00+00:00".to_string()),
 			explicit_status: Some(Cow::Borrowed("clean")),
@@ -1368,8 +1368,8 @@ mod tests {
 			album_count: 2,
 			starred: None,
 			artist_image_url: None,
-			user_rating: Some(0),
-			roles: Vec::new(),
+			stats: Default::default(),
+			roles: Default::default(),
 			album: None,
 		};
 
@@ -1469,7 +1469,7 @@ mod tests {
 			media_type: Cow::Borrowed("song"),
 			starred: Some("2025-01-01T00:00:00+00:00".to_string()),
 			path: Some("tidal/track/100".to_string()),
-			play_count: Some(0),
+
 			disc_number: Some(1),
 			created: Some("2013-05-17T00:00:00+00:00".to_string()),
 			explicit_status: Some(Cow::Borrowed("clean")),
@@ -1507,8 +1507,8 @@ mod tests {
 			artist_image_url: Some(
 				"https://resources.tidal.com/images/art/uuid/750x750.jpg".into(),
 			),
-			user_rating: Some(0),
-			roles: Vec::new(),
+			stats: Default::default(),
+			roles: Default::default(),
 			album: None,
 		};
 

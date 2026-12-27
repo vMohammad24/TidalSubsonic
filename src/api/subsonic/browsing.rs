@@ -93,14 +93,14 @@ pub async fn get_indexes(
 	query: QsQuery<LibraryQuery>,
 	subsonic_ctx: web::ReqData<SubsonicContext>,
 ) -> impl Responder {
-	artist_index(&subsonic_ctx, &query, false)
+	artist_index(&subsonic_ctx, &query, false).await
 }
 
 pub async fn get_artists(
 	query: QsQuery<LibraryQuery>,
 	subsonic_ctx: web::ReqData<SubsonicContext>,
 ) -> impl Responder {
-	artist_index(&subsonic_ctx, &query, true)
+	artist_index(&subsonic_ctx, &query, true).await
 }
 
 fn artist_sort_name(name: &str) -> &str {
@@ -131,7 +131,16 @@ fn index_last_modified(user: &str, indexes: &[Index]) -> u64 {
 		artist.cover_art.hash(&mut hash);
 		artist.album_count.hash(&mut hash);
 		artist.starred.hash(&mut hash);
-		artist.user_rating.hash(&mut hash);
+		artist.stats.user_rating.hash(&mut hash);
+		artist
+			.stats
+			.average_rating
+			.map(f64::to_bits)
+			.hash(&mut hash);
+		artist.stats.play_count.hash(&mut hash);
+		artist.stats.played.hash(&mut hash);
+		artist.roles.hash(&mut hash);
+		artist.artist_image_url.hash(&mut hash);
 	}
 	let fingerprint = hash.finish();
 	ARTIST_INDEX_REVISIONS
@@ -149,7 +158,7 @@ fn index_last_modified(user: &str, indexes: &[Index]) -> u64 {
 		.1
 }
 
-fn artist_index(
+async fn artist_index(
 	subsonic_ctx: &SubsonicContext,
 	query: &LibraryQuery,
 	as_artists_node: bool,
@@ -189,26 +198,32 @@ fn artist_index(
 		});
 	}
 
-	let last_modified = index_last_modified(&subsonic_ctx.user, &indexes);
-	if query
-		.if_modified_since
-		.is_some_and(|since| since >= last_modified)
-	{
-		indexes.clear();
-	}
-	let payload = Indexes {
-		last_modified,
+	let mut resp = SubsonicResponseWrapper::ok();
+	let payload = Some(Indexes {
+		last_modified: 0,
 		ignored_articles: Some(Cow::Borrowed(IGNORED_ARTICLES)),
 		index: indexes,
-	};
-
-	let mut resp = SubsonicResponseWrapper::ok();
+	});
 	if as_artists_node {
-		resp.response.artists = Some(payload);
+		resp.response.artists = payload;
 	} else {
-		resp.response.indexes = Some(payload);
+		resp.response.indexes = payload;
 	}
-
+	resp.enrich(subsonic_ctx).await;
+	if let Some(payload) = resp
+		.response
+		.artists
+		.as_mut()
+		.or(resp.response.indexes.as_mut())
+	{
+		payload.last_modified = index_last_modified(&subsonic_ctx.user, &payload.index);
+		if query
+			.if_modified_since
+			.is_some_and(|since| since >= payload.last_modified)
+		{
+			payload.index.clear();
+		}
+	}
 	SubsonicResponder(resp)
 }
 
@@ -268,6 +283,7 @@ pub async fn get_top_songs(
 		Vec::new()
 	};
 	resp.response.top_songs = Some(TopSongs { song });
+	resp.enrich(&subsonic_ctx).await;
 	SubsonicResponder(resp)
 }
 
@@ -352,6 +368,7 @@ pub async fn get_similar_songs(
 	} else {
 		resp.response.similar_songs = result;
 	}
+	resp.enrich(&subsonic_ctx).await;
 	SubsonicResponder(resp)
 }
 
@@ -512,6 +529,7 @@ pub async fn get_artist_info(
 		} else {
 			resp.response.artist_info = Some(info);
 		}
+		resp.enrich(&subsonic_ctx).await;
 		return SubsonicResponder(resp);
 	}
 
@@ -804,6 +822,7 @@ pub async fn get_random_songs(
 	}
 	response.response.random_songs =
 		Some(crate::api::subsonic::models::RandomSongs { song: songs });
+	response.enrich(&subsonic_ctx).await;
 	SubsonicResponder(response)
 }
 
@@ -873,6 +892,7 @@ pub async fn get_songs_by_genre(
 
 	let mut response = SubsonicResponseWrapper::ok();
 	response.response.songs_by_genre = Some(crate::api::subsonic::models::SongsByGenre { song });
+	response.enrich(&subsonic_ctx).await;
 	SubsonicResponder(response)
 }
 
@@ -1523,6 +1543,19 @@ pub async fn get_album_list(
 						.customize();
 				}
 			}
+		} else if effective_type == "highest" {
+			let ids = match manager.db.highest_rated_albums(&subsonic_ctx.user).await {
+				Ok(ids) => ids,
+				Err(error) => return super::interaction::database_error(error).customize(),
+			};
+			if subsonic_ctx.visibility.is_empty() {
+				total_count = Some(ids.len());
+			}
+			if size > 0 {
+				(subsonic_albums, _) =
+					fetch_paginated_visible_albums(api, &subsonic_ctx, ids, offset as usize, size)
+						.await;
+			}
 		} else if effective_type == "starred" {
 			let ctx_ref = &*subsonic_ctx;
 			if subsonic_ctx.use_favorites {
@@ -1652,13 +1685,14 @@ pub async fn get_album_list(
 			);
 		}
 	}
-	album_list_response(req.path(), subsonic_albums, total_count)
+	album_list_response(req.path(), subsonic_albums, total_count, &subsonic_ctx).await
 }
 
-fn album_list_response(
+async fn album_list_response(
 	path: &str,
 	album: Vec<Album>,
 	total_count: Option<usize>,
+	ctx: &SubsonicContext,
 ) -> actix_web::CustomizeResponder<SubsonicResponder> {
 	let mut resp = SubsonicResponseWrapper::ok();
 	let album_list = Some(AlbumList { album });
@@ -1668,6 +1702,7 @@ fn album_list_response(
 		resp.response.album_list = album_list;
 	}
 
+	resp.enrich(ctx).await;
 	let mut response = SubsonicResponder(resp).customize();
 	if let Some(total) = total_count {
 		response = response.insert_header(("X-Total-Count", total.to_string()));
@@ -1818,6 +1853,7 @@ pub async fn get_album(
 
 			let mut resp = SubsonicResponseWrapper::ok();
 			resp.response.album = Some(subsonic_album);
+			resp.enrich(&subsonic_ctx).await;
 			Ok::<_, AppError>(resp)
 		}
 		.await,
@@ -1863,6 +1899,7 @@ pub async fn get_artist(
 
 			let mut resp = SubsonicResponseWrapper::ok();
 			resp.response.artist = Some(subsonic_artist);
+			resp.enrich(&subsonic_ctx).await;
 			Ok::<_, AppError>(resp)
 		}
 		.await,
@@ -1889,12 +1926,12 @@ pub async fn get_song(
 
 			let starred_lookup = subsonic_ctx.starred_lookup();
 			let starred = starred_lookup.read();
-			let mut song = mapping::map_tidal_track_ref_with_starred(&track, &starred, None, None);
+			let song = mapping::map_tidal_track_ref_with_starred(&track, &starred, None, None);
 			drop(starred);
-			mapping::apply_cached_playback(&mut song, api, track_id);
 
 			let mut resp = SubsonicResponseWrapper::ok();
 			resp.response.song = Some(song);
+			resp.enrich(&subsonic_ctx).await;
 			Ok::<_, AppError>(resp)
 		}
 		.await,
@@ -1941,6 +1978,7 @@ pub async fn get_music_directory(
 			child: Some(children),
 			..Directory::default()
 		});
+		resp.enrich(&subsonic_ctx).await;
 		return SubsonicResponder(resp);
 	}
 
@@ -1979,6 +2017,7 @@ pub async fn get_music_directory(
 				child: Some(children),
 				..Directory::default()
 			});
+			resp.enrich(&subsonic_ctx).await;
 			return SubsonicResponder(resp);
 		}
 
@@ -2017,6 +2056,7 @@ pub async fn get_music_directory(
 				child: Some(children),
 				..Directory::default()
 			});
+			resp.enrich(&subsonic_ctx).await;
 			return SubsonicResponder(resp);
 		}
 	}
@@ -2079,7 +2119,14 @@ mod tests {
 		let next = index_last_modified(user, &indexes);
 		assert!(next > first);
 		assert_eq!(index_last_modified(user, &indexes), next);
-		assert!(index_last_modified(user, &[]) > next);
+		indexes[0].artist[0].stats.user_rating = Some(4);
+		let rated = index_last_modified(user, &indexes);
+		assert!(rated > next);
+		indexes[0].artist[0].stats.average_rating = Some(3.5);
+		let averaged = index_last_modified(user, &indexes);
+		assert!(averaged > rated);
+		assert_eq!(index_last_modified(user, &indexes), averaged);
+		assert!(index_last_modified(user, &[]) > averaged);
 	}
 
 	#[test]
@@ -2118,12 +2165,11 @@ mod tests {
 		assert_eq!(total, Some(12));
 	}
 
-	#[actix_web::test]
-	async fn zero_count_responses_use_the_requested_wrapper_without_accessing_tidal() {
+	fn test_context() -> SubsonicContext {
 		use crate::api::subsonic::middleware::SubsonicContextInner;
 		use crate::tidal::session::{Session, SessionOptions};
-		use actix_web::{App, HttpMessage, dev::Service, test};
-		let context = SubsonicContext::new(SubsonicContextInner {
+		SubsonicContext::new(SubsonicContextInner {
+			db: None,
 			user: "empty-test".to_owned(),
 			format: "json",
 			tidal_api: TidalApi::new(
@@ -2134,7 +2180,12 @@ mod tests {
 			use_favorites: false,
 			use_event_batch: false,
 			visibility: Default::default(),
-		});
+		})
+	}
+	#[actix_web::test]
+	async fn zero_count_responses_use_the_requested_wrapper_without_accessing_tidal() {
+		use actix_web::{App, HttpMessage, dev::Service, test};
+		let context = test_context();
 		let app = test::init_service(
 			App::new()
 				.wrap_fn(move |req, service| {
@@ -2166,12 +2217,15 @@ mod tests {
 
 	#[actix_web::test]
 	async fn both_album_list_wrappers_report_known_totals_even_on_empty_pages() {
+		let ctx = test_context();
 		for (path, key) in [
 			("/rest/getAlbumList?f=json", "albumList"),
 			("/rest/getAlbumList2.view?f=json", "albumList2"),
 		] {
 			let req = TestRequest::get().uri(path).to_http_request();
-			let resp = album_list_response(req.path(), vec![], Some(28)).respond_to(&req);
+			let resp = album_list_response(req.path(), vec![], Some(28), &ctx)
+				.await
+				.respond_to(&req);
 			assert_eq!(
 				resp.headers().get("X-Total-Count").expect("total header"),
 				"28"
@@ -2184,7 +2238,9 @@ mod tests {
 				json["subsonic-response"][key]["album"],
 				serde_json::json!([])
 			);
-			let unknown = album_list_response(req.path(), vec![], None).respond_to(&req);
+			let unknown = album_list_response(req.path(), vec![], None, &ctx)
+				.await
+				.respond_to(&req);
 			assert!(!unknown.headers().contains_key("X-Total-Count"));
 		}
 	}

@@ -413,7 +413,9 @@ pub async fn create_playlist(
 					with_entries(
 						map_local_playlist_into_subsonic(playlist, &subsonic_ctx.visibility),
 						Vec::new(),
+						&subsonic_ctx,
 					)
+					.await
 				}
 			}
 			Err(e) => {
@@ -757,7 +759,12 @@ pub async fn get_playlist(
 ) -> SubsonicResponder {
 	let api = &subsonic_ctx.tidal_api;
 	let id = &query.id;
-	let response = if let Some(mix_id) = id.strip_prefix("v2_") {
+	let response = if subsonic_ctx.use_playlists {
+		match Uuid::parse_str(id) {
+			Ok(id) => local_playlist(id, &subsonic_ctx, &db).await,
+			Err(_) => SubsonicResponseWrapper::error(10, "Invalid playlist ID format"),
+		}
+	} else if let Some(mix_id) = id.strip_prefix("v2_") {
 		match api.get_openapi_playlist_detail(mix_id).await {
 			Ok(detail) => {
 				let (songs, _) = ordered_songs(&subsonic_ctx, &detail.track_ids, None).await;
@@ -772,14 +779,9 @@ pub async fn get_playlist(
 					song_count: detail.song_count,
 					duration_secs: detail.duration_secs,
 				});
-				with_entries(playlist, songs)
+				with_entries(playlist, songs, &subsonic_ctx).await
 			}
 			Err(error) => map_tidal_playlist_error(&error),
-		}
-	} else if subsonic_ctx.use_playlists {
-		match Uuid::parse_str(id) {
-			Ok(id) => local_playlist(id, &subsonic_ctx, &db).await,
-			Err(_) => SubsonicResponseWrapper::error(10, "Invalid playlist ID format"),
 		}
 	} else {
 		match api.get_playlist(id).await {
@@ -823,7 +825,9 @@ async fn local_playlist(
 			with_entries(
 				map_local_playlist_into_subsonic(playlist, &ctx.visibility),
 				songs,
+				ctx,
 			)
+			.await
 		}
 		Ok(None) => SubsonicResponseWrapper::error(70, "Playlist not found"),
 		Err(error) => {
@@ -841,7 +845,7 @@ async fn tidal_playlist(
 	let api = &ctx.tidal_api;
 	let playlist = map_tidal_playlist_into_subsonic(playlist, &ctx.user, api.user_id());
 	if matches!(submitted, Some([])) {
-		return with_entries(playlist, Vec::new());
+		return with_entries(playlist, Vec::new(), ctx).await;
 	}
 	let songs = match fetch_all_playlist_tracks(api, &playlist.id).await {
 		Ok(tracks) => map_tidal_tracks_batch(
@@ -863,10 +867,14 @@ async fn tidal_playlist(
 			map_tidal_tracks_ref_batch(cached, ctx, None)
 		}
 	};
-	with_entries(playlist, songs)
+	with_entries(playlist, songs, ctx).await
 }
 
-fn with_entries(mut playlist: SubsonicPlaylist, songs: Vec<Song>) -> SubsonicResponseWrapper {
+async fn with_entries(
+	mut playlist: SubsonicPlaylist,
+	songs: Vec<Song>,
+	ctx: &SubsonicContext,
+) -> SubsonicResponseWrapper {
 	playlist.song_count = songs.len() as i32;
 	playlist.duration = songs.iter().map(|song| song.duration).sum();
 	if playlist.cover_art.is_none()
@@ -877,6 +885,7 @@ fn with_entries(mut playlist: SubsonicPlaylist, songs: Vec<Song>) -> SubsonicRes
 	playlist.entry = Some(songs);
 	let mut resp = SubsonicResponseWrapper::ok();
 	resp.response.playlist = Some(playlist);
+	resp.enrich(ctx).await;
 	resp
 }
 

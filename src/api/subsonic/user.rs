@@ -101,6 +101,7 @@ mod tests {
 	fn test_context(username: &str, format: &'static str) -> SubsonicContext {
 		let session = Arc::new(Session::new(SessionOptions::default(), None));
 		SubsonicContext::new(SubsonicContextInner {
+			db: None,
 			user: username.to_string(),
 			format,
 			tidal_api: TidalApi::new(session, false),
@@ -207,7 +208,6 @@ mod tests {
 		let parsed: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
 		assert_eq!(parsed["subsonic-response"]["user"]["username"], "alice");
 
-		// Non-admin user requesting another user must fail with Subsonic error code 50.
 		let other_req = test::TestRequest::post()
 			.uri("/rest/getUser")
 			.to_http_request();

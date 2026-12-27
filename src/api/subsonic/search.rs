@@ -221,6 +221,7 @@ async fn handle_search(
 		});
 	}
 
+	resp.enrich(&subsonic_ctx).await;
 	SubsonicResponder(resp)
 		.customize()
 		.insert_header(("X-Total-Count", total_count.to_string()))

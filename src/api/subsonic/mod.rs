@@ -5,12 +5,15 @@ pub mod response;
 
 mod bookmarks;
 pub mod browsing;
+mod enrichment;
 pub mod interaction;
 pub mod media;
 mod now_playing;
 #[cfg(test)]
 mod playback_tests;
 pub mod playlists;
+#[cfg(test)]
+mod rating_tests;
 pub mod search;
 pub mod starred;
 pub mod system;

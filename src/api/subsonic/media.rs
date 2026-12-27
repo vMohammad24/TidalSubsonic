@@ -2110,6 +2110,7 @@ mod tests {
 		post_req
 			.extensions_mut()
 			.insert(SubsonicContext::new(SubsonicContextInner {
+				db: None,
 				user: "alice".to_string(),
 				format: "json",
 				tidal_api: TidalApi::new(Arc::clone(&session), false),
@@ -2152,6 +2153,7 @@ mod tests {
 		xml_req
 			.extensions_mut()
 			.insert(SubsonicContext::new(SubsonicContextInner {
+				db: None,
 				user: "alice".to_string(),
 				format: "xml",
 				tidal_api: TidalApi::new(session, false),

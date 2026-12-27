@@ -1,4 +1,5 @@
 mod bookmarks;
+pub(crate) mod library;
 
 use chrono::{DateTime, Utc};
 use sqlx::{
@@ -448,43 +449,6 @@ impl DbManager {
 			played_at,
 			submission,
 		)
-		.execute(&self.pool)
-		.await?;
-		Ok(())
-	}
-
-	/// Batch-insert scrobbles in a single roundtrip using `UNNEST`.
-	pub async fn record_scrobbles_batch(
-		&self,
-		username: &str,
-		entries: &[(&str, DateTime<Utc>, bool)],
-	) -> Result<(), sqlx::Error> {
-		if entries.is_empty() {
-			return Ok(());
-		}
-		if entries.len() == 1 {
-			let (track_id, played_at, submission) = entries[0];
-			return self
-				.record_scrobble(username, track_id, played_at, submission)
-				.await;
-		}
-		let mut track_ids = Vec::with_capacity(entries.len());
-		let mut played_ats = Vec::with_capacity(entries.len());
-		let mut submissions = Vec::with_capacity(entries.len());
-		for &(track_id, played_at, submission) in entries {
-			track_ids.push(track_id);
-			played_ats.push(played_at);
-			submissions.push(submission);
-		}
-		sqlx::query(
-			"INSERT INTO scrobbles (username, track_id, played_at, submission) \
-			 SELECT $1, u.track_id, u.played_at, u.submission \
-			 FROM UNNEST($2::TEXT[], $3::TIMESTAMPTZ[], $4::BOOL[]) AS u(track_id, played_at, submission)",
-		)
-		.bind(username)
-		.bind(&track_ids)
-		.bind(&played_ats)
-		.bind(&submissions)
 		.execute(&self.pool)
 		.await?;
 		Ok(())
@@ -2249,9 +2213,24 @@ mod tests {
 		db.record_scrobbles_batch(
 			&username,
 			&[
-				("t1", now - chrono::Duration::minutes(2), true),
-				("t2", now - chrono::Duration::minutes(1), true),
-				("t1", now, true),
+				library::Play {
+					track_id: "t1",
+					played_at: now - chrono::Duration::minutes(2),
+					album_id: 0,
+					artist_id: 0,
+				},
+				library::Play {
+					track_id: "t2",
+					played_at: now - chrono::Duration::minutes(1),
+					album_id: 0,
+					artist_id: 0,
+				},
+				library::Play {
+					track_id: "t1",
+					played_at: now,
+					album_id: 0,
+					artist_id: 0,
+				},
 			],
 		)
 		.await

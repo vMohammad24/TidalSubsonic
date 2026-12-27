@@ -39,6 +39,7 @@ pub(super) async fn get_bookmarks(
 	.await;
 	let mut resp = SubsonicResponseWrapper::ok();
 	resp.response.bookmarks = Some(Bookmarks { bookmark });
+	resp.enrich(ctx).await;
 	SubsonicResponder(resp)
 }
 

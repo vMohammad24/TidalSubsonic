@@ -171,6 +171,7 @@ pub async fn get_starred(
 		} else {
 			resp.response.starred = Some(starred_node);
 		}
+		resp.enrich(&subsonic_ctx).await;
 		return SubsonicResponder(resp);
 	}
 
@@ -238,6 +239,7 @@ pub async fn get_starred(
 		} else {
 			resp.response.starred = Some(starred_node);
 		}
+		resp.enrich(&subsonic_ctx).await;
 		SubsonicResponder(resp)
 	} else {
 		tracing::error!("user_id is None in client session");

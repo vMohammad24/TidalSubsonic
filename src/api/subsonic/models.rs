@@ -1,5 +1,24 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemStats {
+	#[serde(rename = "@userRating", skip_serializing_if = "Option::is_none")]
+	pub user_rating: Option<i16>,
+	#[serde(rename = "@averageRating", skip_serializing_if = "Option::is_none")]
+	pub average_rating: Option<f64>,
+	#[serde(rename = "@playCount", skip_serializing_if = "Option::is_none")]
+	pub play_count: Option<i64>,
+	#[serde(rename = "@played", skip_serializing_if = "Option::is_none")]
+	pub played: Option<chrono::DateTime<chrono::Utc>>,
+	#[serde(rename = "@bookmarkPosition", skip_serializing_if = "Option::is_none")]
+	pub bookmark_position: Option<i64>,
+}
+
+fn is_empty_slice<T>(values: &[T]) -> bool {
+	values.is_empty()
+}
 
 fn deserialize_cow_i32_slice<'de, D>(deserializer: D) -> Result<Cow<'static, [i32]>, D::Error>
 where
@@ -114,6 +133,8 @@ pub enum Child {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ArtistNode {
+	#[serde(flatten)]
+	pub stats: ItemStats,
 	#[serde(flatten, with = "directory_artist_id")]
 	pub id: String,
 	#[serde(rename = "@parent")]
@@ -126,8 +147,6 @@ pub struct ArtistNode {
 	pub cover_art: String,
 	#[serde(rename = "@starred", skip_serializing_if = "Option::is_none")]
 	pub starred: Option<String>,
-	#[serde(rename = "@userRating", skip_serializing_if = "Option::is_none")]
-	pub user_rating: Option<i32>,
 }
 
 impl Child {
@@ -139,7 +158,7 @@ impl Child {
 			is_dir: true,
 			cover_art: artist.cover_art,
 			starred: artist.starred,
-			user_rating: artist.user_rating,
+			stats: artist.stats,
 		})
 	}
 
@@ -162,6 +181,8 @@ impl Child {
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
+	#[serde(flatten)]
+	pub stats: ItemStats,
 	#[serde(rename = "@id")]
 	pub id: Cow<'static, str>,
 	#[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
@@ -494,7 +515,7 @@ string_aliases!(
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct ArtistRef {
-	#[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
+	#[serde(rename = "@id", serialize_with = "artist_ref_id", default)]
 	pub id: Option<String>,
 	#[serde(rename = "@name")]
 	pub name: String,
@@ -512,7 +533,7 @@ pub struct Contributor {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordLabel {
 	#[serde(rename = "@name")]
-	pub name: String,
+	pub name: Arc<str>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -528,7 +549,7 @@ pub struct ItemDate {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ItemGenre {
 	#[serde(rename = "@name")]
-	pub name: String,
+	pub name: Arc<str>,
 }
 
 mod genres {
@@ -590,6 +611,8 @@ mod album_artists {
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Album {
+	#[serde(flatten)]
+	pub stats: ItemStats,
 	#[serde(rename = "@id")]
 	pub id: String,
 	#[serde(rename = "@isDir")]
@@ -630,8 +653,10 @@ pub struct Album {
 	pub release_types: Vec<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub release_date: Option<ItemDate>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub record_labels: Vec<RecordLabel>,
+	#[serde(default, skip_serializing_if = "is_empty_slice")]
+	pub record_labels: Arc<[RecordLabel]>,
+	#[serde(default, skip_serializing_if = "is_empty_slice")]
+	pub moods: Arc<[Arc<str>]>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub song: Option<Vec<Song>>,
 }
@@ -655,6 +680,8 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Song {
+	#[serde(flatten)]
+	pub stats: ItemStats,
 	#[serde(rename = "@id")]
 	pub id: String,
 	#[serde(rename = "@parent")]
@@ -697,8 +724,6 @@ pub struct Song {
 	pub starred: Option<String>,
 	#[serde(rename = "@path", skip_serializing_if = "Option::is_none")]
 	pub path: Option<String>,
-	#[serde(rename = "@playCount", skip_serializing_if = "Option::is_none")]
-	pub play_count: Option<i32>,
 	#[serde(rename = "@discNumber", skip_serializing_if = "Option::is_none")]
 	pub disc_number: Option<i32>,
 	#[serde(rename = "@created", skip_serializing_if = "Option::is_none")]
@@ -717,9 +742,9 @@ pub struct Song {
 		rename = "@displayAlbumArtist",
 		skip_serializing_if = "Option::is_none"
 	)]
-	pub display_album_artist: Option<String>,
+	pub display_album_artist: Option<Arc<str>>,
 	#[serde(rename = "@displayComposer", skip_serializing_if = "Option::is_none")]
-	pub display_composer: Option<String>,
+	pub display_composer: Option<Arc<String>>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub replay_gain: Option<ReplayGain>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -728,17 +753,19 @@ pub struct Song {
 	pub genres: Vec<ItemGenre>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub artists: Vec<ArtistRef>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub album_artists: Vec<ArtistRef>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub contributors: Vec<Contributor>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub moods: Vec<String>,
+	#[serde(default, skip_serializing_if = "is_empty_slice")]
+	pub album_artists: Arc<[ArtistRef]>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub contributors: Option<Arc<Vec<Contributor>>>,
+	#[serde(default, skip_serializing_if = "is_empty_slice")]
+	pub moods: Arc<[Arc<str>]>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Artist {
+	#[serde(flatten)]
+	pub stats: ItemStats,
 	#[serde(rename = "@id")]
 	pub id: String,
 	#[serde(flatten, with = "artist_name")]
@@ -751,10 +778,8 @@ pub struct Artist {
 	pub starred: Option<String>,
 	#[serde(rename = "@artistImageUrl", skip_serializing_if = "Option::is_none")]
 	pub artist_image_url: Option<String>,
-	#[serde(rename = "@userRating", skip_serializing_if = "Option::is_none")]
-	pub user_rating: Option<i32>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub roles: Vec<String>,
+	#[serde(default, skip_serializing_if = "is_empty_slice")]
+	pub roles: Arc<[String]>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub album: Option<Vec<Album>>,
 }
@@ -946,4 +971,11 @@ pub struct InternetRadioStation {
 	pub home_page_url: Option<String>,
 	#[serde(rename = "@coverArt", skip_serializing_if = "Option::is_none")]
 	pub cover_art: Option<String>,
+}
+
+fn artist_ref_id<S: serde::Serializer>(
+	id: &Option<String>,
+	serializer: S,
+) -> Result<S::Ok, S::Error> {
+	serializer.serialize_str(id.as_deref().unwrap_or_default())
 }
