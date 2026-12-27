@@ -7,11 +7,12 @@ use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use rand::RngExt;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -38,6 +39,7 @@ pub enum ListenBrainzError {
 pub struct ListenBrainzAlbum {
 	pub artist: String,
 	pub album: String,
+	pub track: Option<String>,
 }
 
 pub struct ScrobbleTrack {
@@ -48,11 +50,33 @@ pub struct ScrobbleTrack {
 	pub timestamp: i64,
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum AlbumKind {
+	Recent,
+	Frequent,
+	Newest,
+}
+
+type AlbumPage = Arc<[ListenBrainzAlbum]>;
+type AlbumKey = ([u8; 32], u64, AlbumKind, u32);
+
+fn album_page_weight(_: &AlbumKey, page: &AlbumPage) -> u32 {
+	let mut bytes = size_of::<AlbumKey>() + size_of::<AlbumPage>() + size_of_val(page.as_ref());
+	for row in page.iter() {
+		bytes += row.album.capacity() + row.artist.capacity();
+		bytes += row.track.as_ref().map_or(0, String::capacity);
+	}
+	bytes.min(u32::MAX as usize) as u32
+}
+
 pub struct ListenBrainzClient {
 	base_url: String,
 	validate_token_url: String,
 	submit_listens_url: String,
 	prefer_ipv4: AtomicBool,
+	links: moka::sync::Cache<[u8; 32], u64>,
+	next_link: AtomicU64,
+	albums: moka::future::Cache<AlbumKey, AlbumPage>,
 }
 
 pub static LISTENBRAINZ_CLIENT: LazyLock<ListenBrainzClient> =
@@ -96,6 +120,16 @@ impl ListenBrainzClient {
 			validate_token_url,
 			submit_listens_url,
 			prefer_ipv4: AtomicBool::new(false),
+			links: moka::sync::Cache::builder()
+				.max_capacity(1024)
+				.time_to_idle(Duration::from_secs(60))
+				.build(),
+			next_link: AtomicU64::new(1),
+			albums: moka::future::Cache::builder()
+				.max_capacity(1024 * 1024)
+				.time_to_live(Duration::from_secs(10))
+				.weigher(album_page_weight)
+				.build(),
 		}
 	}
 
@@ -188,6 +222,63 @@ impl ListenBrainzClient {
 		ListenBrainzError::Api(status.as_u16(), message)
 	}
 
+	fn invalidate_albums(&self, token: &str) {
+		let fingerprint: [u8; 32] = Sha256::digest(token.trim().as_bytes()).into();
+		self.links.invalidate(&fingerprint);
+	}
+
+	pub async fn album_list(
+		&self,
+		username: &str,
+		token: Option<&str>,
+		kind: &str,
+		limit: u32,
+	) -> Result<AlbumPage, Arc<ListenBrainzError>> {
+		let kind = match kind {
+			"recent" => AlbumKind::Recent,
+			"frequent" => AlbumKind::Frequent,
+			"newest" => AlbumKind::Newest,
+			"random" => {
+				return self
+					.random_albums(username, token, limit)
+					.await
+					.map(Arc::from)
+					.map_err(Arc::new);
+			}
+			_ => {
+				return Err(Arc::new(ListenBrainzError::Api(
+					400,
+					"Invalid album list type".into(),
+				)));
+			}
+		};
+		let link = token
+			.map(str::trim)
+			.filter(|token| !token.is_empty())
+			.map_or(0, |token| {
+				let fingerprint = Sha256::digest(token.as_bytes()).into();
+				self.links.get_with(fingerprint, || {
+					self.next_link.fetch_add(1, Ordering::Relaxed)
+				})
+			});
+		let key = (
+			Sha256::digest(username.as_bytes()).into(),
+			link,
+			kind,
+			limit,
+		);
+		self.albums
+			.try_get_with(key, async {
+				match kind {
+					AlbumKind::Recent => self.recent_tracks(username, token, limit).await,
+					AlbumKind::Frequent => self.top_albums(username, token, limit, None).await,
+					AlbumKind::Newest => self.fresh_releases(username, token, limit).await,
+				}
+				.map(Arc::from)
+			})
+			.await
+	}
+
 	pub async fn validate_token(&self, token: &str) -> Result<String, ListenBrainzError> {
 		let Some(auth_header) = auth_header_value(Some(token)) else {
 			return Err(ListenBrainzError::InvalidToken);
@@ -216,6 +307,7 @@ impl ListenBrainzClient {
 		{
 			let trimmed = user_name.trim();
 			if !trimmed.is_empty() {
+				self.invalidate_albums(token);
 				return Ok(cow_trimmed_into_string(user_name));
 			}
 		}
@@ -277,6 +369,7 @@ impl ListenBrainzClient {
 				continue;
 			}
 			albums.push(ListenBrainzAlbum {
+				track: None,
 				artist: cow_trimmed_into_string(entry.artist_name),
 				album: cow_trimmed_into_string(entry.release_name),
 			});
@@ -414,6 +507,7 @@ impl ListenBrainzClient {
 			.skip(skip)
 			.take(take)
 			.map(|((artist, album), _)| ListenBrainzAlbum {
+				track: None,
 				artist: artist.to_owned(),
 				album: album.to_owned(),
 			})
@@ -488,6 +582,7 @@ impl ListenBrainzClient {
 			chosen
 				.iter()
 				.map(|&(artist, album)| ListenBrainzAlbum {
+					track: None,
 					artist: artist.to_owned(),
 					album: album.to_owned(),
 				})
@@ -525,11 +620,11 @@ impl ListenBrainzClient {
 		else {
 			return Ok(Vec::new());
 		};
-		let parsed: UserListensResponse<'_> = serde_json::from_slice(&body)?;
+		let mut parsed: UserListensResponse<'_> = serde_json::from_slice(&body)?;
 
 		let mut seen = HashSet::with_capacity(limit_usize);
 		let mut albums = Vec::with_capacity(limit_usize);
-		for listen in &parsed.payload.listens {
+		for listen in &mut parsed.payload.listens {
 			if albums.len() >= limit_usize {
 				break;
 			}
@@ -542,6 +637,13 @@ impl ListenBrainzClient {
 			}
 			if seen.insert((artist, album)) {
 				albums.push(ListenBrainzAlbum {
+					track: listen
+						.track_metadata
+						.track_name
+						.take()
+						.map(|name| name.0)
+						.filter(|name| !name.trim().is_empty())
+						.map(cow_trimmed_into_string),
 					artist: artist.to_owned(),
 					album: album.to_owned(),
 				});
@@ -635,6 +737,7 @@ impl ListenBrainzClient {
 			}
 			if seen.insert((artist, album)) {
 				albums.push(ListenBrainzAlbum {
+					track: None,
 					artist: artist.to_owned(),
 					album: album.to_owned(),
 				});
@@ -765,6 +868,9 @@ impl ListenBrainzClient {
 			let body_text = res.text().await.unwrap_or_default();
 			return Err(Self::api_error_from_response(status, &body_text));
 		}
+		if payload.listen_type != "playing_now" {
+			self.invalidate_albums(token);
+		}
 		Ok(())
 	}
 }
@@ -882,7 +988,12 @@ struct UserListenEntry<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+struct TrackName<'a>(#[serde(borrow)] Cow<'a, str>);
+
+#[derive(Debug, Deserialize)]
 struct ListenTrackMetadata<'a> {
+	#[serde(default, borrow)]
+	track_name: Option<TrackName<'a>>,
 	#[serde(default, borrow)]
 	artist_name: Cow<'a, str>,
 	#[serde(default, borrow)]
@@ -1231,10 +1342,12 @@ mod tests {
 			albums,
 			vec![
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Boards of Canada".to_string(),
 					album: "Geogaddi".to_string(),
 				},
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Burial".to_string(),
 					album: "Untrue".to_string(),
 				},
@@ -1283,6 +1396,7 @@ mod tests {
 		assert_eq!(
 			albums,
 			vec![ListenBrainzAlbum {
+				track: None,
 				artist: "NF".to_string(),
 				album: "Therapy Session".to_string(),
 			}]
@@ -1327,10 +1441,12 @@ mod tests {
 			albums,
 			vec![
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Artist B".to_string(),
 					album: "Album 2".to_string(),
 				},
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Artist A".to_string(),
 					album: "Album 1".to_string(),
 				},
@@ -1371,15 +1487,104 @@ mod tests {
 			albums,
 			vec![
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Artist A".to_string(),
 					album: "Album 1".to_string(),
 				},
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Artist B".to_string(),
 					album: "Album 2".to_string(),
 				},
 			]
 		);
+	}
+
+	#[tokio::test]
+	async fn album_lists_share_only_matching_reads() {
+		let recent = r#"{"payload":{"listens":[{"track_metadata":{"artist_name":"A","release_name":"B","track_name":"C"}}]}}"#;
+		let raw: UserListensResponse<'_> = serde_json::from_str(recent).expect("listen");
+		assert!(matches!(
+			raw.payload.listens[0].track_metadata.track_name,
+			Some(TrackName(Cow::Borrowed("C")))
+		));
+		let (url, server) = spawn_mock_server(vec![("200 OK", recent.into()); 4]).await;
+		let client = ListenBrainzClient::with_base_url(url);
+		let read = || client.album_list("alice", Some("first"), "recent", 20);
+		let (a, b) = tokio::join!(read(), read());
+		let page = a.expect("first page");
+		assert_eq!(page[0].track.as_deref(), Some("C"));
+		assert!(Arc::ptr_eq(&page, &b.expect("concurrent page")));
+		assert!(Arc::ptr_eq(&page, &read().await.expect("cached page")));
+		for (name, token, limit) in [
+			("bob", "first", 20),
+			("alice", "second", 20),
+			("alice", "first", 30),
+		] {
+			let other = client
+				.album_list(name, Some(token), "recent", limit)
+				.await
+				.expect("separate page");
+			assert!(!Arc::ptr_eq(&page, &other));
+		}
+		assert_eq!(server.await.expect("requests").len(), 4);
+	}
+
+	#[tokio::test]
+	async fn album_lists_retry_errors_and_keep_random_independent() {
+		let stats = r#"{"payload":{"total_release_count":1,"releases":[{"artist_name":"A","release_name":"B"}]}}"#;
+		let (url, server) = spawn_mock_server(vec![
+			("503 Service Unavailable", String::new()),
+			("200 OK", stats.into()),
+			("204 No Content", String::new()),
+			("200 OK", stats.into()),
+			("200 OK", stats.into()),
+		])
+		.await;
+		let client = ListenBrainzClient::with_base_url(url);
+		let read = |kind| client.album_list("alice", None, kind, 10);
+		assert!(read("frequent").await.is_err());
+		let stats = read("frequent").await.expect("retry");
+		assert_eq!(stats[0].track, None);
+		assert!(Arc::ptr_eq(
+			&stats,
+			&read("frequent").await.expect("cached stats")
+		));
+		assert!(read("newest").await.expect("empty newest").is_empty());
+		assert!(read("newest").await.expect("cached newest").is_empty());
+		let random = read("random").await.expect("random");
+		assert!(!Arc::ptr_eq(
+			&random,
+			&read("random").await.expect("another random")
+		));
+		assert_eq!(server.await.expect("requests").len(), 5);
+	}
+
+	#[tokio::test]
+	async fn successful_scrobbles_and_relinks_refresh_album_lists() {
+		let (url, server) = spawn_mock_server(vec![
+			("204 No Content", String::new()),
+			("200 OK", String::new()),
+			("204 No Content", String::new()),
+			("200 OK", r#"{"valid":true,"user_name":"alice"}"#.into()),
+			("204 No Content", String::new()),
+		])
+		.await;
+		let client = ListenBrainzClient::with_base_url(url);
+		let read = || client.album_list("alice", Some("token"), "recent", 10);
+		read().await.expect("first read");
+		let track = ScrobbleTrack {
+			track: "C".into(),
+			artist: "A".into(),
+			album: Some("B".into()),
+			duration: None,
+			timestamp: 123,
+		};
+		client.scrobble("token", &[track]).await.expect("scrobble");
+		read().await.expect("after scrobble");
+		client.validate_token(" token ").await.expect("relink");
+		read().await.expect("after relink");
+		assert_eq!(server.await.expect("requests").len(), 5);
 	}
 
 	#[tokio::test]
@@ -1389,11 +1594,11 @@ mod tests {
 			r#"{
 				"payload": {
 					"listens": [
-						{"track_metadata": {"artist_name": "Artist A", "release_name": "Album 1"}},
+						{"track_metadata": {"artist_name": "Artist A", "release_name": "Album 1", "track_name": "  Song A  "}},
 						{"track_metadata": {"artist_name": "Artist A", "release_name": "Album 1"}},
 						{"track_metadata": {"artist_name": "Artist B"}},
 						{"track_metadata": {"artist_name": "Artist C", "release_name": ""}},
-						{"track_metadata": {"artist_name": "Artist D", "release_name": "Album 2"}},
+						{"track_metadata": {"artist_name": "Artist D", "release_name": "Album 2", "track_name": "   "}},
 						{"track_metadata": {"artist_name": "Artist E", "release_name": "Album 3"}}
 					]
 				}
@@ -1411,10 +1616,12 @@ mod tests {
 			albums,
 			vec![
 				ListenBrainzAlbum {
+					track: Some("Song A".into()),
 					artist: "Artist A".to_string(),
 					album: "Album 1".to_string(),
 				},
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Artist D".to_string(),
 					album: "Album 2".to_string(),
 				},
@@ -1539,14 +1746,17 @@ mod tests {
 			albums,
 			vec![
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Tie High".to_string(),
 					album: "Album High".to_string(),
 				},
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Tie Low".to_string(),
 					album: "Album Low".to_string(),
 				},
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Older Artist".to_string(),
 					album: "Old Album".to_string(),
 				},
@@ -1668,10 +1878,12 @@ mod tests {
 			albums,
 			vec![
 				ListenBrainzAlbum {
+					track: None,
 					artist: "AC/DC".to_string(),
 					album: r#"Back "In" Black"#.to_string(),
 				},
 				ListenBrainzAlbum {
+					track: None,
 					artist: "Björk".to_string(),
 					album: "Homogenic".to_string(),
 				},

@@ -28,7 +28,6 @@ pub struct UserInfo {
 	pub scrobbles: i64,
 }
 
-/// Stack-allocated 64-byte lowercase hex SHA-256 hash of a session token.
 pub struct SessionTokenHash([u8; 64]);
 
 impl SessionTokenHash {

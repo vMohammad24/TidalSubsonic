@@ -2109,7 +2109,6 @@ mod tests {
 				.expect("unlinked")
 				.is_none()
 		);
-		// Idempotent when already unlinked for owned user
 		assert!(
 			db.unlink_listenbrainz_account_for_owner(&alice, &alice_tidal)
 				.await
