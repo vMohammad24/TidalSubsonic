@@ -22,6 +22,7 @@ use moka::future::Cache;
 use moka::sync::Cache as SyncCache;
 use moka::{Equivalent, Expiry};
 use reqwest::Method;
+use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -294,6 +295,26 @@ fn best_artwork_url_owned(attrs: ArtworkAttrs) -> Option<String> {
 		.position(|f| f.meta.width == 320 && f.meta.height == 320)
 		.unwrap_or(0);
 	Some(files.swap_remove(idx).href)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CollectionPage<T> {
+	items: Vec<T>,
+	limit: Option<i32>,
+	offset: Option<i32>,
+	total_number_of_items: Option<i32>,
+}
+
+impl<T> From<CollectionPage<T>> for SearchResultItems<T> {
+	fn from(page: CollectionPage<T>) -> Self {
+		Self {
+			items: page.items,
+			limit: page.limit,
+			offset: page.offset,
+			total_number_of_items: page.total_number_of_items,
+		}
+	}
 }
 
 pub async fn collect_pages<T, F, Fut>(mut fetch: F) -> Result<Vec<T>, TidalError>
@@ -1012,7 +1033,7 @@ impl TidalApi {
 		let mut limit_buf = IntBuf::new();
 		let mut offset_buf = IntBuf::new();
 		self.session
-			.request::<album_tracks::AlbumTrackPage>(
+			.request::<CollectionPage<Track>>(
 				Method::GET,
 				path.as_str(),
 				Some(&[

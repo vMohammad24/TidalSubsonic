@@ -1,8 +1,7 @@
 use super::{ConfigurableTtlExpiry, TRACK_CACHE, TidalApi, clamp_weight};
 use crate::error::TidalError;
-use crate::models::{SearchResultItems, Track, share_cached_arc};
+use crate::models::{Track, share_cached_arc};
 use moka::future::Cache;
-use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
 
 const PAGE_SIZE: u32 = 500;
@@ -11,26 +10,6 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 type AlbumTracks = Arc<[Arc<Track>]>;
 type CacheKey = (i64, Arc<str>, i64);
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct AlbumTrackPage {
-	items: Vec<Track>,
-	limit: Option<i32>,
-	offset: Option<i32>,
-	total_number_of_items: Option<i32>,
-}
-
-impl From<AlbumTrackPage> for SearchResultItems<Track> {
-	fn from(page: AlbumTrackPage) -> Self {
-		Self {
-			items: page.items,
-			limit: page.limit,
-			offset: page.offset,
-			total_number_of_items: page.total_number_of_items,
-		}
-	}
-}
 
 static ALBUM_TRACKS: LazyLock<Cache<CacheKey, AlbumTracks>> = LazyLock::new(|| {
 	Cache::builder()
