@@ -1,4 +1,5 @@
 mod discography;
+mod releases;
 
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
@@ -1457,8 +1458,22 @@ where
 		let ids = items.into_iter().skip(offset).take(size);
 		return crate::util::fetch_concurrently_iter(ids, concurrency, fetch).await;
 	}
+	fetch_ordered_page(items, offset, size, concurrency, fetch, |_| true).await
+}
 
-	let mut collected = Vec::with_capacity(size.min(items.len() - offset));
+async fn fetch_ordered_page<T, R, F, Fut>(
+	items: Vec<T>,
+	offset: usize,
+	size: usize,
+	concurrency: usize,
+	fetch: F,
+	mut accept: impl FnMut(&R) -> bool,
+) -> Vec<R>
+where
+	F: Fn(T) -> Fut,
+	Fut: std::future::Future<Output = Option<R>>,
+{
+	let mut collected = Vec::with_capacity(size.min(items.len().saturating_sub(offset)));
 	let mut iter = items.into_iter().map(fetch);
 	let mut pending = stream::FuturesOrdered::new();
 	let mut remaining = offset;
@@ -1467,6 +1482,7 @@ where
 		let window = concurrency.max(1).min(needed);
 		pending.extend(iter.by_ref().take(window.saturating_sub(pending.len())));
 		match pending.next().await {
+			Some(Some(item)) if !accept(&item) => continue,
 			Some(Some(item)) if remaining == 0 => collected.push(item),
 			Some(Some(_)) => remaining -= 1,
 			Some(None) => continue,
@@ -1484,7 +1500,7 @@ async fn fetch_paginated_visible_albums(
 	offset: usize,
 	size: usize,
 ) -> Vec<Album> {
-	let filtered = subsonic_ctx.visibility.filters_albums();
+	let filtered = !subsonic_ctx.visibility.is_empty();
 	if !filtered && let Some(page) = album_ids.get(offset..) {
 		super::enrichment::prime_album_list(subsonic_ctx, &page[..page.len().min(size)]);
 	}
@@ -1565,29 +1581,9 @@ pub async fn get_album_list(
 		};
 		let username = link.listenbrainz_username;
 		let lb_limit = (size + offset as usize).clamp(20, 1000) as u32;
-		let lb_res = match effective_type {
-			"random" => {
-				LISTENBRAINZ_CLIENT
-					.random_albums(&username, token.as_deref(), lb_limit)
-					.await
-			}
-			"recent" => {
-				LISTENBRAINZ_CLIENT
-					.recent_tracks(&username, token.as_deref(), lb_limit)
-					.await
-			}
-			"frequent" => {
-				LISTENBRAINZ_CLIENT
-					.top_albums(&username, token.as_deref(), lb_limit, None)
-					.await
-			}
-			"newest" => {
-				LISTENBRAINZ_CLIENT
-					.fresh_releases(&username, token.as_deref(), lb_limit)
-					.await
-			}
-			_ => unreachable!(),
-		};
+		let lb_res = LISTENBRAINZ_CLIENT
+			.album_list(&username, token.as_deref(), effective_type, lb_limit)
+			.await;
 
 		match lb_res {
 			Ok(lb_albums) if !lb_albums.is_empty() => {
@@ -1596,50 +1592,16 @@ pub async fn get_album_list(
 					listenbrainz_user = %username,
 					list_type = effective_type,
 					fetched = lb_albums.len(),
-					albums = ?lb_albums,
 					"ListenBrainz returned albums for getAlbumList"
 				);
-				subsonic_albums.reserve(size);
-				let starred_lookup = subsonic_ctx.starred_lookup();
-				let mut search_stream = stream::iter(lb_albums)
-					.map(|lb| {
-						let mut query = String::with_capacity(lb.album.len() + 1 + lb.artist.len());
-						query.push_str(&lb.album);
-						query.push(' ');
-						query.push_str(&lb.artist);
-						async move { api.search_shared(&query, 1, 0).await.ok() }
-					})
-					.buffered(8);
-
-				let mut skipped = 0;
-				while let Some(result) = search_stream.next().await {
-					let Some(search_res) = result else { continue };
-					if let Some(item) = search_res.albums.as_ref().and_then(|a| a.items.first()) {
-						if !subsonic_ctx.visibility.allows_album(item) {
-							continue;
-						}
-						if list_query.r#type == "byYear"
-							&& !album_matches_year_filter(
-								mapping::extract_year(item.release_date.as_deref()),
-								list_query.from_year,
-								list_query.to_year,
-							) {
-							continue;
-						}
-						if skipped < offset {
-							skipped += 1;
-							continue;
-						}
-
-						let starred = starred_lookup.read();
-						subsonic_albums.push(mapping::map_tidal_album_ref_with_starred(
-							item, &starred, None,
-						));
-					}
-					if subsonic_albums.len() >= size {
-						break;
-					}
-				}
+				subsonic_albums = releases::page(
+					&subsonic_ctx,
+					&lb_albums,
+					&list_query,
+					offset as usize,
+					size,
+				)
+				.await;
 				fetched_via_external = !subsonic_albums.is_empty() || offset > 0;
 			}
 			Ok(_) => {}

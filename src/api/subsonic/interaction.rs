@@ -96,7 +96,9 @@ fn non_empty_trimmed_str(value: &str) -> Option<&str> {
 	}
 }
 
-fn resolve_track_artist_name(track: &crate::tidal::models::entities::Track) -> Option<&str> {
+pub(super) fn resolve_track_artist_name(
+	track: &crate::tidal::models::entities::Track,
+) -> Option<&str> {
 	non_empty_trimmed_str(&track.artist.name)
 		.or_else(|| {
 			track

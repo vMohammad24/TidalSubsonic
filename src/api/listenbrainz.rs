@@ -620,30 +620,29 @@ impl ListenBrainzClient {
 		else {
 			return Ok(Vec::new());
 		};
-		let mut parsed: UserListensResponse<'_> = serde_json::from_slice(&body)?;
+		let parsed: UserListensResponse<'_> = serde_json::from_slice(&body)?;
 
 		let mut seen = HashSet::with_capacity(limit_usize);
 		let mut albums = Vec::with_capacity(limit_usize);
-		for listen in &mut parsed.payload.listens {
+		for listen in &parsed.payload.listens {
 			if albums.len() >= limit_usize {
 				break;
 			}
-			let artist = listen.track_metadata.artist_name.trim();
-			let Some(album) = listen.track_metadata.release_name.as_deref().map(str::trim) else {
-				continue;
-			};
-			if artist.is_empty() || album.is_empty() {
+			let metadata = &listen.track_metadata;
+			let artist = metadata.artist_name.trim();
+			let album = metadata.release_name.as_deref().unwrap_or_default().trim();
+			let track = metadata
+				.track_name
+				.as_ref()
+				.map(|name| name.0.trim())
+				.filter(|s| !s.is_empty());
+			if artist.is_empty() || (album.is_empty() && track.is_none()) {
 				continue;
 			}
-			if seen.insert((artist, album)) {
+			let song_key = if album.is_empty() { track } else { None };
+			if seen.insert((artist, album, song_key)) {
 				albums.push(ListenBrainzAlbum {
-					track: listen
-						.track_metadata
-						.track_name
-						.take()
-						.map(|name| name.0)
-						.filter(|name| !name.trim().is_empty())
-						.map(cow_trimmed_into_string),
+					track: track.map(str::to_owned),
 					artist: artist.to_owned(),
 					album: album.to_owned(),
 				});
@@ -1598,6 +1597,8 @@ mod tests {
 						{"track_metadata": {"artist_name": "Artist A", "release_name": "Album 1"}},
 						{"track_metadata": {"artist_name": "Artist B"}},
 						{"track_metadata": {"artist_name": "Artist C", "release_name": ""}},
+						{"track_metadata": {"artist_name": "Artist C", "track_name": "Song C"}},
+						{"track_metadata": {"artist_name": "Artist C", "track_name": "Song C"}},
 						{"track_metadata": {"artist_name": "Artist D", "release_name": "Album 2", "track_name": "   "}},
 						{"track_metadata": {"artist_name": "Artist E", "release_name": "Album 3"}}
 					]
@@ -1609,7 +1610,7 @@ mod tests {
 
 		let client = ListenBrainzClient::with_base_url(base_url);
 		let albums = client
-			.recent_tracks("alice", None, 2)
+			.recent_tracks("alice", None, 3)
 			.await
 			.expect("recent tracks");
 		assert_eq!(
@@ -1619,6 +1620,11 @@ mod tests {
 					track: Some("Song A".into()),
 					artist: "Artist A".to_string(),
 					album: "Album 1".to_string(),
+				},
+				ListenBrainzAlbum {
+					track: Some("Song C".into()),
+					artist: "Artist C".to_string(),
+					album: String::new(),
 				},
 				ListenBrainzAlbum {
 					track: None,
