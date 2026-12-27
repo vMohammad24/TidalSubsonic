@@ -1,7 +1,9 @@
 mod album_tracks;
 pub mod catalog;
+mod miss_gate;
 mod playlists;
 
+use self::miss_gate::MissKey;
 use crate::stack_buf::{IntBuf, StackStr};
 use crate::tidal::{
 	error::TidalError,
@@ -517,10 +519,17 @@ impl TidalApi {
 		F: FnOnce() -> Fut,
 		Fut: std::future::Future<Output = Result<T, TidalError>>,
 	{
-		if let Some(entity) = cache.get(&id) {
-			self.session
-				.observe_cache_access(cache_name, "hit", cache.entry_count());
-			return Ok(entity);
+		let mut gate = None;
+		loop {
+			if let Some(entity) = cache.get(&id) {
+				self.session
+					.observe_cache_access(cache_name, "hit", cache.entry_count());
+				return Ok(entity);
+			}
+			if gate.is_some() {
+				break;
+			}
+			gate = MissKey::Entity(cache_name, id).claim_or_wait().await;
 		}
 		self.session
 			.observe_cache_access(cache_name, "miss", cache.entry_count());
@@ -1631,10 +1640,22 @@ impl TidalApi {
 
 	pub async fn get_categories_arc(&self) -> Result<Arc<[Category]>, TidalError> {
 		let country_code = self.session.country_code_arc();
-		if let Some(cached) = CATEGORIES_CACHE.get(&country_code).await {
-			self.session
-				.observe_cache_access("categories", "hit", CATEGORIES_CACHE.entry_count());
-			return Ok(cached);
+		let mut gate = None;
+		loop {
+			if let Some(cached) = CATEGORIES_CACHE.get(&country_code).await {
+				self.session.observe_cache_access(
+					"categories",
+					"hit",
+					CATEGORIES_CACHE.entry_count(),
+				);
+				return Ok(cached);
+			}
+			if gate.is_some() {
+				break;
+			}
+			gate = MissKey::Categories(Arc::clone(&country_code))
+				.claim_or_wait()
+				.await;
 		}
 		self.session
 			.observe_cache_access("categories", "miss", CATEGORIES_CACHE.entry_count());
@@ -1687,15 +1708,17 @@ mod tests {
 	use crate::tidal::session::test_http::{MockRequest, MockResponse, MockServer};
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
-	struct SearchCacheObserver {
+	struct CacheObserver {
+		name: &'static str,
 		hits: AtomicUsize,
 		misses: AtomicUsize,
 		inserts: AtomicUsize,
 	}
 
-	impl SearchCacheObserver {
-		fn new() -> Self {
+	impl CacheObserver {
+		fn new(name: &'static str) -> Self {
 			Self {
+				name,
 				hits: AtomicUsize::new(0),
 				misses: AtomicUsize::new(0),
 				inserts: AtomicUsize::new(0),
@@ -1703,9 +1726,9 @@ mod tests {
 		}
 	}
 
-	impl TidalObserver for SearchCacheObserver {
+	impl TidalObserver for CacheObserver {
 		fn cache_access(&self, cache: &'static str, result: &'static str, _entries: u64) {
-			if cache != "search" {
+			if cache != self.name {
 				return;
 			}
 			match result {
@@ -1769,7 +1792,7 @@ mod tests {
 		})
 		.await;
 
-		let observer = Arc::new(SearchCacheObserver::new());
+		let observer = Arc::new(CacheObserver::new("search"));
 		let creds = TidalCredentials::new("api-tok", "cid", "csec");
 
 		let session_us = Arc::new(
@@ -1806,21 +1829,18 @@ mod tests {
 		assert_eq!(observer.inserts.load(Ordering::SeqCst), 1);
 		assert_eq!(observer.hits.load(Ordering::SeqCst), 1);
 
-		// Different limit -> cache miss.
 		let _ = api_us
 			.search(&unique_query, 20, 0)
 			.await
 			.expect("different limit");
 		assert_eq!(upstream_calls.load(Ordering::SeqCst), 2);
 
-		// Different offset -> cache miss.
 		let _ = api_us
 			.search(&unique_query, 10, 5)
 			.await
 			.expect("different offset");
 		assert_eq!(upstream_calls.load(Ordering::SeqCst), 3);
 
-		// Different country_code -> cache miss, then hit on repeat.
 		let session_gb = Arc::new(
 			Session::new(
 				SessionOptions {
@@ -2079,6 +2099,7 @@ mod tests {
 		.await;
 
 		let creds = TidalCredentials::new("api-tok", "cid", "csec");
+		let observer = Arc::new(CacheObserver::new("categories"));
 		let make_api = |cc: &str| {
 			let session = Arc::new(
 				Session::new(
@@ -2090,6 +2111,7 @@ mod tests {
 					},
 					None,
 				)
+				.with_observer(observer.clone())
 				.with_test_endpoints(server.base_url.clone(), server.base_url.clone()),
 			);
 			TidalApi::new(session, false)
@@ -2100,8 +2122,11 @@ mod tests {
 		let api1 = make_api(&cc1);
 		let api2 = make_api(&cc2);
 
-		let first = api1.get_categories_arc().await.expect("first categories");
-		let second = api1.get_categories_arc().await.expect("cached categories");
+		let (first, second) = tokio::join!(api1.get_categories_arc(), api1.get_categories_arc());
+		let (first, second) = (
+			first.expect("first categories"),
+			second.expect("shared categories"),
+		);
 		assert!(Arc::ptr_eq(&first, &second));
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -2110,6 +2135,9 @@ mod tests {
 		assert!(Arc::ptr_eq(&other_first, &other_second));
 		assert!(!Arc::ptr_eq(&first, &other_first));
 		assert_eq!(calls.load(Ordering::SeqCst), 2);
+		assert_eq!(observer.misses.load(Ordering::SeqCst), 2);
+		assert_eq!(observer.inserts.load(Ordering::SeqCst), 2);
+		assert_eq!(observer.hits.load(Ordering::SeqCst), 2);
 	}
 
 	#[tokio::test]
@@ -2333,6 +2361,48 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn cancelled_entity_owner_releases_waiters_and_failed_loads_can_retry() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |_: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				match call {
+					0 => MockResponse::json(404, "{}"),
+					_ => MockResponse::json(200, r#"{"id":971081}"#),
+				}
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "ENTITY_RETRY");
+		let mut owner = Box::pin(api.get_cached_entity_arc(
+			"track",
+			&TRACK_CACHE,
+			971081,
+			Track::shrink_for_cache,
+			std::future::pending,
+		));
+		let mut waiter = Box::pin(api.get_track_arc(971081));
+		tokio::select! {
+			biased;
+			_ = &mut owner => panic!("owner must be pending"),
+			_ = &mut waiter => panic!("waiter must be pending"),
+			_ = std::future::ready(()) => {}
+		}
+		drop(owner);
+		let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+			tokio::join!(biased; waiter, api.get_track_arc(971081))
+		})
+		.await
+		.expect("waiters released");
+		assert!(matches!(first, Err(TidalError::ResourceNotFound(..))));
+		let track = second.expect("retry succeeded");
+		let cached = api.get_track_arc(971081).await.expect("cached track");
+		assert!(Arc::ptr_eq(&track, &cached));
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
 	async fn test_entity_arc_caches_and_generic_add_tracks_to_playlist() {
 		let calls = Arc::new(AtomicUsize::new(0));
 		let calls_srv = Arc::clone(&calls);
@@ -2379,16 +2449,16 @@ mod tests {
 		);
 		let api = TidalApi::new(session, false);
 
-		let a1 = api.get_album_arc(66001).await.expect("album1");
-		let a2 = api.get_album_arc(66001).await.expect("album2");
+		let (a1, a2) = tokio::join!(api.get_album_arc(66001), api.get_album_arc(66001));
+		let (a1, a2) = (a1.expect("album1"), a2.expect("album2"));
 		assert!(Arc::ptr_eq(&a1, &a2));
 
-		let t1 = api.get_track_arc(66002).await.expect("track1");
-		let t2 = api.get_track_arc(66002).await.expect("track2");
+		let (t1, t2) = tokio::join!(api.get_track_arc(66002), api.get_track_arc(66002));
+		let (t1, t2) = (t1.expect("track1"), t2.expect("track2"));
 		assert!(Arc::ptr_eq(&t1, &t2));
 
-		let ar1 = api.get_artist_arc(66003).await.expect("artist1");
-		let ar2 = api.get_artist_arc(66003).await.expect("artist2");
+		let (ar1, ar2) = tokio::join!(api.get_artist_arc(66003), api.get_artist_arc(66003));
+		let (ar1, ar2) = (ar1.expect("artist1"), ar2.expect("artist2"));
 		assert!(Arc::ptr_eq(&ar1, &ar2));
 		assert_eq!(calls.load(Ordering::SeqCst), 3);
 
