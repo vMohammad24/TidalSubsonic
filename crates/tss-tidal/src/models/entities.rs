@@ -351,6 +351,18 @@ pub struct SearchResult {
 	pub videos: Option<SearchResultItems<Video>>,
 }
 
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedSearchResult {
+	pub artists: Option<SearchResultItems<Arc<Artist>>>,
+	pub albums: Option<SearchResultItems<Arc<Album>>>,
+	pub tracks: Option<SearchResultItems<Arc<Track>>>,
+	pub playlists: Option<SearchResultItems<Playlist>>,
+	pub videos: Option<SearchResultItems<Video>>,
+	#[serde(skip)]
+	owned: tokio::sync::Mutex<std::sync::Weak<SearchResult>>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SearchResultItems<T> {
@@ -650,26 +662,38 @@ impl Video {
 	}
 }
 
+impl<T> SearchResultItems<T> {
+	fn share(self, cache: impl FnMut(T) -> Arc<T>) -> SearchResultItems<Arc<T>> {
+		SearchResultItems {
+			items: self.items.into_iter().map(cache).collect(),
+			limit: self.limit,
+			offset: self.offset,
+			total_number_of_items: self.total_number_of_items,
+		}
+	}
+
+	fn retained_bytes(&self, heap_bytes: impl Fn(&T) -> usize) -> usize {
+		self.items.capacity() * size_of::<T>() + self.items.iter().map(heap_bytes).sum::<usize>()
+	}
+}
+
+impl<T: Clone> SearchResultItems<Arc<T>> {
+	fn owned(&self) -> SearchResultItems<T> {
+		SearchResultItems {
+			items: self
+				.items
+				.iter()
+				.map(|item| item.as_ref().clone())
+				.collect(),
+			limit: self.limit,
+			offset: self.offset,
+			total_number_of_items: self.total_number_of_items,
+		}
+	}
+}
+
 impl SearchResult {
-	pub(crate) fn shrink_for_cache(&mut self) {
-		if let Some(artists) = &mut self.artists {
-			for artist in &mut artists.items {
-				artist.shrink_for_cache();
-			}
-			shrink_vec(&mut artists.items);
-		}
-		if let Some(albums) = &mut self.albums {
-			for album in &mut albums.items {
-				album.shrink_for_cache();
-			}
-			shrink_vec(&mut albums.items);
-		}
-		if let Some(tracks) = &mut self.tracks {
-			for track in &mut tracks.items {
-				track.shrink_for_cache();
-			}
-			shrink_vec(&mut tracks.items);
-		}
+	pub fn into_cached_arc(mut self) -> Arc<SharedSearchResult> {
 		if let Some(playlists) = &mut self.playlists {
 			shrink_vec(&mut playlists.items);
 		}
@@ -679,33 +703,55 @@ impl SearchResult {
 			}
 			shrink_vec(&mut videos.items);
 		}
+		Arc::new(SharedSearchResult {
+			artists: self.artists.map(|page| page.share(Artist::into_cached_arc)),
+			albums: self.albums.map(|page| page.share(Album::into_cached_arc)),
+			tracks: self.tracks.map(|page| page.share(Track::into_cached_arc)),
+			playlists: self.playlists,
+			videos: self.videos,
+			owned: Default::default(),
+		})
+	}
+}
+
+impl SharedSearchResult {
+	pub(crate) fn owned(&self) -> SearchResult {
+		SearchResult {
+			artists: self.artists.as_ref().map(SearchResultItems::owned),
+			albums: self.albums.as_ref().map(SearchResultItems::owned),
+			tracks: self.tracks.as_ref().map(SearchResultItems::owned),
+			playlists: self.playlists.clone(),
+			videos: self.videos.clone(),
+		}
+	}
+
+	pub(crate) async fn owned_arc(&self) -> Arc<SearchResult> {
+		let mut weak = self.owned.lock().await;
+		if let Some(result) = weak.upgrade() {
+			return result;
+		}
+		let result = Arc::new(self.owned());
+		*weak = Arc::downgrade(&result);
+		result
 	}
 
 	pub(crate) fn estimated_bytes(&self) -> usize {
-		let mut total = std::mem::size_of::<Self>();
-		if let Some(artists) = &self.artists {
-			total += artists.items.capacity() * std::mem::size_of::<Artist>()
-				+ artists.items.iter().map(Artist::heap_bytes).sum::<usize>();
+		const ARC_HEADER: usize = 2 * size_of::<usize>();
+		let mut total = size_of::<Self>() + ARC_HEADER;
+		if let Some(page) = &self.artists {
+			total += page.retained_bytes(|item| ARC_HEADER + item.estimated_bytes());
 		}
-		if let Some(albums) = &self.albums {
-			total += albums.items.capacity() * std::mem::size_of::<Album>()
-				+ albums.items.iter().map(Album::heap_bytes).sum::<usize>();
+		if let Some(page) = &self.albums {
+			total += page.retained_bytes(|item| ARC_HEADER + item.estimated_bytes());
 		}
-		if let Some(tracks) = &self.tracks {
-			total += tracks.items.capacity() * std::mem::size_of::<Track>()
-				+ tracks.items.iter().map(Track::heap_bytes).sum::<usize>();
+		if let Some(page) = &self.tracks {
+			total += page.retained_bytes(|item| ARC_HEADER + item.estimated_bytes());
 		}
-		if let Some(playlists) = &self.playlists {
-			total += playlists.items.capacity() * std::mem::size_of::<Playlist>()
-				+ playlists
-					.items
-					.iter()
-					.map(Playlist::heap_bytes)
-					.sum::<usize>();
+		if let Some(page) = &self.playlists {
+			total += page.retained_bytes(Playlist::heap_bytes);
 		}
-		if let Some(videos) = &self.videos {
-			total += videos.items.capacity() * std::mem::size_of::<Video>()
-				+ videos.items.iter().map(Video::heap_bytes).sum::<usize>();
+		if let Some(page) = &self.videos {
+			total += page.retained_bytes(Video::heap_bytes);
 		}
 		total
 	}

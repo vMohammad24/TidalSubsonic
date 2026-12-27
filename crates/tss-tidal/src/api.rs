@@ -13,7 +13,7 @@ use crate::tidal::{
 	},
 	models::{
 		Album, Artist, ArtistBio, Category, Lyrics, MixPlaylistInfo, Playlist, SearchResult,
-		SearchResultItems, Track, TrackContributor, entities::ArtworkAttrs,
+		SearchResultItems, SharedSearchResult, Track, TrackContributor, entities::ArtworkAttrs,
 	},
 	session::{ApiVersion, Session},
 };
@@ -80,16 +80,24 @@ impl<K, V> Expiry<K, V> for ConfigurableTtlExpiry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SearchCacheKey {
-	country_code: Box<str>,
+	user_id: Option<i64>,
+	country_code: Arc<str>,
 	query: Box<str>,
 	limit: u32,
 	offset: u32,
 }
 
 impl SearchCacheKey {
-	fn new(country_code: &str, query: &str, limit: u32, offset: u32) -> Self {
+	fn new(
+		user_id: Option<i64>,
+		country_code: Arc<str>,
+		query: &str,
+		limit: u32,
+		offset: u32,
+	) -> Self {
 		Self {
-			country_code: country_code.into(),
+			user_id,
+			country_code,
 			query: query.into(),
 			limit,
 			offset,
@@ -103,6 +111,7 @@ impl SearchCacheKey {
 
 #[derive(Hash)]
 struct SearchCacheKeyRef<'a> {
+	user_id: Option<i64>,
 	country_code: &'a str,
 	query: &'a str,
 	limit: u32,
@@ -111,7 +120,8 @@ struct SearchCacheKeyRef<'a> {
 
 impl Equivalent<SearchCacheKey> for SearchCacheKeyRef<'_> {
 	fn equivalent(&self, key: &SearchCacheKey) -> bool {
-		self.limit == key.limit
+		self.user_id == key.user_id
+			&& self.limit == key.limit
 			&& self.offset == key.offset
 			&& self.country_code == key.country_code.as_ref()
 			&& self.query == key.query.as_ref()
@@ -139,15 +149,16 @@ pub static ARTIST_CACHE: LazyLock<SyncCache<i64, Arc<Artist>>> = LazyLock::new(|
 		.max_capacity(ARTIST_CACHE_MAX_BYTES)
 		.build()
 });
-pub static SEARCH_CACHE: LazyLock<Cache<SearchCacheKey, Arc<SearchResult>>> = LazyLock::new(|| {
-	Cache::builder()
-		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.weigher(|k: &SearchCacheKey, v: &Arc<SearchResult>| {
-			clamp_weight(k.estimated_bytes() + v.estimated_bytes())
-		})
-		.max_capacity(SEARCH_CACHE_MAX_BYTES)
-		.build()
-});
+pub static SEARCH_CACHE: LazyLock<Cache<SearchCacheKey, Arc<SharedSearchResult>>> =
+	LazyLock::new(|| {
+		Cache::builder()
+			.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+			.weigher(|k: &SearchCacheKey, v: &Arc<SharedSearchResult>| {
+				clamp_weight(k.estimated_bytes() + v.estimated_bytes())
+			})
+			.max_capacity(SEARCH_CACHE_MAX_BYTES)
+			.build()
+	});
 
 pub static ARTIST_ALBUM_COUNT_CACHE: LazyLock<SyncCache<i64, i32>> = LazyLock::new(|| {
 	SyncCache::builder()
@@ -937,14 +948,16 @@ impl TidalApi {
 		out
 	}
 
-	pub async fn search_arc(
+	pub async fn search_shared(
 		&self,
 		query: &str,
 		limit: u32,
 		offset: u32,
-	) -> Result<Arc<SearchResult>, TidalError> {
+	) -> Result<Arc<SharedSearchResult>, Arc<TidalError>> {
 		let country_code = self.session.country_code_arc();
+		let user_id = self.session.user_id;
 		let lookup_key = SearchCacheKeyRef {
+			user_id,
 			country_code: country_code.as_ref(),
 			query,
 			limit,
@@ -958,55 +971,46 @@ impl TidalApi {
 		self.session
 			.observe_cache_access("search", "miss", SEARCH_CACHE.entry_count());
 
-		let mut limit_buf = IntBuf::new();
-		let mut offset_buf = IntBuf::new();
-		let mut result = self
-			.session
-			.request::<SearchResult>(
-				Method::GET,
-				"/search",
-				Some(&[
-					("query", query),
-					("limit", limit_buf.format_u32(limit)),
-					("offset", offset_buf.format_u32(offset)),
-				]),
-				None,
-				ApiVersion::V1,
-			)
+		let key = SearchCacheKey::new(user_id, country_code, query, limit, offset);
+		let entry = SEARCH_CACHE
+			.entry(key)
+			.or_try_insert_with(async {
+				let mut limit_buf = IntBuf::new();
+				let mut offset_buf = IntBuf::new();
+				self.session
+					.request::<SearchResult>(
+						Method::GET,
+						"/search",
+						Some(&[
+							("query", query),
+							("limit", limit_buf.format_u32(limit)),
+							("offset", offset_buf.format_u32(offset)),
+						]),
+						None,
+						ApiVersion::V1,
+					)
+					.await
+					.map(SearchResult::into_cached_arc)
+			})
 			.await?;
-		result.shrink_for_cache();
-
-		let result = Arc::new(result);
-		let cache_key = SearchCacheKey::new(country_code.as_ref(), query, limit, offset);
-		SEARCH_CACHE.insert(cache_key, Arc::clone(&result)).await;
-		self.session
-			.observe_cache_access("search", "insert", SEARCH_CACHE.entry_count());
-
-		if let Some(ref tracks) = result.tracks {
-			for track in &tracks.items {
-				if !TRACK_CACHE.contains_key(&track.id) {
-					TRACK_CACHE.insert(track.id, Arc::new(track.clone()));
-				}
-			}
+		if entry.is_fresh() {
+			self.session
+				.observe_cache_access("search", "insert", SEARCH_CACHE.entry_count());
 		}
+		Ok(entry.into_value())
+	}
 
-		if let Some(ref albums) = result.albums {
-			for album in &albums.items {
-				if !ALBUM_CACHE.contains_key(&album.id) {
-					ALBUM_CACHE.insert(album.id, Arc::new(album.clone()));
-				}
-			}
-		}
-
-		if let Some(ref artists) = result.artists {
-			for artist in &artists.items {
-				if !ARTIST_CACHE.contains_key(&artist.id) {
-					ARTIST_CACHE.insert(artist.id, Arc::new(artist.clone()));
-				}
-			}
-		}
-
-		Ok(result)
+	pub async fn search_arc(
+		&self,
+		query: &str,
+		limit: u32,
+		offset: u32,
+	) -> Result<Arc<SearchResult>, TidalError> {
+		let page = self
+			.search_shared(query, limit, offset)
+			.await
+			.map_err(TidalError::from_shared)?;
+		Ok(page.owned_arc().await)
 	}
 
 	pub async fn search(
@@ -1015,9 +1019,10 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResult, TidalError> {
-		self.search_arc(query, limit, offset)
+		self.search_shared(query, limit, offset)
 			.await
-			.map(|res| (*res).clone())
+			.map(|page| page.owned())
+			.map_err(TidalError::from_shared)
 	}
 
 	pub async fn get_album_tracks(
@@ -1794,6 +1799,109 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn search_coalesces_requests_and_shares_entities_without_retaining_owned_results() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |_| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			async {
+				MockResponse::json(
+					200,
+					r#"{
+					"artists":{"items":[{"id":71601,"name":"Artist"}]},
+					"albums":{"items":[{"id":71602,"title":"Album"}]},
+					"tracks":{"limit":4,"offset":5,"totalNumberOfItems":13,"items":[
+						{"id":71603,"title":"First"},{"id":71604,"title":"Second"},
+						{"id":71603,"title":"First"}
+					]},
+					"playlists":{"items":[{"uuid":"test-list","title":"List"}]},
+					"videos":{"items":[{"id":71605,"title":"Video"}]}
+				}"#,
+				)
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let query = uuid::Uuid::new_v4().to_string();
+		let (first, second, owned) = tokio::join!(
+			api.search_shared(&query, 4, 5),
+			api.search_shared(&query, 4, 5),
+			api.search_arc(&query, 4, 5)
+		);
+		let page = first.expect("shared result");
+		let owned = owned.expect("owned result");
+		assert_eq!(
+			serde_json::to_value(&page).expect("shared JSON"),
+			serde_json::to_value(&owned).expect("owned JSON")
+		);
+		assert!(Arc::ptr_eq(&page, &second.expect("concurrent result")));
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		let artist = &page.artists.as_ref().expect("artists").items[0];
+		let album = &page.albums.as_ref().expect("albums").items[0];
+		let track = &page.tracks.as_ref().expect("tracks").items[0];
+		assert!(Arc::ptr_eq(
+			artist,
+			&ARTIST_CACHE.get(&71601).expect("artist")
+		));
+		assert!(Arc::ptr_eq(album, &ALBUM_CACHE.get(&71602).expect("album")));
+		assert!(Arc::ptr_eq(track, &TRACK_CACHE.get(&71603).expect("track")));
+		assert!(
+			page.estimated_bytes()
+				>= size_of::<SharedSearchResult>()
+					+ artist.estimated_bytes()
+					+ album.estimated_bytes()
+					+ track.estimated_bytes()
+		);
+		let tracks = owned.tracks.as_ref().expect("owned tracks");
+		assert_eq!(tracks.limit, Some(4));
+		assert_eq!(tracks.offset, Some(5));
+		assert_eq!(tracks.total_number_of_items, Some(13));
+		assert_eq!(
+			tracks.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+			[71603, 71604, 71603]
+		);
+		assert_eq!(
+			owned.playlists.as_ref().expect("lists").items[0].uuid,
+			"test-list"
+		);
+		assert_eq!(owned.videos.as_ref().expect("videos").items[0].id, 71605);
+		let weak = Arc::downgrade(&owned);
+		drop(owned);
+		assert!(weak.upgrade().is_none());
+		let mut other = browsing_api(&server, "US");
+		Arc::get_mut(&mut other.session)
+			.expect("unique session")
+			.user_id = Some(71606);
+		other.search_shared(&query, 4, 5).await.expect("other user");
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
+	async fn concurrent_search_errors_preserve_retry_after_and_allow_retry() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |_| {
+			let first = observed.fetch_add(1, Ordering::SeqCst) == 0;
+			async move {
+				if first {
+					MockResponse::json(429, "").with_header("Retry-After", "3600")
+				} else {
+					MockResponse::json(200, "{}")
+				}
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let query = uuid::Uuid::new_v4().to_string();
+		let (a, b) = tokio::join!(api.search(&query, 1, 0), api.search_arc(&query, 1, 0));
+		assert!(matches!(a, Err(TidalError::RateLimitAfter(3600))));
+		assert!(matches!(b, Err(TidalError::RateLimitAfter(3600))));
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		api.search_shared(&query, 1, 0).await.expect("fresh page");
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
 	async fn test_search_cache_hits_and_keys_by_country_query_limit_offset() {
 		let _lock = CACHE_TTL_TEST_LOCK.lock().await;
 		let upstream_calls = Arc::new(AtomicUsize::new(0));
@@ -1951,14 +2059,22 @@ mod tests {
 		use std::collections::hash_map::DefaultHasher;
 		use std::hash::{Hash, Hasher};
 
-		let owned = SearchCacheKey::new("US", "daft punk", 25, 50);
+		let owned = SearchCacheKey::new(Some(9), "US".into(), "daft punk", 25, 50);
 		let borrowed = SearchCacheKeyRef {
+			user_id: Some(9),
 			country_code: "US",
 			query: "daft punk",
 			limit: 25,
 			offset: 50,
 		};
 		assert!(borrowed.equivalent(&owned));
+		assert!(
+			!SearchCacheKeyRef {
+				user_id: Some(10),
+				..borrowed
+			}
+			.equivalent(&owned)
+		);
 
 		let mut h1 = DefaultHasher::new();
 		owned.hash(&mut h1);

@@ -403,7 +403,6 @@ mod tests {
 		};
 		assert_eq!(resolve_home_status(&unknown_notice, None), None);
 
-		// Verify arbitrary `?success=...` query parameters are ignored on deserialization.
 		let parsed: HomeQuery =
 			serde_qs::from_str("success=Spoofed+message&error=Spoofed+error").expect("parse");
 		assert_eq!(resolve_home_status(&parsed, None), None);

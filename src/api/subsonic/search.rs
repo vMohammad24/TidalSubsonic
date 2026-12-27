@@ -13,7 +13,7 @@ use crate::api::subsonic::response::SubsonicResponder;
 use crate::api::subsonic::visibility::VisibilityPolicy;
 use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, TRACK_CACHE, TidalApi};
 use crate::tidal::error::TidalError;
-use crate::tidal::models::{SearchResult, SearchResultItems};
+use crate::tidal::models::{SearchResultItems, SharedSearchResult};
 use crate::util::http_client::QsQuery;
 use actix_web::Responder;
 use serde::Deserialize;
@@ -31,7 +31,7 @@ struct SearchTargets {
 
 #[derive(Default)]
 struct VisibleSearchResults {
-	pages: Vec<Arc<SearchResult>>,
+	pages: Vec<Arc<SharedSearchResult>>,
 	songs: Vec<(usize, usize)>,
 	albums: Vec<(usize, usize)>,
 	artists: Vec<(usize, usize)>,
@@ -232,12 +232,12 @@ async fn fetch_visible_search_results(
 	query: &str,
 	visibility: &VisibilityPolicy,
 	targets: SearchTargets,
-) -> Result<VisibleSearchResults, TidalError> {
+) -> Result<VisibleSearchResults, Arc<TidalError>> {
 	fetch_visible_search_results_with(
 		visibility,
 		targets,
 		MAX_SEARCH_PAGES,
-		|limit, offset| async move { api.search_arc(query, limit, offset).await },
+		|limit, offset| async move { api.search_shared(query, limit, offset).await },
 	)
 	.await
 }
@@ -247,10 +247,10 @@ async fn fetch_visible_search_results_with<F, Fut>(
 	targets: SearchTargets,
 	max_pages: usize,
 	mut fetch_page: F,
-) -> Result<VisibleSearchResults, TidalError>
+) -> Result<VisibleSearchResults, Arc<TidalError>>
 where
 	F: FnMut(u32, u32) -> Fut,
-	Fut: std::future::Future<Output = Result<Arc<SearchResult>, TidalError>>,
+	Fut: std::future::Future<Output = Result<Arc<SharedSearchResult>, Arc<TidalError>>>,
 {
 	let largest_target = targets.songs.max(targets.albums).max(targets.artists);
 	if largest_target == 0 || max_pages == 0 {
@@ -312,7 +312,7 @@ where
 	Ok(results)
 }
 
-fn search_page_stride(result: &SearchResult, fallback: u32) -> u32 {
+fn search_page_stride(result: &SharedSearchResult, fallback: u32) -> u32 {
 	[
 		result.tracks.as_ref().and_then(|result| result.limit),
 		result.albums.as_ref().and_then(|result| result.limit),
@@ -530,7 +530,7 @@ mod tests {
 							..Default::default()
 						})
 						.collect();
-					Ok(Arc::new(SearchResult {
+					Ok(crate::tidal::models::SearchResult {
 						artists: Some(SearchResultItems {
 							items: artists,
 							limit: Some(limit as i32),
@@ -551,7 +551,8 @@ mod tests {
 						}),
 						playlists: None,
 						videos: None,
-					}))
+					}
+					.into_cached_arc())
 				}
 			},
 		)

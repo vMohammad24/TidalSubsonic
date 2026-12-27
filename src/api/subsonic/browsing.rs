@@ -257,7 +257,7 @@ pub async fn get_top_songs(
 		};
 		Some(id)
 	} else if let Some(name) = name.filter(|_| count > 0) {
-		let results = match api.search_arc(name, 1, 0).await {
+		let results = match api.search_shared(name, 1, 0).await {
 			Ok(results) => results,
 			Err(error) => {
 				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
@@ -1545,7 +1545,7 @@ pub async fn get_album_list(
 						query.push_str(&lb.album);
 						query.push(' ');
 						query.push_str(&lb.artist);
-						async move { api.search_arc(&query, 1, 0).await.ok() }
+						async move { api.search_shared(&query, 1, 0).await.ok() }
 					})
 					.buffered(8);
 

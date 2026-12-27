@@ -1158,7 +1158,7 @@ pub async fn get_lyrics(
 		&& let (Some(artist), Some(title)) = (&query.artist, &query.title)
 	{
 		let search_query = format!("{} {}", artist, title);
-		if let Ok(res) = api.search_arc(&search_query, 10, 0).await
+		if let Ok(res) = api.search_shared(&search_query, 10, 0).await
 			&& let Some(tracks) = res.tracks.as_ref()
 			&& let Some(first) = tracks.items.first()
 		{
@@ -1807,7 +1807,6 @@ mod tests {
 
 		assert!(parse_lrc_lines("   \n\t\n").is_empty());
 
-		// Invalid timestamps fall back to plain text instead of panicking
 		assert_eq!(
 			parse_lrc_lines("[99:99.00] Not a valid time\n[ab:cd.ef] Also plain"),
 			vec![
@@ -2205,7 +2204,6 @@ mod tests {
 		use actix_web::{FromRequest, dev::Payload};
 		use std::sync::Arc;
 
-		// Empty lyrics produce an empty structuredLyrics list in both XML and JSON.
 		let empty = crate::tidal::models::Lyrics::default();
 		assert!(build_structured_lyrics(&empty, None).is_empty());
 
