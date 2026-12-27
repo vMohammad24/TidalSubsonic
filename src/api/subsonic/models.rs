@@ -26,7 +26,35 @@ pub struct SubsonicLyrics {
 	#[serde(rename = "@title", skip_serializing_if = "Option::is_none")]
 	pub title: Option<String>,
 	#[serde(rename = "$text")]
-	pub value: String,
+	pub value: LyricsText,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "String")]
+pub enum LyricsText {
+	Cached(std::sync::Arc<crate::tidal::models::Lyrics>),
+	Plain(String),
+}
+
+impl LyricsText {
+	pub fn as_str(&self) -> &str {
+		match self {
+			Self::Cached(source) => source.lyrics.trim_start_matches('\u{feff}'),
+			Self::Plain(text) => text,
+		}
+	}
+}
+
+impl From<String> for LyricsText {
+	fn from(text: String) -> Self {
+		Self::Plain(text)
+	}
+}
+
+impl Serialize for LyricsText {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str(self.as_str())
+	}
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

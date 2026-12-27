@@ -858,7 +858,7 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 		cap = cap.saturating_add(children.len().saturating_mul(448));
 	}
 	if let Some(lyrics) = &resp.lyrics {
-		cap = cap.saturating_add(lyrics.value.len().saturating_add(128));
+		cap = cap.saturating_add(lyrics.value.as_str().len().saturating_add(128));
 	}
 	if let Some(lyrics_list) = &resp.lyrics_list {
 		for item in &lyrics_list.structured_lyrics {
@@ -1150,7 +1150,7 @@ mod tests {
 		let lyrics = SubsonicLyrics {
 			artist: Some("Daft Punk".to_string()),
 			title: Some("Get Lucky".to_string()),
-			value: "Like the legend of the phoenix".to_string(),
+			value: "Like the legend of the phoenix".to_string().into(),
 		};
 
 		let xml_req = test::TestRequest::get()
@@ -1187,7 +1187,7 @@ mod tests {
 		let bare_lyrics = SubsonicLyrics {
 			artist: None,
 			title: None,
-			value: "Plain lyrics text".to_string(),
+			value: "Plain lyrics text".to_string().into(),
 		};
 		let bare_json_resp =
 			SubsonicResponder(SubsonicResponseWrapper::ok().with_lyrics(bare_lyrics))
@@ -1587,7 +1587,7 @@ mod tests {
 		wrapper.response.lyrics = Some(SubsonicLyrics {
 			artist: Some("Daft Punk".to_string()),
 			title: Some("Get Lucky".to_string()),
-			value: "We're up all night".to_string(),
+			value: "We're up all night".to_string().into(),
 		});
 		wrapper.response.lyrics_list = Some(LyricsList {
 			structured_lyrics: vec![StructuredLyrics {

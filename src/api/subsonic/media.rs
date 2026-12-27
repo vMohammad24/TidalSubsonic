@@ -1,10 +1,10 @@
 use crate::api::subsonic::mapping::PlaybackProbe;
 use crate::api::subsonic::models::{
-	LyricsLine, LyricsList, StructuredLyrics, SubsonicResponseWrapper,
+	LyricsLine, LyricsList, LyricsText, StructuredLyrics, SubsonicResponseWrapper,
 };
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::metrics::{ActivePlaybackStream, Metrics};
-use crate::tidal::api::TidalApi;
+use crate::tidal::api::{TRACK_CACHE, TidalApi};
 use crate::tidal::error::TidalError;
 use crate::tidal::media::{
 	ByteRangeRequest, Bytes, ChunkError, ChunkFetchConfig, CoverArtSize, ManifestError,
@@ -12,7 +12,7 @@ use crate::tidal::media::{
 	fetch_cover_art, open_dash_stream, open_manifest_stream, parse_playback_manifest,
 	resolve_bts_stream, resolve_tidal_cover_art_url, sanitize_filename, sanitize_filename_or,
 };
-use crate::tidal::models::{Album, PlaybackInfo, Quality, Track};
+use crate::tidal::models::{Album, Lyrics, PlaybackInfo, Quality, Track};
 use crate::util::http_client::QsQuery;
 use actix_web::http::header;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder, web};
@@ -280,13 +280,40 @@ fn parse_lrc_entries(subtitles: &str) -> (Vec<(Option<u64>, &str)>, bool, bool) 
 	(entries, any_timed && all_timed, timed_sorted)
 }
 
-#[allow(dead_code)]
-pub fn parse_lrc_lines(subtitles: &str) -> Vec<(Option<u64>, String)> {
+fn ordered_lrc_entries(subtitles: &str) -> Vec<(Option<u64>, &str)> {
 	let (mut entries, all_timed, timed_sorted) = parse_lrc_entries(subtitles);
 	if all_timed && !timed_sorted {
 		entries.sort_by_key(|(ts, _)| *ts);
 	}
 	entries
+}
+
+fn plain_lyrics(source: Arc<Lyrics>) -> LyricsText {
+	if !source
+		.lyrics
+		.trim_start_matches('\u{feff}')
+		.trim()
+		.is_empty()
+	{
+		return LyricsText::Cached(source);
+	}
+
+	let mut text = String::with_capacity(source.subtitles.len());
+	for (index, (_, line)) in ordered_lrc_entries(&source.subtitles)
+		.into_iter()
+		.enumerate()
+	{
+		if index > 0 {
+			text.push('\n');
+		}
+		text.push_str(line);
+	}
+	LyricsText::Plain(text)
+}
+
+#[cfg(test)]
+fn parse_lrc_lines(subtitles: &str) -> Vec<(Option<u64>, String)> {
+	ordered_lrc_entries(subtitles)
 		.into_iter()
 		.map(|(ts, text)| (ts, text.to_string()))
 		.collect()
@@ -966,6 +993,40 @@ pub async fn download(
 		.streaming(http_stream)
 }
 
+fn stream_duration(seconds: Option<i64>, manifest: &ParsedManifest) -> Option<header::HeaderValue> {
+	if let Some(seconds) = seconds.filter(|s| *s > 0) {
+		return Some(header::HeaderValue::from(seconds as u64));
+	}
+	if let ParsedManifest::Dash {
+		remux_flac: Some(timing),
+		..
+	} = manifest
+		&& timing.ticks > 0
+		&& timing.timescale > 0
+	{
+		let seconds = timing.ticks as f64 / timing.timescale as f64;
+		return header::HeaderValue::try_from(seconds.to_string()).ok();
+	}
+	None
+}
+
+fn apply_stream_headers(response: &mut HttpResponse, duration: Option<header::HeaderValue>) {
+	if !response.status().is_success() {
+		return;
+	}
+	let headers = response.headers_mut();
+	headers.insert(
+		header::X_CONTENT_TYPE_OPTIONS,
+		header::HeaderValue::from_static("nosniff"),
+	);
+	if let Some(duration) = duration {
+		headers.insert(
+			header::HeaderName::from_static("x-content-duration"),
+			duration,
+		);
+	}
+}
+
 pub async fn stream(
 	req: HttpRequest,
 	query: QsQuery<StreamQuery>,
@@ -982,16 +1043,17 @@ pub async fn stream(
 			return HttpResponse::NotFound().finish();
 		}
 	};
-	if !subsonic_ctx.visibility.is_empty() {
-		let track = match api.get_track_arc(id).await {
-			Ok(track) if subsonic_ctx.visibility.allows_track(&track) => track,
+	let seconds = if subsonic_ctx.visibility.is_empty() {
+		TRACK_CACHE.get(&id).map(|track| track.duration)
+	} else {
+		match api.get_track_arc(id).await {
+			Ok(track) if subsonic_ctx.visibility.allows_track(&track) => Some(track.duration),
 			_ => {
 				metrics.record_playback_outcome("not_found");
 				return HttpResponse::NotFound().finish();
 			}
-		};
-		drop(track);
-	}
+		}
+	};
 
 	let quality = resolve_stream_quality(query.max_bit_rate, query.format.as_deref());
 	let playback_info = match api.get_stream_url(id, quality).await {
@@ -1027,7 +1089,8 @@ pub async fn stream(
 		.get(header::RANGE)
 		.and_then(|v| v.to_str().ok());
 
-	build_media_response(
+	let duration = stream_duration(seconds, &manifest);
+	let mut response = build_media_response(
 		default_media_client(),
 		manifest,
 		MediaResponseOptions {
@@ -1039,7 +1102,9 @@ pub async fn stream(
 		},
 		ChunkFetchConfig::DEFAULT,
 	)
-	.await
+	.await;
+	apply_stream_headers(&mut response, duration);
+	response
 }
 
 #[derive(Deserialize)]
@@ -1079,7 +1144,7 @@ pub async fn get_lyrics(
 	let mut subsonic_lyrics = crate::api::subsonic::models::SubsonicLyrics {
 		artist: q.artist,
 		title: q.title,
-		value: String::new(),
+		value: LyricsText::Plain(String::new()),
 	};
 
 	if let Some(id) = track_id {
@@ -1093,11 +1158,7 @@ pub async fn get_lyrics(
 				.is_ok_and(|track| subsonic_ctx.visibility.allows_track(&track))
 		};
 		if allowed && let Ok(lyrics) = api.get_lyrics_arc(id).await {
-			subsonic_lyrics.value = if !lyrics.subtitles.is_empty() {
-				lyrics.subtitles.clone()
-			} else {
-				lyrics.lyrics.clone()
-			};
+			subsonic_lyrics.value = plain_lyrics(lyrics);
 		}
 	}
 
@@ -1427,6 +1488,61 @@ mod tests {
 	}
 
 	#[::core::prelude::v1::test]
+	fn stream_headers_report_available_duration_on_whole_and_partial_streams() {
+		let bts = ParsedManifest::Bts {
+			urls: Vec::new(),
+			mime_type: None,
+		};
+		let mut partial = HttpResponse::PartialContent().finish();
+		apply_stream_headers(&mut partial, stream_duration(Some(135), &bts));
+		assert_eq!(
+			partial
+				.headers()
+				.get("x-content-duration")
+				.and_then(|v| v.to_str().ok()),
+			Some("135")
+		);
+		assert_eq!(
+			partial
+				.headers()
+				.get(header::X_CONTENT_TYPE_OPTIONS)
+				.and_then(|v| v.to_str().ok()),
+			Some("nosniff")
+		);
+
+		let dash = |timescale| ParsedManifest::Dash {
+			urls: Vec::new(),
+			mime_type: "audio/flac".into(),
+			remux_flac: Some(crate::tidal::media::FlacRemux {
+				ticks: 120_000,
+				timescale,
+			}),
+		};
+		let mut whole = HttpResponse::Ok().finish();
+		apply_stream_headers(&mut whole, stream_duration(None, &dash(48_000)));
+		assert_eq!(
+			whole
+				.headers()
+				.get("x-content-duration")
+				.and_then(|v| v.to_str().ok()),
+			Some("2.5")
+		);
+		assert!(stream_duration(Some(0), &dash(0)).is_none());
+		assert!(stream_duration(Some(-1), &bts).is_none());
+		let mut unknown = HttpResponse::Ok().finish();
+		apply_stream_headers(&mut unknown, stream_duration(None, &bts));
+		assert!(
+			unknown
+				.headers()
+				.contains_key(header::X_CONTENT_TYPE_OPTIONS)
+		);
+		assert!(!unknown.headers().contains_key("x-content-duration"));
+		let mut error = HttpResponse::TooManyRequests().finish();
+		apply_stream_headers(&mut error, stream_duration(Some(135), &bts));
+		assert!(!error.headers().contains_key("x-content-duration"));
+	}
+
+	#[::core::prelude::v1::test]
 	fn test_stream_query_deserialization() {
 		let q: StreamQuery =
 			serde_qs::from_str("id=12345&maxBitRate=320&format=raw&u=alice&v=1.16.1").unwrap();
@@ -1513,6 +1629,34 @@ mod tests {
 	}
 
 	#[::core::prelude::v1::test]
+	fn legacy_lyrics_prefer_shared_plain_text_and_strip_subtitle_timing() {
+		let cached = Arc::new(Lyrics {
+			lyrics: "\u{feff}alpha\n\nbeta".into(),
+			subtitles: "[00:02]other".into(),
+			..Default::default()
+		});
+		let text = plain_lyrics(Arc::clone(&cached));
+		assert!(matches!(&text, LyricsText::Cached(shared) if Arc::ptr_eq(shared, &cached)));
+		assert_eq!(text.as_str(), "alpha\n\nbeta");
+		assert_eq!(
+			serde_json::to_value(&text).expect("serializable text"),
+			"alpha\n\nbeta"
+		);
+		let fallback = plain_lyrics(Arc::new(Lyrics {
+			lyrics: "\u{feff} \n".into(),
+			subtitles: "[ar:artist]\n[00:02][00:04] beta\n[00:03]gamma".into(),
+			..Default::default()
+		}));
+		assert_eq!(fallback.as_str(), "beta\ngamma\nbeta");
+		let mixed = plain_lyrics(Arc::new(Lyrics {
+			subtitles: "[00:02]beta\n[Bridge]\n[00:03]gamma".into(),
+			..Default::default()
+		}));
+		assert_eq!(mixed.as_str(), "beta\n[Bridge]\ngamma");
+		assert!(plain_lyrics(Arc::default()).as_str().is_empty());
+	}
+
+	#[::core::prelude::v1::test]
 	fn test_parse_lrc_lines_synced_and_plain_fallback() {
 		let synced = "\u{feff}[ti:Sample Song]\n\
 			[ar:Sample Artist]\n\
@@ -1533,7 +1677,6 @@ mod tests {
 			]
 		);
 
-		// Multiple timestamps on one line expand and sort chronologically
 		let repeated = "[00:10.00][01:20.50] Chorus\n[00:25.25] Verse\n";
 		assert_eq!(
 			parse_lrc_lines(repeated),
@@ -1544,7 +1687,6 @@ mod tests {
 			]
 		);
 
-		// Plain-text fallback preserves lines including non-metadata brackets like [Chorus]
 		let plain = "[Chorus]\nHello world\n\nSecond verse\r\n";
 		assert_eq!(
 			parse_lrc_lines(plain),
@@ -1555,7 +1697,6 @@ mod tests {
 			]
 		);
 
-		// Empty / whitespace input returns empty
 		assert!(parse_lrc_lines("   \n\t\n").is_empty());
 
 		// Invalid timestamps fall back to plain text instead of panicking
