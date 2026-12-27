@@ -1671,7 +1671,6 @@ mod tests {
 			),
 			"04 - Track Four.flac"
 		);
-		// Fallback to index + 1 when track_number <= 0 or track is None
 		assert_eq!(
 			format_zip_track_filename(None, 2, "Untitled", "flac", false, &mut used),
 			"03 - Untitled.flac"

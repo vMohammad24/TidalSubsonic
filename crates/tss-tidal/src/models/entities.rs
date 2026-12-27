@@ -1,7 +1,8 @@
 use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, TRACK_CACHE};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Album {
 	pub id: i64,
@@ -33,7 +34,7 @@ pub struct Album {
 	pub genre: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Artist {
 	pub id: i64,
@@ -56,7 +57,7 @@ pub struct ArtistBio {
 	pub summary: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Track {
 	pub id: i64,
@@ -94,7 +95,7 @@ pub struct Track {
 	pub version: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MediaMetadata {
 	pub tags: Option<Vec<String>>,
@@ -749,6 +750,19 @@ impl MixPlaylistInfo {
 	}
 }
 
+pub(crate) fn share_cached_arc<T: PartialEq + Send + Sync + 'static>(
+	cache: &moka::sync::Cache<i64, Arc<T>>,
+	id: i64,
+	item: Arc<T>,
+) -> Arc<T> {
+	let cached = cache.get_with_by_ref(&id, || Arc::clone(&item));
+	if Arc::ptr_eq(&cached, &item) || *cached == *item {
+		cached
+	} else {
+		item
+	}
+}
+
 macro_rules! impl_cacheable {
 	($type:ty, $cache_static:ident) => {
 		impl $type {
@@ -776,13 +790,9 @@ macro_rules! impl_cacheable {
 				$cache_static.insert(item.id, item);
 			}
 
-			pub fn into_cached_arc(mut self) -> std::sync::Arc<Self> {
+			pub fn into_cached_arc(mut self) -> Arc<Self> {
 				self.shrink_for_cache();
-				let item = std::sync::Arc::new(self);
-				if !$cache_static.contains_key(&item.id) {
-					$cache_static.insert(item.id, std::sync::Arc::clone(&item));
-				}
-				item
+				share_cached_arc(&$cache_static, self.id, Arc::new(self))
 			}
 		}
 	};

@@ -1,7 +1,8 @@
-use super::{ConfigurableTtlExpiry, TidalApi, clamp_weight};
+use super::{ConfigurableTtlExpiry, TRACK_CACHE, TidalApi, clamp_weight};
 use crate::error::TidalError;
-use crate::models::Track;
+use crate::models::{SearchResultItems, Track, share_cached_arc};
 use moka::future::Cache;
+use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
 
 const PAGE_SIZE: u32 = 500;
@@ -9,7 +10,27 @@ const MAX_PAGES: usize = 20;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 type AlbumTracks = Arc<[Arc<Track>]>;
-type CacheKey = (Option<i64>, Arc<str>, i64);
+type CacheKey = (i64, Arc<str>, i64);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AlbumTrackPage {
+	items: Vec<Track>,
+	limit: Option<i32>,
+	offset: Option<i32>,
+	total_number_of_items: Option<i32>,
+}
+
+impl From<AlbumTrackPage> for SearchResultItems<Track> {
+	fn from(page: AlbumTrackPage) -> Self {
+		Self {
+			items: page.items,
+			limit: page.limit,
+			offset: page.offset,
+			total_number_of_items: page.total_number_of_items,
+		}
+	}
+}
 
 static ALBUM_TRACKS: LazyLock<Cache<CacheKey, AlbumTracks>> = LazyLock::new(|| {
 	Cache::builder()
@@ -33,13 +54,22 @@ impl TidalApi {
 		&self,
 		album_id: i64,
 	) -> Result<Arc<[Arc<Track>]>, Arc<TidalError>> {
-		let key = (self.user_id(), self.session.country_code_arc(), album_id);
+		let Some(user_id) = self.user_id().filter(|&id| id > 0) else {
+			return Ok(self.fetch_album_tracks(album_id).await?.into());
+		};
+		let key = (user_id, self.session.country_code_arc(), album_id);
 		ALBUM_TRACKS
-			.try_get_with(key, self.fetch_album_tracks(album_id))
+			.try_get_with(key, async {
+				let tracks = self.fetch_album_tracks(album_id).await?;
+				Ok(tracks
+					.into_iter()
+					.map(|track| share_cached_arc(&TRACK_CACHE, track.id, track))
+					.collect())
+			})
 			.await
 	}
 
-	async fn fetch_album_tracks(&self, album_id: i64) -> Result<AlbumTracks, TidalError> {
+	async fn fetch_album_tracks(&self, album_id: i64) -> Result<Vec<Arc<Track>>, TidalError> {
 		let mut tracks = Vec::new();
 		let mut total = None;
 		for _ in 0..MAX_PAGES {
@@ -63,25 +93,22 @@ impl TidalApi {
 				total = Some(count);
 			}
 			let next = offset + received;
-			if (next == 0 && total.is_none())
-				|| total.is_some_and(|count| next > count || (received == 0 && next < count))
-			{
+			if total.is_some_and(|count| next > count || (received == 0 && next < count)) {
 				return Err(TidalError::Unexpected("Incomplete album track list".into()));
 			}
-			if offset == 0 {
-				tracks = page.items;
-				if let Some(count) = total {
-					tracks.reserve(count - next);
-				}
-			} else {
-				tracks.extend(page.items);
+			if let Some(count) = total {
+				tracks.reserve(count - offset);
 			}
+			tracks.extend(page.items.into_iter().map(|mut track| {
+				track.shrink_for_cache();
+				Arc::new(track)
+			}));
 			let limit = page
 				.limit
 				.filter(|&n| n > 0)
 				.map_or(PAGE_SIZE, |n| n as u32);
 			if total.map_or(received < limit as usize, |n| n == next) {
-				return Ok(tracks.into_iter().map(Track::into_cached_arc).collect());
+				return Ok(tracks);
 			}
 		}
 		Err(TidalError::Unexpected("Too many album track pages".into()))
@@ -92,9 +119,16 @@ impl TidalApi {
 mod tests {
 	use super::super::tests::browsing_api;
 	use super::*;
-	use crate::api::TRACK_CACHE;
 	use crate::session::test_http::{MockRequest, MockResponse, MockServer};
 	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	fn album_api(server: &MockServer, country: &str, user: i64) -> TidalApi {
+		let mut api = browsing_api(server, country);
+		Arc::get_mut(&mut api.session)
+			.expect("unique session")
+			.user_id = Some(user);
+		api
+	}
 
 	#[tokio::test]
 	async fn album_tracks_coalesce_and_keep_disc_order_across_pages() {
@@ -122,7 +156,7 @@ mod tests {
 			}
 		})
 		.await;
-		let api = browsing_api(&server, "TRACKS_ORDER");
+		let api = album_api(&server, "TRACKS_ORDER", 1);
 		let (a, b) = tokio::join!(api.album_tracks_arc(971010), api.album_tracks_arc(971010));
 		let (a, b) = (a.expect("album"), b.expect("coalesced request"));
 		let cached = api.album_tracks_arc(971010).await.expect("cached");
@@ -158,7 +192,7 @@ mod tests {
 			}
 		})
 		.await;
-		let api = browsing_api(&server, "TRACKS_RETRY");
+		let api = album_api(&server, "TRACKS_RETRY", 1);
 		assert!(api.album_tracks_arc(971020).await.is_err());
 		assert!(!TRACK_CACHE.contains_key(&971021));
 		assert!(api.album_tracks_arc(971020).await.is_err());
@@ -184,7 +218,7 @@ mod tests {
 			}
 		})
 		.await;
-		let api = browsing_api(&server, "TRACKS_MALFORMED");
+		let api = album_api(&server, "TRACKS_MALFORMED", 1);
 		assert!(api.album_tracks_arc(971040).await.is_err());
 		assert!(api.album_tracks_arc(971040).await.is_err());
 		assert!(
@@ -200,6 +234,80 @@ mod tests {
 				.is_empty()
 		);
 		assert_eq!(calls.load(Ordering::SeqCst), 3);
+	}
+
+	#[tokio::test]
+	async fn missing_items_cannot_finish_an_album_but_an_empty_array_can() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				if req.path.contains("offset=0") {
+					return MockResponse::json(200, r#"{"limit":1,"items":[{"id":971051}]}"#);
+				}
+				assert!(req.path.contains("offset=1"));
+				let body = if call == 1 { "{}" } else { r#"{"items":[]}"# };
+				MockResponse::json(200, body)
+			}
+		})
+		.await;
+		let api = album_api(&server, "TRACKS_END", 1);
+		assert!(api.album_tracks_arc(971050).await.is_err());
+		assert!(!TRACK_CACHE.contains_key(&971051));
+		let tracks = api.album_tracks_arc(971050).await.expect("complete retry");
+		let cached = api.album_tracks_arc(971050).await.expect("cached");
+		assert_eq!(tracks.len(), 1);
+		assert!(Arc::ptr_eq(&tracks, &cached));
+		assert_eq!(calls.load(Ordering::SeqCst), 4);
+	}
+
+	#[tokio::test]
+	async fn unidentified_sessions_do_not_share_albums_or_publish_tracks() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |_: MockRequest| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			async move { MockResponse::json(200, r#"{"items":[{"id":971061}]}"#) }
+		})
+		.await;
+		for _ in 0..2 {
+			let api = browsing_api(&server, "TRACKS_ANONYMOUS");
+			let tracks = api.album_tracks_arc(971060).await.expect("uncached");
+			assert_eq!(tracks.len(), 1);
+		}
+		assert!(!TRACK_CACHE.contains_key(&971061));
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
+	async fn album_shares_only_tracks_with_identical_metadata() {
+		let server = MockServer::start(move |_: MockRequest| async move {
+			MockResponse::json(
+				200,
+				r#"{"items":[{"id":971071},{"id":971072,"album":{"id":971070}},
+				{"id":971073,"mediaMetadata":{"tags":["HIRES_LOSSLESS"]}}]}"#,
+			)
+		})
+		.await;
+		let loose = [971071, 971072, 971073].map(|id| {
+			Track {
+				id,
+				..Track::default()
+			}
+			.into_cached_arc()
+		});
+		let api = album_api(&server, "TRACKS_MATCH", 1);
+		let tracks = api.album_tracks_arc(971070).await.expect("album");
+		assert!(Arc::ptr_eq(&tracks[0], &loose[0]));
+		assert!(!Arc::ptr_eq(&tracks[1], &loose[1]));
+		assert_eq!(tracks[1].album.id, 971070);
+		assert!(!Arc::ptr_eq(&tracks[2], &loose[2]));
+		assert!(tracks[2].media_metadata.is_some());
+		for track in loose {
+			let cached = TRACK_CACHE.get(&track.id).expect("loose track");
+			assert!(Arc::ptr_eq(&track, &cached));
+		}
 	}
 
 	#[tokio::test]
@@ -221,10 +329,7 @@ mod tests {
 			("TRACKS_B", 1, "1"),
 			("TRACKS_B", 2, "2"),
 		] {
-			let mut api = browsing_api(&server, country);
-			Arc::get_mut(&mut api.session)
-				.expect("unique session")
-				.user_id = Some(user);
+			let api = album_api(&server, country, user);
 			let tracks = api.album_tracks_arc(971030).await.expect("scoped album");
 			assert_eq!(tracks[0].title, title);
 		}

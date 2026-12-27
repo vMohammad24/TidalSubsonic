@@ -1003,7 +1003,7 @@ impl TidalApi {
 		let mut limit_buf = IntBuf::new();
 		let mut offset_buf = IntBuf::new();
 		self.session
-			.request::<crate::tidal::models::SearchResultItems<Track>>(
+			.request::<album_tracks::AlbumTrackPage>(
 				Method::GET,
 				path.as_str(),
 				Some(&[
@@ -1014,6 +1014,7 @@ impl TidalApi {
 				ApiVersion::V1,
 			)
 			.await
+			.map(Into::into)
 	}
 
 	pub async fn get_artist_albums(
