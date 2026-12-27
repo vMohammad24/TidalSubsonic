@@ -1762,7 +1762,6 @@ mod tests {
 			assert_eq!(opts.session_id.as_deref(), Some("keep_sid"));
 		}
 
-		// Timeout during refresh must also preserve stored tokens.
 		let slow_server = MockServer::start(move |_req: MockRequest| async move {
 			tokio::time::sleep(Duration::from_millis(300)).await;
 			MockResponse::json(
@@ -1800,7 +1799,6 @@ mod tests {
 			assert_eq!(opts.session_id.as_deref(), Some("keep_sid"));
 		}
 
-		// Transport error (connection refused) must also preserve stored tokens.
 		let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let dead_addr = dead_listener.local_addr().unwrap();
 		drop(dead_listener);
@@ -1932,7 +1930,6 @@ mod tests {
 		assert_eq!(res["recovered"], true);
 		assert_eq!(attempts.load(Ordering::SeqCst), 4);
 
-		// Verify Retry-After: 1 on 429 delays retry by at least ~1s.
 		let rl_attempts = Arc::new(AtomicUsize::new(0));
 		let rl_attempts_srv = Arc::clone(&rl_attempts);
 		let rl_server = MockServer::start(move |_req: MockRequest| {

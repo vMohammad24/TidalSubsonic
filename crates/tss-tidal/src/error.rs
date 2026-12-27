@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use thiserror::Error;
 
 #[cfg(feature = "actix-web")]
@@ -33,6 +34,21 @@ pub enum TidalError {
 	Unexpected(String),
 }
 
+impl TidalError {
+	pub fn from_shared(error: Arc<Self>) -> Self {
+		Arc::try_unwrap(error).unwrap_or_else(|error| match error.as_ref() {
+			Self::Authentication(message) => Self::Authentication(message.clone()),
+			Self::ResourceNotFound(kind, id) => Self::ResourceNotFound(kind.clone(), id.clone()),
+			Self::RateLimit => Self::RateLimit,
+			Self::RateLimitAfter(seconds) => Self::RateLimitAfter(*seconds),
+			Self::PaymentRequired => Self::PaymentRequired,
+			Self::ApiError(status, message) => Self::ApiError(*status, message.clone()),
+			Self::Unexpected(message) => Self::Unexpected(message.clone()),
+			Self::Http(_) | Self::Parse(_) => Self::Unexpected(error.to_string()),
+		})
+	}
+}
+
 #[cfg(feature = "actix-web")]
 impl ResponseError for TidalError {
 	fn status_code(&self) -> StatusCode {
@@ -61,6 +77,25 @@ impl ResponseError for TidalError {
 		response.json(ErrorBody {
 			error: self.to_string(),
 		})
+	}
+}
+
+#[cfg(test)]
+mod shared_tests {
+	use super::*;
+
+	#[test]
+	fn shared_errors_keep_retry_information_and_unique_errors_keep_their_source() {
+		let rate_limit = Arc::new(TidalError::RateLimitAfter(42));
+		assert!(matches!(
+			TidalError::from_shared(Arc::clone(&rate_limit)),
+			TidalError::RateLimitAfter(42)
+		));
+		let invalid = serde_json::from_str::<bool>("?").expect_err("invalid JSON");
+		assert!(matches!(
+			TidalError::from_shared(Arc::new(TidalError::Parse(invalid))),
+			TidalError::Parse(_)
+		));
 	}
 }
 
