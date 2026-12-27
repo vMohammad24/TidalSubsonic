@@ -12,6 +12,7 @@ use crate::api::subsonic::models::{
 	MusicFolders, SimilarSongs, SubsonicResponseWrapper, TopSongs,
 };
 use crate::api::subsonic::response::{ApiResult, SubsonicResponder};
+use crate::api::subsonic::visibility::VisibilityPolicy;
 use crate::api::subsonic::{mapping, middleware::SubsonicContext};
 use crate::tidal::api::{
 	ALBUM_CACHE, ARTIST_ALBUM_COUNT_CACHE, ARTIST_CACHE, TRACK_CACHE, TidalApi, collect_pages,
@@ -252,23 +253,35 @@ pub async fn get_top_songs(
 	if id.is_none() && name.is_none() {
 		return SubsonicResponder(SubsonicResponseWrapper::error(10, "Missing artist or id"));
 	}
-	let artist_id = if count == 0 {
-		None
-	} else if let Some(id) = id {
-		id.parse::<i64>().ok()
-	} else if let Some(name) = name {
-		api.search_arc(name, 1, 0)
-			.await
-			.ok()
-			.and_then(|results| results.artists.as_ref()?.items.first().map(|a| a.id))
+	let artist_id = if let Some(id) = id {
+		let Ok(id @ 1..) = id.parse::<i64>() else {
+			return SubsonicResponder(SubsonicResponseWrapper::error(70, "Invalid artist ID"));
+		};
+		Some(id)
+	} else if let Some(name) = name.filter(|_| count > 0) {
+		let results = match api.search_arc(name, 1, 0).await {
+			Ok(results) => results,
+			Err(error) => {
+				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
+			}
+		};
+		results
+			.artists
+			.as_ref()
+			.and_then(|artists| artists.items.first())
+			.map(|a| a.id)
 	} else {
 		None
 	};
 
 	let mut resp = SubsonicResponseWrapper::ok();
-	let song = if let Some(artist_id) = artist_id
-		&& let Ok(top_tracks) = api.get_artist_top_tracks(artist_id, count, 0).await
-	{
+	let song = if let Some(artist_id) = artist_id.filter(|_| count > 0) {
+		let top_tracks = match api.get_artist_top_tracks(artist_id, count, 0).await {
+			Ok(page) => page,
+			Err(error) => {
+				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
+			}
+		};
 		mapping::map_tidal_tracks_batch(
 			top_tracks
 				.items
@@ -287,6 +300,26 @@ pub async fn get_top_songs(
 	SubsonicResponder(resp)
 }
 
+async fn is_track_seed(
+	visibility: &VisibilityPolicy,
+	id: i64,
+	lookup: impl Future<Output = Result<Arc<Track>, TidalError>>,
+) -> Result<bool, TidalError> {
+	let hidden = || TidalError::ResourceNotFound("song".into(), id.to_string());
+	if !visibility.allows_track_id(id) {
+		return Err(hidden());
+	}
+	if visibility.is_empty() {
+		return Ok(true);
+	}
+	match lookup.await {
+		Ok(track) if visibility.allows_track(&track) => Ok(true),
+		Ok(_) => Err(hidden()),
+		Err(TidalError::ResourceNotFound(..)) => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
 async fn recommendations(
 	ctx: &SubsonicContext,
 	id: i64,
@@ -294,17 +327,11 @@ async fn recommendations(
 ) -> Result<SearchResultItems<RecommendationItem>, TidalError> {
 	let api = &ctx.tidal_api;
 	let not_found = || TidalError::ResourceNotFound("song".into(), id.to_string());
-	if !ctx.visibility.allows_track_id(id)
-		|| (!ctx.visibility.is_empty()
-			&& TRACK_CACHE
-				.get(&id)
-				.is_some_and(|t| !ctx.visibility.allows_track(&t)))
-	{
-		return Err(not_found());
-	}
-	match api.get_track_recommendations(id, limit, 0).await {
-		Err(TidalError::ResourceNotFound(..)) => {}
-		result => return result,
+	if is_track_seed(&ctx.visibility, id, api.get_track_arc(id)).await? {
+		match api.get_track_recommendations(id, limit, 0).await {
+			Err(TidalError::ResourceNotFound(..)) => {}
+			result => return result,
+		}
 	}
 	let seeds = if ARTIST_CACHE.contains_key(&id) && !ALBUM_CACHE.contains_key(&id) {
 		api.get_artist_top_tracks(id, 1, 0).await?
@@ -329,7 +356,7 @@ pub async fn get_similar_songs(
 ) -> impl Responder {
 	let limit = query.count.unwrap_or(50).clamp(0, 500) as u32;
 
-	let Ok(track_id) = query.id.parse::<i64>() else {
+	let Ok(track_id @ 1..) = query.id.parse::<i64>() else {
 		return SubsonicResponder(SubsonicResponseWrapper::error(70, "Invalid ID format"));
 	};
 
@@ -2276,6 +2303,50 @@ mod tests {
 			visibility: Default::default(),
 		})
 	}
+
+	#[tokio::test]
+	async fn recommendation_seeds_respect_parent_blocks_even_on_a_cache_miss() {
+		let visibility = VisibilityPolicy::new([20], [30], [40]);
+		let unexpected = || std::future::ready(Err(TidalError::RateLimit));
+		assert!(
+			is_track_seed(&VisibilityPolicy::default(), 1, unexpected())
+				.await
+				.expect("unfiltered")
+		);
+		assert!(matches!(
+			is_track_seed(&visibility, 40, unexpected()).await,
+			Err(TidalError::ResourceNotFound(..))
+		));
+		for (artist, album) in [(20, 10), (10, 30)] {
+			let track = Track {
+				id: 1,
+				artist: TidalArtist {
+					id: artist,
+					..Default::default()
+				},
+				album: TidalAlbum {
+					id: album,
+					..Default::default()
+				},
+				..Default::default()
+			};
+			assert!(matches!(
+				is_track_seed(&visibility, 1, async { Ok(Arc::new(track)) }).await,
+				Err(TidalError::ResourceNotFound(..))
+			));
+		}
+		let missing = async { Err(TidalError::ResourceNotFound("track".into(), "1".into())) };
+		assert!(
+			!is_track_seed(&visibility, 1, missing)
+				.await
+				.expect("album/artist fallback")
+		);
+		assert!(matches!(
+			is_track_seed(&visibility, 1, unexpected()).await,
+			Err(TidalError::RateLimit)
+		));
+	}
+
 	#[actix_web::test]
 	async fn zero_count_responses_use_the_requested_wrapper_without_accessing_tidal() {
 		use actix_web::{App, HttpMessage, dev::Service, test};
@@ -2297,6 +2368,7 @@ mod tests {
 			("/getSimilarSongs?id=1&count=0", "similarSongs"),
 			("/getSimilarSongs2.view?id=1&count=0", "similarSongs2"),
 			("/getTopSongs?id=1&count=0", "topSongs"),
+			("/getTopSongs?artist=Artist&count=0", "topSongs"),
 			("/getTopSongs?artistId=1&count=-1", "topSongs"),
 			("/getRandomSongs?size=0&genre=Jazz", "randomSongs"),
 			("/getSongsByGenre?count=0", "songsByGenre"),
@@ -2306,6 +2378,15 @@ mod tests {
 			let response = &body["subsonic-response"];
 			assert_eq!(response["status"], "ok", "{path} {body}");
 			assert_eq!(response[key]["song"], serde_json::json!([]), "{path}");
+		}
+		for path in [
+			"/getTopSongs?id=invalid",
+			"/getTopSongs?artistId=0",
+			"/getSimilarSongs?id=-1",
+		] {
+			let req = test::TestRequest::get().uri(path).to_request();
+			let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+			assert_eq!(body["subsonic-response"]["error"]["code"], 70, "{path}");
 		}
 	}
 
