@@ -626,7 +626,6 @@ mod tests {
 		let tagged_stream = tag_dash_mp4_stream(init_segment.clone(), rest, &meta)
 			.await
 			.unwrap();
-		// Media segment MUST NOT have been pulled yet — proves zero full-track buffering!
 		assert!(!fetched_media_segment.load(Ordering::SeqCst));
 
 		let out: Vec<u8> = tagged_stream

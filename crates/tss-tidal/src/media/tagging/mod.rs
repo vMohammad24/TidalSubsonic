@@ -236,9 +236,9 @@ impl TrackMetadata {
 		let bpm = track.bpm.filter(|b| b.is_finite() && *b > 0.0);
 
 		let replay_gain = ReplayGain {
-			track_gain: info.track_replay_gain,
+			track_gain: info.track_replay_gain.or(track.replay_gain),
 			track_peak: info.track_peak_amplitude.or(track.peak),
-			album_gain: info.album_replay_gain.or(track.replay_gain),
+			album_gain: info.album_replay_gain,
 			album_peak: info.album_peak_amplitude,
 		};
 
@@ -471,5 +471,32 @@ fn push_unique_performer(list: &mut Vec<String>, name: &str, role: &str) {
 		entry.push_str(role);
 		entry.push(')');
 		list.push(entry);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn catalog_gain_is_a_track_fallback_only() {
+		let track = Track {
+			replay_gain: Some(-7.5),
+			peak: Some(0.92),
+			..Default::default()
+		};
+		let gain = TrackMetadata::from_track(&track, &PlaybackInfo::default(), None).replay_gain;
+		assert_eq!(gain.track_gain, Some(-7.5));
+		assert_eq!(gain.track_peak, Some(0.92));
+		assert_eq!(gain.album_gain, None);
+		assert_eq!(gain.album_peak, None);
+		let info = PlaybackInfo {
+			track_replay_gain: Some(-7.8),
+			album_replay_gain: Some(-5.2),
+			..Default::default()
+		};
+		let gain = TrackMetadata::from_track(&track, &info, None).replay_gain;
+		assert_eq!(gain.track_gain, Some(-7.8));
+		assert_eq!(gain.album_gain, Some(-5.2));
 	}
 }

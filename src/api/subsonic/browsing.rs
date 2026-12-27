@@ -1572,8 +1572,9 @@ pub async fn get_song(
 
 			let starred_lookup = subsonic_ctx.starred_lookup();
 			let starred = starred_lookup.read();
-			let song = mapping::map_tidal_track_ref_with_starred(&track, &starred, None, None);
+			let mut song = mapping::map_tidal_track_ref_with_starred(&track, &starred, None, None);
 			drop(starred);
+			mapping::apply_cached_playback(&mut song, api, track_id);
 
 			let mut resp = SubsonicResponseWrapper::ok();
 			resp.response.song = Some(song);
@@ -1637,7 +1638,7 @@ pub async fn get_music_directory(
 			);
 			let children: Vec<_> = songs
 				.into_iter()
-				.map(|song| Child::from_song(song, folder_id.clone()))
+				.map(|song| Child::from_song(song, &folder_id))
 				.collect();
 			let mut resp = SubsonicResponseWrapper::ok();
 			resp.response.directory = Some(Directory {
@@ -1667,7 +1668,7 @@ pub async fn get_music_directory(
 			);
 			let children: Vec<_> = albums
 				.into_iter()
-				.map(|album| Child::from_album(album, folder_id.clone()))
+				.map(|album| Child::from_album(album, &folder_id))
 				.collect();
 			let mut resp = SubsonicResponseWrapper::ok();
 			resp.response.directory = Some(Directory {

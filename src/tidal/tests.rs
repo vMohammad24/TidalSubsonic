@@ -122,6 +122,6 @@ async fn test_tidal_payload_deserialization_and_mapping() {
 	assert_eq!(song.artist, "The Weeknd");
 	assert_eq!(song.album, "After Hours");
 	assert_eq!(song.bit_rate, 9216);
-	assert_eq!(song.content_type, "audio/mp4");
-	assert_eq!(song.suffix, "m4a");
+	assert_eq!(song.content_type, "audio/flac");
+	assert_eq!(song.suffix, "flac");
 }

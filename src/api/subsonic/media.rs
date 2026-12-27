@@ -1,3 +1,4 @@
+use crate::api::subsonic::mapping::PlaybackProbe;
 use crate::api::subsonic::models::{
 	LyricsLine, LyricsList, StructuredLyrics, SubsonicResponseWrapper,
 };
@@ -369,6 +370,7 @@ fn media_error_to_response(err: ChunkError) -> HttpResponse {
 }
 
 struct HttpMediaStream {
+	probe: Option<PlaybackProbe>,
 	inner: MediaByteStream,
 	metrics: Option<(Arc<Metrics>, &'static str, ActivePlaybackStream)>,
 }
@@ -379,6 +381,9 @@ impl Stream for HttpMediaStream {
 	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
 		match self.inner.as_mut().poll_next(cx) {
 			Poll::Ready(Some(Ok(bytes))) => {
+				if let Some(probe) = self.probe.take() {
+					probe.record(&bytes);
+				}
 				if let Some((metrics, delivery, _)) = &self.metrics {
 					metrics.record_playback_bytes(delivery, bytes.len());
 				}
@@ -400,12 +405,14 @@ fn into_http_body_stream(
 		(metrics, delivery, active)
 	});
 	HttpMediaStream {
+		probe: None,
 		inner: stream,
 		metrics: tracked,
 	}
 }
 
 struct MediaResponseOptions<'a> {
+	probe: Option<PlaybackProbe>,
 	range_header: Option<&'a str>,
 	download_title: Option<&'a str>,
 	metadata: Option<&'a TrackMetadata>,
@@ -444,12 +451,22 @@ async fn build_media_response(
 				}
 			};
 
-			let body_stream = if let Some((metrics, started_at)) = options.metrics {
+			let mut body_stream = if let Some((metrics, started_at)) = options.metrics {
 				metrics.record_playback_started("proxied", started_at);
 				into_http_body_stream(resolved.stream, Some((metrics, "bts")))
 			} else {
 				into_http_body_stream(resolved.stream, None)
 			};
+
+			if let Some(probe) = options.probe {
+				let size = options.metadata.is_none().then_some(resolved.total_size);
+				let probe = probe.with_stream(&resolved.content_type, size);
+				if resolved.range_start == 0 {
+					body_stream.probe = Some(probe);
+				} else {
+					probe.record(&[]);
+				}
+			}
 
 			let mut response = if resolved.is_partial {
 				let mut builder = HttpResponse::PartialContent();
@@ -500,13 +517,16 @@ async fn build_media_response(
 						return media_error_to_response(err);
 					}
 				};
-			let body_stream = if let Some((metrics, started_at)) = options.metrics {
+			let mut body_stream = if let Some((metrics, started_at)) = options.metrics {
 				metrics.record_playback_started("proxied", started_at);
 				into_http_body_stream(dash_stream, Some((metrics, "dash")))
 			} else {
 				into_http_body_stream(dash_stream, None)
 			};
 
+			body_stream.probe = options
+				.probe
+				.map(|probe| probe.with_stream(&mime_type, None));
 			let mut response = HttpResponse::Ok();
 			if let Some(title) = options.download_title {
 				response.append_header((
@@ -626,6 +646,7 @@ async fn build_single_track_download_response(
 		client,
 		manifest,
 		MediaResponseOptions {
+			probe: PlaybackProbe::new(api.user_id(), fallback_id, Quality::HiRes, &playback_info),
 			range_header,
 			download_title: Some(download_title),
 			metadata: metadata.as_ref(),
@@ -888,6 +909,9 @@ pub async fn download(
 			else {
 				continue;
 			};
+			let mut probe =
+				PlaybackProbe::new(api.user_id(), track.id, Quality::HiRes, &playback_info)
+					.map(|p| p.with_stream(&opened.content_type, None));
 			drop(metadata);
 			drop(playback_info);
 
@@ -908,6 +932,9 @@ pub async fn download(
 				while let Some(chunk) = track_stream.next().await {
 					match chunk {
 						Ok(bytes) => {
+							if let Some(probe) = probe.take() {
+								probe.record(&bytes);
+							}
 							if writer.write_all(&bytes).await.is_err() {
 								return;
 							}
@@ -1004,6 +1031,7 @@ pub async fn stream(
 		default_media_client(),
 		manifest,
 		MediaResponseOptions {
+			probe: PlaybackProbe::new(api.user_id(), id, quality, &playback_info),
 			range_header,
 			download_title: None,
 			metadata: None,
@@ -1629,6 +1657,7 @@ mod tests {
 				mime_type: None,
 			},
 			MediaResponseOptions {
+				probe: None,
 				range_header: None,
 				download_title: None,
 				metadata: None,
@@ -1653,6 +1682,7 @@ mod tests {
 				mime_type: None,
 			},
 			MediaResponseOptions {
+				probe: None,
 				range_header: Some("bytes=100-599"),
 				download_title: Some("my:track"),
 				metadata: None,
@@ -1680,6 +1710,7 @@ mod tests {
 				mime_type: None,
 			},
 			MediaResponseOptions {
+				probe: None,
 				range_header: Some("bytes=-256"),
 				download_title: None,
 				metadata: None,
@@ -1699,6 +1730,7 @@ mod tests {
 				mime_type: None,
 			},
 			MediaResponseOptions {
+				probe: None,
 				range_header: Some(&format!("bytes={total_len}-")),
 				download_title: None,
 				metadata: None,
@@ -1719,6 +1751,7 @@ mod tests {
 				mime_type: None,
 			},
 			MediaResponseOptions {
+				probe: None,
 				range_header: Some("bytes=0-10, 20-30"),
 				download_title: None,
 				metadata: None,
@@ -1739,6 +1772,7 @@ mod tests {
 				remux_flac: None,
 			},
 			MediaResponseOptions {
+				probe: None,
 				range_header: None,
 				download_title: Some("dash/track"),
 				metadata: None,

@@ -889,7 +889,6 @@ mod tests {
 		assert!(after_a.windows(14).any(|w| w == b"TITLE=SongAAAA"));
 		assert!(after_a.ends_with(b"\xff\xf8audio_payload_bytes"));
 
-		// Same exact byte length replacement must still update in-place.
 		let meta_b = TrackMetadata::default().with_tag("TITLE", "SongBBBB");
 		tag_file(&path, &meta_b).unwrap();
 		let after_b = std::fs::read(&path).unwrap();
@@ -898,7 +897,6 @@ mod tests {
 		assert!(!after_b.windows(14).any(|w| w == b"TITLE=SongAAAA"));
 		assert!(after_b.ends_with(b"\xff\xf8audio_payload_bytes"));
 
-		// Re-tagging with identical metadata is a safe no-op.
 		tag_file(&path, &meta_b).unwrap();
 		assert_eq!(std::fs::read(&path).unwrap(), after_b);
 

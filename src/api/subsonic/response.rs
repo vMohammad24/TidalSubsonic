@@ -1330,7 +1330,7 @@ mod tests {
 			suffix: Cow::Borrowed("flac"),
 			content_type: Cow::Borrowed("audio/flac"),
 			year: Some(2024),
-			genre: Some("LO".to_string()),
+			media_type: Cow::Borrowed("song"),
 			starred: None,
 			path: Some("tidal/track/10".to_string()),
 			play_count: Some(0),
@@ -1341,13 +1341,15 @@ mod tests {
 				track_gain: None,
 				track_peak: Some(0.95),
 				album_gain: Some(-7.2),
+				album_peak: None,
 			}),
+			..Default::default()
 		};
 		let album = Album {
 			id: "20".to_string(),
 			is_dir: true,
 			name: "Album".to_string(),
-			title: Some("Album".to_string()),
+			media_type: Cow::Borrowed("album"),
 			artist: "Artist".to_string(),
 			artist_id: "30".to_string(),
 			cover_art: "cov-1".to_string(),
@@ -1358,6 +1360,7 @@ mod tests {
 			starred: None,
 			explicit_status: Some(Cow::Borrowed("clean")),
 			song: None,
+			..Default::default()
 		};
 		let artist = Artist {
 			id: "30".to_string(),
@@ -1367,6 +1370,7 @@ mod tests {
 			starred: None,
 			artist_image_url: None,
 			user_rating: Some(0),
+			roles: Vec::new(),
 			album: None,
 		};
 
@@ -1462,7 +1466,7 @@ mod tests {
 			suffix: Cow::Borrowed("flac"),
 			content_type: Cow::Borrowed("audio/flac"),
 			year: Some(2013),
-			genre: Some("LO|HL".to_string()),
+			media_type: Cow::Borrowed("song"),
 			starred: Some("2025-01-01T00:00:00+00:00".to_string()),
 			path: Some("tidal/track/100".to_string()),
 			play_count: Some(0),
@@ -1473,13 +1477,15 @@ mod tests {
 				track_gain: None,
 				track_peak: Some(0.98),
 				album_gain: Some(-8.6),
+				album_peak: None,
 			}),
+			..Default::default()
 		};
 		let album = Album {
 			id: "200".to_string(),
 			is_dir: true,
 			name: "Random Access Memories".to_string(),
-			title: Some("Random Access Memories".to_string()),
+			media_type: Cow::Borrowed("album"),
 			artist: "Daft Punk".to_string(),
 			artist_id: "300".to_string(),
 			cover_art: "cov-uuid".to_string(),
@@ -1490,6 +1496,7 @@ mod tests {
 			starred: None,
 			explicit_status: Some(Cow::Borrowed("clean")),
 			song: Some(vec![song.clone()]),
+			..Default::default()
 		};
 		let artist = Artist {
 			id: "300".to_string(),
@@ -1501,6 +1508,7 @@ mod tests {
 				"https://resources.tidal.com/images/art/uuid/750x750.jpg".into(),
 			),
 			user_rating: Some(0),
+			roles: Vec::new(),
 			album: None,
 		};
 

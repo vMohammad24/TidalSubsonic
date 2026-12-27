@@ -28,6 +28,9 @@ pub struct Album {
 	pub upc: Option<String>,
 	#[serde(rename = "type")]
 	pub album_type: Option<String>,
+	pub version: Option<String>,
+	pub is_compilation: Option<bool>,
+	pub genre: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -86,6 +89,8 @@ pub struct Track {
 	pub isrc: Option<String>,
 	pub copyright: Option<String>,
 	pub bpm: Option<f64>,
+	pub genre: Option<String>,
+	pub contributors: Option<Vec<TrackContributor>>,
 	pub version: Option<String>,
 }
 
@@ -317,6 +322,13 @@ pub struct PlaybackInfo {
 	pub album_replay_gain: Option<f64>,
 	#[serde(rename = "albumPeakAmplitude")]
 	pub album_peak_amplitude: Option<f64>,
+	pub bit_depth: Option<u32>,
+	#[serde(alias = "samplingRate")]
+	pub sample_rate: Option<u32>,
+	#[serde(alias = "channels")]
+	pub channel_count: Option<u32>,
+	#[serde(alias = "bitrate")]
+	pub bit_rate: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -472,6 +484,8 @@ impl Album {
 			+ opt_string_bytes(&self.copyright)
 			+ opt_string_bytes(&self.upc)
 			+ opt_string_bytes(&self.album_type)
+			+ opt_string_bytes(&self.version)
+			+ opt_string_bytes(&self.genre)
 	}
 
 	pub(crate) fn estimated_bytes(&self) -> usize {
@@ -487,6 +501,9 @@ impl Track {
 		}
 		shrink_vec(&mut self.artists);
 		self.album.shrink_for_cache();
+		if let Some(contributors) = &mut self.contributors {
+			shrink_vec(contributors);
+		}
 		if let Some(modes) = &mut self.audio_modes {
 			shrink_vec(modes);
 		}
@@ -514,6 +531,14 @@ impl Track {
 			+ opt_string_bytes(&self.isrc)
 			+ opt_string_bytes(&self.copyright)
 			+ opt_string_bytes(&self.version)
+			+ opt_string_bytes(&self.genre)
+			+ self.contributors.as_ref().map_or(0, |contributors| {
+				contributors.capacity() * std::mem::size_of::<TrackContributor>()
+					+ contributors
+						.iter()
+						.map(|c| c.name.capacity() + c.role.capacity())
+						.sum::<usize>()
+			})
 	}
 
 	pub(crate) fn estimated_bytes(&self) -> usize {

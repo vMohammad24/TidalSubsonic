@@ -79,177 +79,55 @@ pub struct OpenSubsonicExtension {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(untagged)]
 pub enum Child {
+	Song(Box<Song>),
+	Album(Box<Album>),
 	Artist(ArtistNode),
-	Album(AlbumNode),
-	Song(Box<SongNode>),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ArtistNode {
-	#[serde(rename = "@id")]
+	#[serde(flatten, with = "directory_artist_id")]
 	pub id: String,
-	#[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
-	pub parent: Option<Cow<'static, str>>,
-	#[serde(rename = "@title")]
+	#[serde(rename = "@parent")]
+	pub parent: Cow<'static, str>,
+	#[serde(flatten, with = "directory_artist_name")]
 	pub title: String,
-	#[serde(rename = "@artist", skip_serializing_if = "Option::is_none")]
-	pub artist: Option<String>,
 	#[serde(rename = "@isDir")]
 	pub is_dir: bool,
-	#[serde(rename = "@coverArt", skip_serializing_if = "Option::is_none")]
-	pub cover_art: Option<String>,
-	#[serde(rename = "@artistId", skip_serializing_if = "Option::is_none")]
-	pub artist_id: Option<String>,
+	#[serde(rename = "@coverArt")]
+	pub cover_art: String,
 	#[serde(rename = "@starred", skip_serializing_if = "Option::is_none")]
 	pub starred: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct AlbumNode {
-	#[serde(rename = "@id")]
-	pub id: String,
-	#[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
-	pub parent: Option<Cow<'static, str>>,
-	#[serde(rename = "@title")]
-	pub title: String,
-	#[serde(rename = "@artist", skip_serializing_if = "Option::is_none")]
-	pub artist: Option<String>,
-	#[serde(rename = "@isDir")]
-	pub is_dir: bool,
-	#[serde(rename = "@coverArt", skip_serializing_if = "Option::is_none")]
-	pub cover_art: Option<String>,
-	#[serde(rename = "@duration", skip_serializing_if = "Option::is_none")]
-	pub duration: Option<i64>,
-	#[serde(rename = "@artistId", skip_serializing_if = "Option::is_none")]
-	pub artist_id: Option<String>,
-	#[serde(rename = "@year", skip_serializing_if = "Option::is_none")]
-	pub year: Option<i32>,
-	#[serde(rename = "@starred", skip_serializing_if = "Option::is_none")]
-	pub starred: Option<String>,
-	#[serde(rename = "@created", skip_serializing_if = "Option::is_none")]
-	pub created: Option<String>,
-	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
-	pub explicit_status: Option<Cow<'static, str>>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct SongNode {
-	#[serde(rename = "@id")]
-	pub id: String,
-	#[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
-	pub parent: Option<Cow<'static, str>>,
-	#[serde(rename = "@title")]
-	pub title: String,
-	#[serde(rename = "@album", skip_serializing_if = "Option::is_none")]
-	pub album: Option<String>,
-	#[serde(rename = "@artist", skip_serializing_if = "Option::is_none")]
-	pub artist: Option<String>,
-	#[serde(rename = "@isDir")]
-	pub is_dir: bool,
-	#[serde(rename = "@isVideo", skip_serializing_if = "Option::is_none")]
-	pub is_video: Option<bool>,
-	#[serde(rename = "@type", skip_serializing_if = "Option::is_none")]
-	pub type_: Option<Cow<'static, str>>,
-	#[serde(rename = "@coverArt", skip_serializing_if = "Option::is_none")]
-	pub cover_art: Option<String>,
-	#[serde(rename = "@duration", skip_serializing_if = "Option::is_none")]
-	pub duration: Option<i64>,
-	#[serde(rename = "@bitRate", skip_serializing_if = "Option::is_none")]
-	pub bit_rate: Option<i32>,
-	#[serde(rename = "@track", skip_serializing_if = "Option::is_none")]
-	pub track: Option<i32>,
-	#[serde(rename = "@albumId", skip_serializing_if = "Option::is_none")]
-	pub album_id: Option<String>,
-	#[serde(rename = "@artistId", skip_serializing_if = "Option::is_none")]
-	pub artist_id: Option<String>,
-	#[serde(rename = "@size", skip_serializing_if = "Option::is_none")]
-	pub size: Option<i64>,
-	#[serde(rename = "@suffix", skip_serializing_if = "Option::is_none")]
-	pub suffix: Option<Cow<'static, str>>,
-	#[serde(rename = "@contentType", skip_serializing_if = "Option::is_none")]
-	pub content_type: Option<Cow<'static, str>>,
-	#[serde(rename = "@year", skip_serializing_if = "Option::is_none")]
-	pub year: Option<i32>,
-	#[serde(rename = "@genre", skip_serializing_if = "Option::is_none")]
-	pub genre: Option<String>,
-	#[serde(rename = "@starred", skip_serializing_if = "Option::is_none")]
-	pub starred: Option<String>,
-	#[serde(rename = "@path", skip_serializing_if = "Option::is_none")]
-	pub path: Option<String>,
-	#[serde(rename = "@playCount", skip_serializing_if = "Option::is_none")]
-	pub play_count: Option<i32>,
-	#[serde(rename = "@discNumber", skip_serializing_if = "Option::is_none")]
-	pub disc_number: Option<i32>,
-	#[serde(rename = "@created", skip_serializing_if = "Option::is_none")]
-	pub created: Option<String>,
-	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
-	pub explicit_status: Option<Cow<'static, str>>,
-	#[serde(rename = "replayGain", skip_serializing_if = "Option::is_none")]
-	pub replay_gain: Option<ReplayGain>,
+	#[serde(rename = "@userRating", skip_serializing_if = "Option::is_none")]
+	pub user_rating: Option<i32>,
 }
 
 impl Child {
 	pub fn from_artist(artist: Artist, parent_id: impl Into<Cow<'static, str>>) -> Self {
-		let artist_id = artist.id;
-		let artist_name = artist.name;
-		Child::Artist(ArtistNode {
-			id: artist_id.clone(),
-			parent: Some(parent_id.into()),
-			title: artist_name.clone(),
-			artist: Some(artist_name),
+		Self::Artist(ArtistNode {
+			id: artist.id,
+			parent: parent_id.into(),
+			title: artist.name,
 			is_dir: true,
-			cover_art: Some(artist.cover_art),
-			artist_id: Some(artist_id),
+			cover_art: artist.cover_art,
 			starred: artist.starred,
+			user_rating: artist.user_rating,
 		})
 	}
 
-	pub fn from_song(song: Song, parent_id: impl Into<Cow<'static, str>>) -> Self {
-		Child::Song(Box::new(SongNode {
-			id: song.id,
-			parent: Some(parent_id.into()),
-			title: song.title,
-			album: Some(song.album),
-			artist: Some(song.artist),
-			is_dir: false,
-			is_video: Some(song.is_video),
-			type_: Some(song.type_),
-			cover_art: Some(song.cover_art),
-			duration: Some(song.duration),
-			bit_rate: Some(song.bit_rate),
-			track: Some(song.track),
-			album_id: Some(song.album_id),
-			artist_id: Some(song.artist_id),
-			size: Some(song.size),
-			suffix: Some(song.suffix),
-			content_type: Some(song.content_type),
-			year: song.year,
-			genre: song.genre,
-			starred: song.starred,
-			path: song.path,
-			play_count: song.play_count,
-			disc_number: song.disc_number,
-			created: song.created,
-			explicit_status: song.explicit_status,
-			replay_gain: song.replay_gain,
-		}))
+	pub fn from_song(mut song: Song, parent_id: impl AsRef<str>) -> Self {
+		if song.parent != parent_id.as_ref() {
+			parent_id.as_ref().clone_into(&mut song.parent);
+		}
+		Self::Song(Box::new(song))
 	}
 
-	pub fn from_album(album: Album, parent_id: impl Into<Cow<'static, str>>) -> Self {
-		Child::Album(AlbumNode {
-			id: album.id,
-			parent: Some(parent_id.into()),
-			title: album.name,
-			artist: Some(album.artist),
-			is_dir: true,
-			cover_art: Some(album.cover_art),
-			duration: Some(album.duration),
-			artist_id: Some(album.artist_id),
-			year: album.year,
-			starred: album.starred,
-			created: Some(album.created),
-			explicit_status: album.explicit_status,
-		})
+	pub fn from_album(mut album: Album, parent_id: impl AsRef<str>) -> Self {
+		if album.parent.as_deref() != Some(parent_id.as_ref()) {
+			album.parent = Some(parent_id.as_ref().to_owned());
+		}
+		album.song = None;
+		Self::Album(Box::new(album))
 	}
 }
 
@@ -541,18 +419,150 @@ pub struct AlbumList {
 	pub album: Vec<Album>,
 }
 
+macro_rules! string_aliases {
+	($module:ident, $key:literal, $($alias:literal),+) => {
+		mod $module {
+			use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
+
+			pub fn serialize<S: Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+				let mut fields = serializer.serialize_map(None)?;
+				fields.serialize_entry($key, value)?;
+				$(fields.serialize_entry($alias, value)?;)+
+				fields.end()
+			}
+
+			pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+				#[derive(Deserialize)]
+				struct Field {
+					#[serde(rename = $key)]
+					value: String,
+				}
+				Field::deserialize(deserializer).map(|f| f.value)
+			}
+		}
+	};
+}
+
+string_aliases!(directory_artist_id, "@id", "@artistId");
+string_aliases!(directory_artist_name, "@title", "@artist");
+string_aliases!(artist_name, "@name", "@sortName");
+string_aliases!(album_name, "@name", "@title", "@album", "@sortName");
+string_aliases!(song_title, "@title", "@sortName");
+string_aliases!(song_credit, "@artist", "@displayArtist");
+string_aliases!(
+	album_credit,
+	"@artist",
+	"@displayArtist",
+	"@displayAlbumArtist"
+);
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct ArtistRef {
+	#[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
+	pub id: Option<String>,
+	#[serde(rename = "@name")]
+	pub name: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Contributor {
+	#[serde(rename = "@role")]
+	pub role: String,
+	#[serde(rename = "@subRole", skip_serializing_if = "Option::is_none")]
+	pub sub_role: Option<String>,
+	pub artist: ArtistRef,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RecordLabel {
+	#[serde(rename = "@name")]
+	pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct ItemDate {
+	#[serde(rename = "@year")]
+	pub year: i32,
+	#[serde(rename = "@month", skip_serializing_if = "Option::is_none")]
+	pub month: Option<u32>,
+	#[serde(rename = "@day", skip_serializing_if = "Option::is_none")]
+	pub day: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ItemGenre {
+	#[serde(rename = "@name")]
+	pub name: String,
+}
+
+mod genres {
+	use super::ItemGenre;
+	use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
+
+	pub fn serialize<S: Serializer>(
+		values: &[ItemGenre],
+		serializer: S,
+	) -> Result<S::Ok, S::Error> {
+		let mut fields = serializer.serialize_map(None)?;
+		if let Some(first) = values.first() {
+			fields.serialize_entry("@genre", &first.name)?;
+			fields.serialize_entry("genres", values)?;
+		}
+		fields.end()
+	}
+
+	pub fn deserialize<'de, D: Deserializer<'de>>(
+		deserializer: D,
+	) -> Result<Vec<ItemGenre>, D::Error> {
+		#[derive(Deserialize)]
+		struct Fields {
+			#[serde(default)]
+			genres: Vec<ItemGenre>,
+		}
+		Fields::deserialize(deserializer).map(|f| f.genres)
+	}
+}
+
+mod album_artists {
+	use super::ArtistRef;
+	use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
+
+	pub fn serialize<S: Serializer>(
+		values: &[ArtistRef],
+		serializer: S,
+	) -> Result<S::Ok, S::Error> {
+		let mut fields = serializer.serialize_map(None)?;
+		if !values.is_empty() {
+			fields.serialize_entry("artists", values)?;
+			fields.serialize_entry("albumArtists", values)?;
+		}
+		fields.end()
+	}
+
+	pub fn deserialize<'de, D: Deserializer<'de>>(
+		deserializer: D,
+	) -> Result<Vec<ArtistRef>, D::Error> {
+		#[derive(Deserialize)]
+		struct Fields {
+			#[serde(default)]
+			artists: Vec<ArtistRef>,
+		}
+		Fields::deserialize(deserializer).map(|f| f.artists)
+	}
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Album {
 	#[serde(rename = "@id")]
 	pub id: String,
 	#[serde(rename = "@isDir")]
 	pub is_dir: bool,
-	#[serde(rename = "@name")]
+	#[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
+	pub parent: Option<String>,
+	#[serde(flatten, with = "album_name")]
 	pub name: String,
-	#[serde(rename = "@title", skip_serializing_if = "Option::is_none")]
-	pub title: Option<String>,
-	#[serde(rename = "@artist")]
+	#[serde(flatten, with = "album_credit")]
 	pub artist: String,
 	#[serde(rename = "@artistId")]
 	pub artist_id: String,
@@ -562,7 +572,7 @@ pub struct Album {
 	pub song_count: i32,
 	#[serde(rename = "@duration")]
 	pub duration: i64,
-	#[serde(rename = "@created")]
+	#[serde(rename = "@created", skip_serializing_if = "String::is_empty", default)]
 	pub created: String,
 	#[serde(rename = "@year", skip_serializing_if = "Option::is_none")]
 	pub year: Option<i32>,
@@ -570,11 +580,27 @@ pub struct Album {
 	pub starred: Option<String>,
 	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
 	pub explicit_status: Option<Cow<'static, str>>,
+	#[serde(rename = "@mediaType")]
+	pub media_type: Cow<'static, str>,
+	#[serde(rename = "@version", skip_serializing_if = "Option::is_none")]
+	pub version: Option<String>,
+	#[serde(rename = "@isCompilation", skip_serializing_if = "Option::is_none")]
+	pub is_compilation: Option<bool>,
+	#[serde(flatten, with = "album_artists")]
+	pub artists: Vec<ArtistRef>,
+	#[serde(flatten, with = "genres")]
+	pub genres: Vec<ItemGenre>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub release_types: Vec<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub release_date: Option<ItemDate>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub record_labels: Vec<RecordLabel>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub song: Option<Vec<Song>>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct ReplayGain {
 	#[serde(rename = "@trackGain", skip_serializing_if = "Option::is_none")]
 	pub track_gain: Option<f64>,
@@ -582,20 +608,26 @@ pub struct ReplayGain {
 	pub track_peak: Option<f64>,
 	#[serde(rename = "@albumGain", skip_serializing_if = "Option::is_none")]
 	pub album_gain: Option<f64>,
+	#[serde(rename = "@albumPeak", skip_serializing_if = "Option::is_none")]
+	pub album_peak: Option<f64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+	*value == T::default()
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Song {
 	#[serde(rename = "@id")]
 	pub id: String,
 	#[serde(rename = "@parent")]
 	pub parent: String,
-	#[serde(rename = "@title")]
+	#[serde(flatten, with = "song_title")]
 	pub title: String,
 	#[serde(rename = "@album")]
 	pub album: String,
-	#[serde(rename = "@artist")]
+	#[serde(flatten, with = "song_credit")]
 	pub artist: String,
 	#[serde(rename = "@isDir")]
 	pub is_dir: bool,
@@ -603,11 +635,13 @@ pub struct Song {
 	pub is_video: bool,
 	#[serde(rename = "@type")]
 	pub type_: Cow<'static, str>,
+	#[serde(rename = "@mediaType")]
+	pub media_type: Cow<'static, str>,
 	#[serde(rename = "@coverArt")]
 	pub cover_art: String,
 	#[serde(rename = "@duration")]
 	pub duration: i64,
-	#[serde(rename = "@bitRate")]
+	#[serde(rename = "@bitRate", default, skip_serializing_if = "is_zero")]
 	pub bit_rate: i32,
 	#[serde(rename = "@track")]
 	pub track: i32,
@@ -615,16 +649,14 @@ pub struct Song {
 	pub album_id: String,
 	#[serde(rename = "@artistId")]
 	pub artist_id: String,
-	#[serde(rename = "@size")]
+	#[serde(rename = "@size", default, skip_serializing_if = "is_zero")]
 	pub size: i64,
-	#[serde(rename = "@suffix")]
+	#[serde(rename = "@suffix", default, skip_serializing_if = "is_zero")]
 	pub suffix: Cow<'static, str>,
-	#[serde(rename = "@contentType")]
+	#[serde(rename = "@contentType", default, skip_serializing_if = "is_zero")]
 	pub content_type: Cow<'static, str>,
 	#[serde(rename = "@year", skip_serializing_if = "Option::is_none")]
 	pub year: Option<i32>,
-	#[serde(rename = "@genre", skip_serializing_if = "Option::is_none")]
-	pub genre: Option<String>,
 	#[serde(rename = "@starred", skip_serializing_if = "Option::is_none")]
 	pub starred: Option<String>,
 	#[serde(rename = "@path", skip_serializing_if = "Option::is_none")]
@@ -637,16 +669,43 @@ pub struct Song {
 	pub created: Option<String>,
 	#[serde(rename = "@explicitStatus", skip_serializing_if = "Option::is_none")]
 	pub explicit_status: Option<Cow<'static, str>>,
-	#[serde(rename = "replayGain", skip_serializing_if = "Option::is_none")]
+	#[serde(rename = "@bpm", skip_serializing_if = "Option::is_none")]
+	pub bpm: Option<i32>,
+	#[serde(rename = "@bitDepth", skip_serializing_if = "Option::is_none")]
+	pub bit_depth: Option<u32>,
+	#[serde(rename = "@samplingRate", skip_serializing_if = "Option::is_none")]
+	pub sampling_rate: Option<u32>,
+	#[serde(rename = "@channelCount", skip_serializing_if = "Option::is_none")]
+	pub channel_count: Option<u32>,
+	#[serde(
+		rename = "@displayAlbumArtist",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub display_album_artist: Option<String>,
+	#[serde(rename = "@displayComposer", skip_serializing_if = "Option::is_none")]
+	pub display_composer: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub replay_gain: Option<ReplayGain>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub isrc: Option<[String; 1]>,
+	#[serde(flatten, with = "genres")]
+	pub genres: Vec<ItemGenre>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub artists: Vec<ArtistRef>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub album_artists: Vec<ArtistRef>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub contributors: Vec<Contributor>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub moods: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Artist {
 	#[serde(rename = "@id")]
 	pub id: String,
-	#[serde(rename = "@name")]
+	#[serde(flatten, with = "artist_name")]
 	pub name: String,
 	#[serde(rename = "@coverArt")]
 	pub cover_art: String,
@@ -658,6 +717,8 @@ pub struct Artist {
 	pub artist_image_url: Option<String>,
 	#[serde(rename = "@userRating", skip_serializing_if = "Option::is_none")]
 	pub user_rating: Option<i32>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub roles: Vec<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub album: Option<Vec<Album>>,
 }

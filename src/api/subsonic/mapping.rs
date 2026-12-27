@@ -1,5 +1,10 @@
+mod playback;
+pub(crate) use playback::{PlaybackProbe, apply_cached_playback};
+
 use crate::api::subsonic::middleware::{StarredGuard, SubsonicContext};
-use crate::api::subsonic::models::{Album, Artist, Playlist, ReplayGain, Song};
+use crate::api::subsonic::models::{
+	Album, Artist, ArtistRef, Contributor, ItemDate, ItemGenre, Playlist, ReplayGain, Song,
+};
 use crate::db::LocalPlaylistWithCount;
 use crate::tidal::api::{ALBUM_CACHE, ARTIST_ALBUM_COUNT_CACHE, ARTIST_CACHE, TRACK_CACHE};
 use crate::tidal::models::entities::{
@@ -56,7 +61,7 @@ pub(crate) fn build_tidal_image_url(cover_art: &str, size_suffix: &str) -> Strin
 	url
 }
 
-fn format_date(date_str: Option<&str>) -> String {
+pub(crate) fn format_date(date_str: Option<&str>) -> String {
 	let date_str = match date_str {
 		Some(d) => {
 			let trimmed = d.trim();
@@ -150,58 +155,187 @@ pub(crate) fn extract_year(date_str: Option<&str>) -> Option<i32> {
 	None
 }
 
-fn extract_track_tag_and_atmos(track: &TidalTrack) -> (String, bool) {
-	let mut tag = String::new();
-	let mut is_mpeg = false;
-	if let Some(tags) = track
-		.media_metadata
-		.as_ref()
-		.and_then(|m| m.tags.as_deref())
-	{
-		if !tags.is_empty() {
-			tag.reserve(tags.len().saturating_mul(3));
+impl ItemDate {
+	pub(crate) fn parse(date: &str) -> Option<Self> {
+		let date = date.trim().split('T').next()?;
+		let mut parts = date.split('-');
+		let raw_year = parts.next()?;
+		let year = raw_year.parse::<i32>().ok()?;
+		if raw_year.len() != 4 || year <= 0 {
+			return None;
 		}
-		for (i, t) in tags.iter().enumerate() {
-			if t == "DOLBY_ATMOS" {
-				is_mpeg = true;
-			}
-			if i > 0 {
-				tag.push('|');
-			}
-			let mut words = t
-				.split(|c: char| c == '_' || c.is_whitespace())
-				.filter(|w| !w.is_empty());
-			if let (Some(w1), Some(w2)) = (words.next(), words.next()) {
-				if let Some(c) = w1.chars().next() {
-					tag.push(c);
-				}
-				if let Some(c) = w2.chars().next() {
-					tag.push(c);
-				}
-				for w in words {
-					if let Some(c) = w.chars().next() {
-						tag.push(c);
-					}
-				}
-			} else {
-				for c in t.chars().take(2) {
-					tag.push(c);
-				}
-			}
+		let month = parts.next().map(str::parse::<u32>).transpose().ok()?;
+		let day = parts.next().map(str::parse::<u32>).transpose().ok()?;
+		if parts.next().is_some() {
+			return None;
 		}
+		NaiveDate::from_ymd_opt(year, month.unwrap_or(1), day.unwrap_or(1))?;
+		Some(Self { year, month, day })
 	}
-	(tag, is_mpeg)
 }
 
-#[inline]
-fn resolve_track_bit_rate(audio_quality: Option<&str>) -> i32 {
-	match audio_quality {
+fn add_genre(genres: &mut Vec<ItemGenre>, name: &str) {
+	let name = name.trim();
+	if !name.is_empty() && !genres.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
+		genres.push(ItemGenre {
+			name: name.to_owned(),
+		});
+	}
+}
+
+impl Song {
+	pub(crate) fn add_genre(&mut self, name: &str) {
+		add_genre(&mut self.genres, name);
+	}
+}
+
+impl Album {
+	pub(crate) fn add_genre(&mut self, name: &str) {
+		add_genre(&mut self.genres, name);
+	}
+}
+
+fn artist_ref(id: i64, name: String) -> ArtistRef {
+	ArtistRef {
+		id: (id > 0).then(|| id.to_string()),
+		name,
+	}
+}
+
+impl From<TidalArtist> for ArtistRef {
+	fn from(artist: TidalArtist) -> Self {
+		artist_ref(artist.id, artist.name)
+	}
+}
+
+impl From<&TidalArtist> for ArtistRef {
+	fn from(artist: &TidalArtist) -> Self {
+		artist_ref(artist.id, artist.name.clone())
+	}
+}
+
+fn credits<T: Into<ArtistRef>>(
+	artists: impl IntoIterator<Item = T>,
+	primary: Option<T>,
+	fallback: Option<&[TidalArtist]>,
+) -> Vec<ArtistRef> {
+	let artists = artists.into_iter();
+	let mut refs = Vec::with_capacity(artists.size_hint().0.max(usize::from(primary.is_some())));
+	for artist in artists {
+		let artist: ArtistRef = artist.into();
+		if !artist.name.trim().is_empty() {
+			refs.push(artist);
+		}
+	}
+	if refs.is_empty()
+		&& let Some(artist) = primary.map(Into::into)
+		&& !artist.name.trim().is_empty()
+	{
+		refs.push(artist);
+	}
+	if refs.is_empty()
+		&& let Some(fallback) = fallback
+	{
+		refs.extend(
+			fallback
+				.iter()
+				.filter(|a| !a.name.trim().is_empty())
+				.map(ArtistRef::from),
+		);
+	}
+	refs
+}
+
+fn display_artists(artists: &[ArtistRef]) -> String {
+	let mut names = artists.iter().map(|a| a.name.as_str());
+	let Some(first) = names.next() else {
+		return String::new();
+	};
+	let mut display =
+		String::with_capacity(first.len() + names.clone().map(|n| n.len() + 2).sum::<usize>());
+	display.push_str(first);
+	for name in names {
+		display.push_str(", ");
+		display.push_str(name);
+	}
+	display
+}
+
+pub(crate) fn add_contributor(song: &mut Song, name: &str, role: &str, id: Option<&str>) {
+	let name = name.trim();
+	let role = role.trim();
+	if name.is_empty() || role.is_empty() {
+		return;
+	}
+	let id = id.filter(|value| !value.is_empty()).or_else(|| {
+		song.artists
+			.iter()
+			.chain(&song.album_artists)
+			.find(|artist| artist.name.eq_ignore_ascii_case(name))
+			.and_then(|artist| artist.id.as_deref())
+	});
+	if let Some(existing) = song
+		.contributors
+		.iter_mut()
+		.find(|c| c.artist.name.eq_ignore_ascii_case(name) && c.role.eq_ignore_ascii_case(role))
+	{
+		if existing.artist.id.is_none() {
+			existing.artist.id = id.map(str::to_owned);
+		}
+		return;
+	}
+	if role.eq_ignore_ascii_case("composer") {
+		let display = song.display_composer.get_or_insert_with(String::new);
+		if !display.is_empty() {
+			display.push_str(", ");
+		}
+		display.push_str(name);
+	}
+	song.contributors.push(Contributor {
+		role: role.to_ascii_lowercase(),
+		sub_role: None,
+		artist: ArtistRef {
+			id: id.map(str::to_owned),
+			name: name.to_owned(),
+		},
+	});
+}
+
+fn audio_format(track: &TidalTrack) -> (&'static str, &'static str, i32) {
+	let quality = track.audio_quality.as_deref();
+	let bit_rate = match quality {
 		Some("LOW") => 96,
 		Some("HIGH") => 320,
 		Some("LOSSLESS") => 1411,
-		Some("HI_RES") | Some("HI_RES_LOSSLESS") => 9216,
-		_ => 320,
+		Some("HI_RES" | "HI_RES_LOSSLESS") => 9216,
+		_ => 0,
+	};
+	let modes = track.audio_modes.as_deref().unwrap_or_default();
+	let atmos = modes.iter().any(|mode| mode == "DOLBY_ATMOS")
+		|| track
+			.media_metadata
+			.as_ref()
+			.and_then(|meta| meta.tags.as_deref())
+			.is_some_and(|tags| tags.iter().any(|tag| tag == "DOLBY_ATMOS"));
+	if matches!(quality, Some("LOW" | "HIGH"))
+		|| (atmos && !modes.iter().any(|mode| mode == "STEREO"))
+	{
+		("audio/mp4", "m4a", bit_rate)
+	} else if bit_rate > 0 {
+		("audio/flac", "flac", bit_rate)
+	} else {
+		("", "", 0)
 	}
+}
+
+fn artist_roles(types: Option<&[String]>) -> Vec<String> {
+	types
+		.unwrap_or_default()
+		.iter()
+		.map(|role| role.trim())
+		.filter(|role| !role.is_empty())
+		.map(str::to_ascii_lowercase)
+		.collect()
 }
 
 #[inline]
@@ -266,7 +400,8 @@ pub(crate) fn map_tidal_artist_ref_with_starred(
 		album: None,
 		starred: starred.get(artist.id).map(|d| format_date(Some(d))),
 		artist_image_url,
-		user_rating: Some(0),
+		user_rating: None,
+		roles: artist_roles(artist.artist_types.as_deref()),
 	}
 }
 
@@ -291,7 +426,8 @@ pub(crate) fn map_tidal_artist_into_subsonic_with_starred(
 		album: None,
 		starred: starred.get(artist.id).map(|d| format_date(Some(d))),
 		artist_image_url,
-		user_rating: Some(0),
+		user_rating: None,
+		roles: artist_roles(artist.artist_types.as_deref()),
 	}
 }
 
@@ -337,47 +473,7 @@ pub(crate) fn map_tidal_album_ref_with_starred(
 	starred: &StarredGuard<'_>,
 	artists: Option<&[TidalArtist]>,
 ) -> Album {
-	let primary_artist = artists
-		.and_then(|a| a.first())
-		.or(album.artist.as_ref())
-		.or_else(|| album.artists.as_ref().and_then(|a| a.first()));
-
-	let primary_artist_name = primary_artist
-		.map(|a| a.name.as_str())
-		.unwrap_or("Unknown Artist")
-		.to_string();
-
-	let mut artist_id_buf = [0u8; 20];
-	let primary_artist_id = primary_artist
-		.map(|a| format_i64_buf(a.id, &mut artist_id_buf).to_string())
-		.unwrap_or_default();
-
-	let mut album_id_buf = [0u8; 20];
-	let album_id_str = format_i64_buf(album.id, &mut album_id_buf);
-	let cover_art_id = album
-		.cover
-		.clone()
-		.unwrap_or_else(|| album_id_str.to_string());
-
-	let album_title = album.title.clone();
-	let release_date = album.release_date.as_deref();
-
-	Album {
-		id: album_id_str.to_string(),
-		is_dir: true,
-		name: album_title.clone(),
-		title: Some(album_title),
-		artist: primary_artist_name,
-		artist_id: primary_artist_id,
-		cover_art: cover_art_id,
-		song_count: album.number_of_tracks.unwrap_or(0),
-		duration: album.duration.unwrap_or(0),
-		created: format_date(release_date),
-		year: extract_year(release_date),
-		starred: starred.get(album.id).map(|d| format_date(Some(d))),
-		explicit_status: explicit_status_cow(album.explicit.unwrap_or(false)),
-		song: None,
-	}
+	map_album(Cow::Borrowed(album), starred, artists)
 }
 
 pub(crate) fn map_tidal_album_into_subsonic_with_starred(
@@ -385,58 +481,75 @@ pub(crate) fn map_tidal_album_into_subsonic_with_starred(
 	starred: &StarredGuard<'_>,
 	artists: Option<&[TidalArtist]>,
 ) -> Album {
-	let mut artist_id_buf = [0u8; 20];
-	let (primary_artist_name, primary_artist_id) =
-		if let Some(first) = artists.and_then(|a| a.first()) {
-			(
-				first.name.clone(),
-				format_i64_buf(first.id, &mut artist_id_buf).to_string(),
-			)
-		} else if let Some(primary) = album.artist {
-			(
-				primary.name,
-				format_i64_buf(primary.id, &mut artist_id_buf).to_string(),
-			)
-		} else if let Some(first) = album.artists.and_then(|mut list| {
-			if list.is_empty() {
-				None
-			} else {
-				Some(list.swap_remove(0))
-			}
-		}) {
-			(
-				first.name,
-				format_i64_buf(first.id, &mut artist_id_buf).to_string(),
-			)
-		} else {
-			("Unknown Artist".to_string(), String::new())
-		};
+	map_album(Cow::Owned(album), starred, artists)
+}
 
-	let mut album_id_buf = [0u8; 20];
-	let album_id_str = format_i64_buf(album.id, &mut album_id_buf);
-	let cover_art_id = album.cover.unwrap_or_else(|| album_id_str.to_string());
-
+fn map_album(
+	album: Cow<'_, TidalAlbum>,
+	starred: &StarredGuard<'_>,
+	artists: Option<&[TidalArtist]>,
+) -> Album {
 	let release_date = album.release_date.as_deref();
-	let created = format_date(release_date);
-	let year = extract_year(release_date);
-	let title = Some(album.title.clone());
-
-	Album {
-		id: album_id_str.to_string(),
+	let mut result = Album {
+		id: album.id.to_string(),
 		is_dir: true,
-		name: album.title,
-		title,
-		artist: primary_artist_name,
-		artist_id: primary_artist_id,
-		cover_art: cover_art_id,
+		media_type: Cow::Borrowed("album"),
 		song_count: album.number_of_tracks.unwrap_or(0),
 		duration: album.duration.unwrap_or(0),
-		created,
-		year,
+		created: format_date(release_date),
+		year: extract_year(release_date),
+		release_date: release_date.and_then(ItemDate::parse),
 		starred: starred.get(album.id).map(|d| format_date(Some(d))),
-		explicit_status: explicit_status_cow(album.explicit.unwrap_or(false)),
-		song: None,
+		explicit_status: album.explicit.and_then(explicit_status_cow),
+		is_compilation: album.is_compilation,
+		..Default::default()
+	};
+	if let Some(kind) = album
+		.album_type
+		.as_deref()
+		.map(str::trim)
+		.filter(|kind| !kind.is_empty())
+	{
+		let kind = match kind {
+			"ALBUM" => "Album",
+			"SINGLE" => "Single",
+			"COMPILATION" => {
+				result.is_compilation = Some(true);
+				"Compilation"
+			}
+			kind => kind,
+		};
+		result.release_types.push(kind.to_owned());
 	}
+	if let Some(genre) = album.genre.as_deref() {
+		result.add_genre(genre);
+	}
+	let (name, cover, version, refs) = match album {
+		Cow::Borrowed(album) => (
+			album.title.clone(),
+			album.cover.clone(),
+			album.version.clone(),
+			credits(
+				album.artists.as_deref().unwrap_or_default(),
+				album.artist.as_ref(),
+				artists,
+			),
+		),
+		Cow::Owned(album) => (
+			album.title,
+			album.cover,
+			album.version,
+			credits(album.artists.unwrap_or_default(), album.artist, artists),
+		),
+	};
+	result.name = name;
+	result.cover_art = cover.unwrap_or_else(|| result.id.clone());
+	result.version = version.filter(|v| !v.trim().is_empty());
+	result.artist = display_artists(&refs);
+	result.parent = refs.first().and_then(|a| a.id.clone());
+	result.artist_id = result.parent.clone().unwrap_or_default();
+	result.artists = refs;
+	result
 }
 
 pub(crate) fn map_tidal_albums_batch(
@@ -503,72 +616,7 @@ pub(crate) fn map_tidal_track_ref_with_starred(
 	album_attrs: Option<&TidalAlbum>,
 	artists: Option<&[TidalArtist]>,
 ) -> Song {
-	let resolved_album = album_attrs.unwrap_or(&track.album);
-
-	let primary_artist = artists
-		.and_then(|a| a.first())
-		.or_else(|| track.artists.first())
-		.unwrap_or(&track.artist);
-
-	let mut artist_id_buf = [0u8; 20];
-	let primary_artist_id = format_i64_buf(primary_artist.id, &mut artist_id_buf).to_string();
-
-	let mut album_id_buf = [0u8; 20];
-	let album_id_str = format_i64_buf(resolved_album.id, &mut album_id_buf);
-	let cover_art_id = resolved_album
-		.cover
-		.clone()
-		.unwrap_or_else(|| album_id_str.to_string());
-
-	let date_value = track
-		.release_date
-		.as_deref()
-		.or(track.stream_start_date.as_deref());
-	let year =
-		extract_year(date_value).or_else(|| extract_year(resolved_album.release_date.as_deref()));
-	let created = format_date(date_value.or(resolved_album.release_date.as_deref()));
-
-	let bit_rate = resolve_track_bit_rate(track.audio_quality.as_deref());
-	let (tag, is_mpeg) = extract_track_tag_and_atmos(track);
-
-	let mut track_id_buf = [0u8; 20];
-	let track_id_str = format_i64_buf(track.id, &mut track_id_buf);
-	let mut path = String::with_capacity(12 + track_id_str.len());
-	path.push_str("tidal/track/");
-	path.push_str(track_id_str);
-
-	Song {
-		id: track_id_str.to_string(),
-		parent: album_id_str.to_string(),
-		is_dir: false,
-		title: track.title.clone(),
-		album: resolved_album.title.clone(),
-		artist: primary_artist.name.clone(),
-		track: track.track_number,
-		year,
-		genre: Some(tag),
-		cover_art: cover_art_id,
-		size: 0,
-		content_type: Cow::Borrowed(if is_mpeg { "audio/mp4" } else { "audio/flac" }),
-		suffix: Cow::Borrowed(if is_mpeg { "m4a" } else { "flac" }),
-		starred: starred.get(track.id).map(|d| format_date(Some(d))),
-		duration: track.duration,
-		bit_rate,
-		path: Some(path),
-		play_count: Some(0),
-		disc_number: Some(track.disc_number.unwrap_or(1)),
-		created: Some(created),
-		album_id: album_id_str.to_string(),
-		artist_id: primary_artist_id,
-		type_: Cow::Borrowed("music"),
-		explicit_status: explicit_status_cow(track.explicit),
-		is_video: false,
-		replay_gain: (track.replay_gain.is_some() || track.peak.is_some()).then_some(ReplayGain {
-			track_gain: None,
-			track_peak: track.peak,
-			album_gain: track.replay_gain,
-		}),
-	}
+	map_track(Cow::Borrowed(track), starred, album_attrs, artists)
 }
 
 pub(crate) fn map_tidal_track_into_subsonic_with_starred(
@@ -577,97 +625,122 @@ pub(crate) fn map_tidal_track_into_subsonic_with_starred(
 	album_attrs: Option<&TidalAlbum>,
 	artists: Option<&[TidalArtist]>,
 ) -> Song {
-	let bit_rate = resolve_track_bit_rate(track.audio_quality.as_deref());
-	let (tag, is_mpeg) = extract_track_tag_and_atmos(&track);
+	map_track(Cow::Owned(track), starred, album_attrs, artists)
+}
 
-	let date_value = track
+fn map_track(
+	track: Cow<'_, TidalTrack>,
+	starred: &StarredGuard<'_>,
+	album_attrs: Option<&TidalAlbum>,
+	artists: Option<&[TidalArtist]>,
+) -> Song {
+	let cached_album = if album_attrs.is_none()
+		&& track.album.id > 0
+		&& (track.album.artist.is_none() || track.album.release_date.is_none())
+	{
+		ALBUM_CACHE.get(&track.album.id)
+	} else {
+		None
+	};
+	let external_album = album_attrs.or(cached_album.as_deref());
+	let album = external_album.unwrap_or(&track.album);
+	let date = track
 		.release_date
 		.as_deref()
+		.or(track.album.release_date.as_deref())
+		.or(album.release_date.as_deref())
 		.or(track.stream_start_date.as_deref());
-	let resolved_album_ref = album_attrs.unwrap_or(&track.album);
-	let year = extract_year(date_value)
-		.or_else(|| extract_year(resolved_album_ref.release_date.as_deref()));
-	let created = format_date(date_value.or(resolved_album_ref.release_date.as_deref()));
-
-	let mut artist_id_buf = [0u8; 20];
-	let (primary_artist_name, primary_artist_id) =
-		if let Some(first) = artists.and_then(|a| a.first()) {
-			(
-				first.name.clone(),
-				format_i64_buf(first.id, &mut artist_id_buf).to_string(),
-			)
-		} else if !track.artists.is_empty() {
-			let mut track_artists = track.artists;
-			let first = track_artists.swap_remove(0);
-			(
-				first.name,
-				format_i64_buf(first.id, &mut artist_id_buf).to_string(),
-			)
-		} else {
-			(
-				track.artist.name,
-				format_i64_buf(track.artist.id, &mut artist_id_buf).to_string(),
-			)
-		};
-
-	let mut album_id_buf = [0u8; 20];
-	let (album_id_str, album_name, cover_art_id) = if let Some(ext_album) = album_attrs {
-		let id_str = format_i64_buf(ext_album.id, &mut album_id_buf);
-		(
-			id_str,
-			ext_album.title.clone(),
-			ext_album
-				.cover
-				.clone()
-				.unwrap_or_else(|| id_str.to_string()),
-		)
-	} else {
-		let id_str = format_i64_buf(track.album.id, &mut album_id_buf);
-		(
-			id_str,
-			track.album.title,
-			track.album.cover.unwrap_or_else(|| id_str.to_string()),
-		)
-	};
-
+	let (content_type, suffix, bit_rate) = audio_format(&track);
 	let mut track_id_buf = [0u8; 20];
-	let track_id_str = format_i64_buf(track.id, &mut track_id_buf);
-	let mut path = String::with_capacity(12 + track_id_str.len());
+	let track_id = format_i64_buf(track.id, &mut track_id_buf);
+	let mut path = String::with_capacity(12 + track_id.len());
 	path.push_str("tidal/track/");
-	path.push_str(track_id_str);
-
-	Song {
-		id: track_id_str.to_string(),
-		parent: album_id_str.to_string(),
-		is_dir: false,
-		title: track.title,
-		album: album_name,
-		artist: primary_artist_name,
+	path.push_str(track_id);
+	let mut song = Song {
+		id: track_id.to_owned(),
+		parent: album.id.to_string(),
+		album_id: album.id.to_string(),
 		track: track.track_number,
-		year,
-		genre: Some(tag),
-		cover_art: cover_art_id,
-		size: 0,
-		content_type: Cow::Borrowed(if is_mpeg { "audio/mp4" } else { "audio/flac" }),
-		suffix: Cow::Borrowed(if is_mpeg { "m4a" } else { "flac" }),
+		year: extract_year(date),
+		content_type: Cow::Borrowed(content_type),
+		suffix: Cow::Borrowed(suffix),
 		starred: starred.get(track.id).map(|d| format_date(Some(d))),
 		duration: track.duration,
 		bit_rate,
 		path: Some(path),
-		play_count: Some(0),
-		disc_number: Some(track.disc_number.unwrap_or(1)),
-		created: Some(created),
-		album_id: album_id_str.to_string(),
-		artist_id: primary_artist_id,
+		disc_number: track
+			.disc_number
+			.filter(|d| *d > 0)
+			.or_else(|| (track.volume_number > 0).then_some(track.volume_number)),
+		created: date
+			.map(|date| format_date(Some(date)))
+			.filter(|date| !date.is_empty()),
 		type_: Cow::Borrowed("music"),
+		media_type: Cow::Borrowed("song"),
 		explicit_status: explicit_status_cow(track.explicit),
-		is_video: false,
+		bpm: track
+			.bpm
+			.map(f64::round)
+			.filter(|v| (1.0..=i32::MAX as f64).contains(v))
+			.map(|v| v as i32),
 		replay_gain: (track.replay_gain.is_some() || track.peak.is_some()).then_some(ReplayGain {
-			track_gain: None,
+			track_gain: track.replay_gain,
 			track_peak: track.peak,
-			album_gain: track.replay_gain,
+			..Default::default()
 		}),
+		..Default::default()
+	};
+	if let Some(genre) = track.genre.as_deref().or(album.genre.as_deref()) {
+		song.add_genre(genre);
 	}
+	let album_artists = album
+		.artists
+		.as_deref()
+		.filter(|v| !v.is_empty())
+		.or(track.album.artists.as_deref())
+		.unwrap_or_default();
+	song.album_artists = credits(
+		album_artists,
+		album.artist.as_ref().or(track.album.artist.as_ref()),
+		None,
+	);
+	if !song.album_artists.is_empty() {
+		song.display_album_artist = Some(display_artists(&song.album_artists));
+	}
+
+	let (title, isrc, refs, embedded_album, contributors) = match track {
+		Cow::Borrowed(t) => (
+			t.title.clone(),
+			t.isrc.clone(),
+			credits(&t.artists, Some(&t.artist), artists),
+			Cow::Borrowed(&t.album),
+			t.contributors.as_deref().map(Cow::Borrowed),
+		),
+		Cow::Owned(t) => (
+			t.title,
+			t.isrc,
+			credits(t.artists, Some(t.artist), artists),
+			Cow::Owned(t.album),
+			t.contributors.map(Cow::Owned),
+		),
+	};
+	song.title = title;
+	song.isrc = isrc.filter(|v| !v.trim().is_empty()).map(|s| [s]);
+	song.artist = display_artists(&refs);
+	song.artist_id = refs.first().and_then(|a| a.id.clone()).unwrap_or_default();
+	song.artists = refs;
+	let (title, cover) = match external_album.map(Cow::Borrowed).unwrap_or(embedded_album) {
+		Cow::Borrowed(a) => (a.title.clone(), a.cover.clone()),
+		Cow::Owned(a) => (a.title, a.cover),
+	};
+	song.album = title;
+	song.cover_art = cover.unwrap_or_else(|| song.album_id.clone());
+	if let Some(contributors) = contributors {
+		for credit in contributors.iter() {
+			add_contributor(&mut song, &credit.name, &credit.role, None);
+		}
+	}
+	song
 }
 
 pub(crate) fn map_tidal_tracks_batch(
@@ -916,26 +989,116 @@ mod tests {
 	}
 
 	#[test]
-	fn test_extract_track_tag_and_atmos_matches_legacy_rules() {
+	fn catalog_fields_survive_json_and_xml_directory_serialization()
+	-> Result<(), Box<dyn std::error::Error>> {
+		use crate::api::subsonic::models::{Child, Directory, SubsonicResponseWrapper};
+
+		let track: TidalTrack = serde_json::from_str(
+			r#"{
+			"id": 113, "title": "Song & Title", "bpm": 123.6, "isrc": "TEST0001",
+			"volumeNumber": 3, "replayGain": -7.4, "peak": 0.87,
+			"artist": {"id": 12,"name": "One"},
+			"artists": [{"id": 12, "name": "One"}, {"id": 13, "name": "Two"}],
+			"contributors": [{"role": "Composer", "name": "Two"}],
+			"mediaMetadata": {"tags": ["HIRES_LOSSLESS"]},
+			"album": {
+				"id": 114, "title": "Record", "version": "Limited", "genre": "Jazz",
+				"type": "EP", "numberOfTracks": 4, "releaseDate": "2012-02-29",
+				"artists": [{"id": 15, "name": "Three"}]
+			}
+		}"#,
+		)?;
+		let starred = StarredGuard::empty();
+		let mut song = map_tidal_track_ref_with_starred(&track, &starred, None, None);
+		let album = map_tidal_album_ref_with_starred(&track.album, &starred, None);
+		let owned = map_tidal_track_into_subsonic_with_starred(track, &starred, None, None);
+		assert_eq!(serde_json::to_value(&song)?, serde_json::to_value(&owned)?);
+		add_contributor(&mut song, "Two", "composer", Some("13"));
+		add_contributor(&mut song, "Four", "Composer", Some("14"));
+		song.add_genre("jazz");
+		song.add_genre("Fusion");
+		let mut wrapper = SubsonicResponseWrapper::ok();
+		wrapper.response.directory = Some(Directory {
+			id: Cow::Borrowed("1"),
+			name: Cow::Borrowed("Catalog"),
+			parent: None,
+			child: Some(vec![
+				Child::from_album(album, "15"),
+				Child::from_song(song, "114"),
+			]),
+		});
+		let json = serde_json::to_value(&wrapper.response)?;
+		let album = &json["directory"]["child"][0];
+		assert_eq!(album["@album"], "Record");
+		assert_eq!(album["@title"], album["@name"]);
+		assert_eq!(album["@songCount"], 4);
+		assert_eq!(album["@version"], "Limited");
+		assert_eq!(album["releaseTypes"][0], "EP");
+		assert_eq!(album["releaseDate"]["@day"], 29);
+		assert_eq!(album["@displayArtist"], "Three");
+		assert_eq!(album["albumArtists"][0]["@id"], "15");
+		let song = &json["directory"]["child"][1];
+		assert_eq!(song["@mediaType"], "song");
+		assert_eq!(song["@bpm"], 124);
+		assert_eq!(song["@discNumber"], 3);
+		assert_eq!(song["@sortName"], "Song & Title");
+		assert_eq!(song["@displayArtist"], "One, Two");
+		assert_eq!(song["@displayAlbumArtist"], "Three");
+		assert_eq!(song["artists"][1]["@id"], "13");
+		assert_eq!(song["isrc"][0], "TEST0001");
+		assert_eq!(song["contributors"][0]["artist"]["@id"], "13");
+		assert_eq!(song["@displayComposer"], "Two, Four");
+		assert_eq!(song["@genre"], "Jazz");
+		assert_eq!(song["genres"][1]["@name"], "Fusion");
+		assert_eq!(song["replayGain"]["@trackGain"], -7.4);
+		assert!(song.get("@playCount").is_none());
+		assert!(song.get("@size").is_none());
+		let xml = quick_xml::se::to_string(&wrapper.response)?;
+		assert!(xml.contains(r#"sortName="Song &amp; Title""#), "{xml}");
+		assert!(xml.contains(r#"genre="Jazz""#), "{xml}");
+		assert!(xml.contains(r#"<genres name="Fusion"/>"#), "{xml}");
+		assert!(
+			xml.contains(r#"<albumArtists id="15" name="Three"/>"#),
+			"{xml}"
+		);
+		assert!(xml.contains(r#"<isrc>TEST0001</isrc>"#), "{xml}");
+		Ok(())
+	}
+
+	#[test]
+	fn omits_unavailable_tags_and_preserves_partial_release_dates() {
 		let track = TidalTrack {
+			bpm: Some(f64::NAN),
+			isrc: Some(String::new()),
 			media_metadata: Some(MediaMetadata {
-				tags: Some(vec![
-					"LOSSLESS".to_string(),
-					"HIRES_LOSSLESS".to_string(),
-					"DOLBY_ATMOS".to_string(),
-					"A_B_C".to_string(),
-				]),
+				tags: Some(vec!["DOLBY_ATMOS".to_owned()]),
 			}),
 			..Default::default()
 		};
-		let (tag, is_mpeg) = extract_track_tag_and_atmos(&track);
-		assert_eq!(tag, "LO|HL|DA|ABC");
-		assert!(is_mpeg);
-
-		let empty_track = TidalTrack::default();
-		let (empty_tag, empty_mpeg) = extract_track_tag_and_atmos(&empty_track);
-		assert_eq!(empty_tag, "");
-		assert!(!empty_mpeg);
+		let song = map_tidal_track_ref_with_starred(&track, &StarredGuard::empty(), None, None);
+		assert!(song.genres.is_empty());
+		assert!(song.isrc.is_none());
+		assert!(song.bpm.is_none());
+		assert!(song.disc_number.is_none());
+		assert!(song.created.is_none());
+		assert!(ItemDate::parse("2021-02-29").is_none());
+		assert!(ItemDate::parse("2020-15").is_none());
+		assert_eq!(
+			ItemDate::parse("1999-02"),
+			Some(ItemDate {
+				year: 1999,
+				month: Some(2),
+				day: None,
+			})
+		);
+		assert_eq!(
+			ItemDate::parse("1999"),
+			Some(ItemDate {
+				year: 1999,
+				month: None,
+				day: None,
+			})
+		);
 	}
 
 	#[tokio::test]
@@ -994,7 +1157,6 @@ mod tests {
 			map_tidal_album_into_subsonic_with_starred(album, &StarredGuard::empty(), None);
 		assert_eq!(owned_mapped.id, mapped.id);
 		assert_eq!(owned_mapped.name, mapped.name);
-		assert_eq!(owned_mapped.title, mapped.title);
 		assert_eq!(owned_mapped.artist, mapped.artist);
 		assert_eq!(owned_mapped.artist_id, mapped.artist_id);
 		assert_eq!(owned_mapped.explicit_status, mapped.explicit_status);
@@ -1011,8 +1173,8 @@ mod tests {
 		let gain = map_tidal_track_to_subsonic(&track, None, None, None)
 			.replay_gain
 			.expect("replay gain mapped");
-		assert_eq!(gain.track_gain, None);
-		assert_eq!(gain.album_gain, Some(-8.6));
+		assert_eq!(gain.track_gain, Some(-8.6));
+		assert_eq!(gain.album_gain, None);
 		assert_eq!(gain.track_peak, Some(0.98));
 
 		let none = TidalTrack {
@@ -1067,7 +1229,7 @@ mod tests {
 		assert_eq!(owned_mapped.title, mapped.title);
 		assert_eq!(owned_mapped.album, mapped.album);
 		assert_eq!(owned_mapped.artist, mapped.artist);
-		assert_eq!(owned_mapped.genre, mapped.genre);
+		assert!(owned_mapped.genres.is_empty());
 		assert_eq!(owned_mapped.path, mapped.path);
 
 		let track_low = TidalTrack {
@@ -1088,8 +1250,8 @@ mod tests {
 
 		let mapped_low = map_tidal_track_to_subsonic(&track_low, None, None, None);
 		assert_eq!(mapped_low.bit_rate, 96);
-		assert_eq!(mapped_low.content_type, "audio/flac");
-		assert_eq!(mapped_low.suffix, "flac");
+		assert_eq!(mapped_low.content_type, "audio/mp4");
+		assert_eq!(mapped_low.suffix, "m4a");
 	}
 
 	#[test]
