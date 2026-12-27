@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO local_playlists (username, name, comment)\n\t\t\t VALUES ($1, $2, $3)\n\t\t\t RETURNING id, username, name, comment, created_at, updated_at,\n\t\t\t\t0::bigint AS \"song_count!\", 0::bigint AS \"duration!\",\n\t\t\t\tNULL::text AS \"first_track_id?\"",
+  "query": "INSERT INTO local_playlists (username, name, comment)\n\t\t\t VALUES ($1, $2, $3)\n\t\t\t RETURNING id, username, name, comment, created_at, updated_at,\n\t\t\t\t0::bigint AS \"song_count!\", 0::bigint AS \"duration!\",\n\t\t\t\tARRAY[]::bigint[] AS \"track_ids!\"",
   "describe": {
     "columns": [
       {
@@ -83,8 +83,8 @@
       },
       {
         "ordinal": 8,
-        "name": "first_track_id?",
-        "type_info": "Text",
+        "name": "track_ids!",
+        "type_info": "Int8Array",
         "origin": "Expression"
       }
     ],
@@ -107,5 +107,5 @@
       null
     ]
   },
-  "hash": "afb1c8d5755c72ba7d5401165af775d825dae0b933b514fd04e895f078bb1d14"
+  "hash": "42c3227c2be0050381afd0795f246c205cc87bfcaea3cb6959c5722649619e1f"
 }

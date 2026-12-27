@@ -1,7 +1,12 @@
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use actix_web::web;
+use futures_util::{StreamExt, stream};
+use moka::sync::Cache;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
 use uuid::Uuid;
@@ -16,8 +21,8 @@ use crate::api::subsonic::models::{
 	Playlist as SubsonicPlaylist, Playlists, Song, SubsonicResponseWrapper,
 };
 use crate::api::subsonic::response::SubsonicResponder;
-use crate::db::DbManager;
-use crate::tidal::api::TRACK_CACHE;
+use crate::db::{DbManager, LocalPlaylistWithCount};
+use crate::tidal::api::{TRACK_CACHE, cache_ttl, catalog::BATCH_SIZE};
 use crate::tidal::error::TidalError;
 use crate::tidal::models::entities::{MixPlaylistInfo, Playlist as TidalPlaylist};
 use crate::util::http_client::QsQuery;
@@ -25,6 +30,13 @@ use crate::util::http_client::QsQuery;
 const PLAYLIST_TRACKS_PAGE_SIZE: u32 = 500;
 const MAX_PLAYLIST_TRACK_PAGES: usize = 20;
 const EPOCH_CREATED_UTC: &str = "1970-01-01T00:00:00Z";
+
+static TRACK_LENGTHS: LazyLock<Cache<i64, i64>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(32_768)
+		.time_to_live(cache_ttl())
+		.build()
+});
 
 fn validate_optional_playlist_name(raw: Option<&str>) -> Result<Option<&str>, &'static str> {
 	match raw {
@@ -705,6 +717,57 @@ pub struct GetPlaylistQuery {
 	pub id: String,
 }
 
+async fn local_summaries(ctx: &SubsonicContext, playlists: &mut [LocalPlaylistWithCount]) {
+	let mut missing = BTreeSet::new();
+	for playlist in playlists.iter_mut() {
+		let mut total = Some(0i64);
+		playlist.track_ids.retain(|&id| {
+			if id <= 0 || !ctx.visibility.allows_track_id(id) {
+				return false;
+			}
+			let duration = if let Some(track) = TRACK_CACHE.get(&id) {
+				if !ctx.visibility.allows_track(&track) {
+					return false;
+				}
+				Some(track.duration)
+			} else {
+				TRACK_LENGTHS.get(&id)
+			};
+			if duration.is_none() && missing.len() < BATCH_SIZE * 6 {
+				missing.insert(id);
+			}
+			total = total.zip(duration).map(|(a, b)| a.saturating_add(b));
+			true
+		});
+		playlist.song_count = playlist.track_ids.len() as i64;
+		playlist.duration = total.unwrap_or_default();
+	}
+	if missing.is_empty() || ctx.tidal_api.user_id().is_none() {
+		return;
+	}
+	let ids: Vec<_> = missing.into_iter().collect();
+	let fetch = stream::iter(ids.chunks(BATCH_SIZE)).for_each_concurrent(3, |page| async move {
+		if let Ok(lengths) = ctx.tidal_api.track_durations(page).await {
+			for (id, duration) in lengths {
+				TRACK_LENGTHS.insert(id, duration);
+			}
+		}
+	});
+	let _ = tokio::time::timeout(Duration::from_secs(2), fetch).await;
+	for playlist in playlists.iter_mut().filter(|p| p.duration == 0) {
+		playlist.duration = playlist
+			.track_ids
+			.iter()
+			.try_fold(0i64, |sum, id| {
+				let duration = TRACK_LENGTHS
+					.get(id)
+					.or_else(|| TRACK_CACHE.get(id).map(|t| t.duration))?;
+				sum.checked_add(duration)
+			})
+			.unwrap_or_default();
+	}
+}
+
 pub async fn get_playlists(
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
@@ -714,9 +777,15 @@ pub async fn get_playlists(
 
 	if subsonic_ctx.use_playlists {
 		match db.get_local_playlists(&subsonic_ctx.user).await {
-			Ok(playlists) => all_playlists.extend(playlists.into_iter().map(|playlist| {
-				map_local_playlist_into_subsonic(playlist, &subsonic_ctx.visibility)
-			})),
+			Ok(mut playlists) => {
+				local_summaries(&subsonic_ctx, &mut playlists).await;
+				all_playlists = playlists
+					.into_iter()
+					.map(|playlist| {
+						map_local_playlist_into_subsonic(playlist, &subsonic_ctx.visibility)
+					})
+					.collect();
+			}
 			Err(error) => {
 				tracing::error!(%error, "Failed to load local playlists");
 				return SubsonicResponder(SubsonicResponseWrapper::error(

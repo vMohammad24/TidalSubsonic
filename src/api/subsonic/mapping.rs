@@ -841,13 +841,12 @@ pub(crate) fn map_tidal_playlist_into_subsonic(
 	}
 }
 
-fn local_playlist_cover(id: String, visibility: &VisibilityPolicy) -> Option<String> {
-	let track_id = id.parse::<i64>().ok()?;
+fn local_playlist_cover(track_id: i64, visibility: &VisibilityPolicy) -> Option<String> {
 	if track_id <= 0 || !visibility.allows_track_id(track_id) {
 		return None;
 	}
 	let Some(track) = TRACK_CACHE.get(&track_id) else {
-		return visibility.is_empty().then_some(id);
+		return visibility.is_empty().then(|| track_id.to_string());
 	};
 	if !visibility.allows_track(&track) {
 		return None;
@@ -858,7 +857,7 @@ fn local_playlist_cover(id: String, visibility: &VisibilityPolicy) -> Option<Str
 		.as_ref()
 		.filter(|cover| !cover.is_empty())
 		.cloned()
-		.or(Some(id))
+		.or_else(|| Some(track_id.to_string()))
 }
 
 pub(crate) fn map_local_playlist_into_subsonic(
@@ -876,8 +875,9 @@ pub(crate) fn map_local_playlist_into_subsonic(
 		created: Cow::Owned(playlist.created_at.to_rfc3339()),
 		changed: Some(playlist.updated_at.to_rfc3339()),
 		cover_art: playlist
-			.first_track_id
-			.and_then(|id| local_playlist_cover(id, visibility)),
+			.track_ids
+			.first()
+			.and_then(|&id| local_playlist_cover(id, visibility)),
 		comment: playlist.comment,
 		entry: None,
 	}
@@ -1363,7 +1363,7 @@ mod tests {
 			updated_at: chrono::DateTime::UNIX_EPOCH,
 			song_count: 8,
 			duration: 1600,
-			first_track_id: Some("410000001".into()),
+			track_ids: vec![410000001],
 		};
 
 		let mapped = map_local_playlist_into_subsonic(local_pl, &VisibilityPolicy::default());
@@ -1376,9 +1376,6 @@ mod tests {
 		assert_eq!(mapped.public, Some(false));
 		assert!(!mapped.readonly);
 		assert_eq!(mapped.cover_art.as_deref(), Some("410000001"));
-		assert!(
-			local_playlist_cover("410000001".into(), &VisibilityPolicy::new([12], [], []))
-				.is_none()
-		);
+		assert!(local_playlist_cover(410000001, &VisibilityPolicy::new([12], [], [])).is_none());
 	}
 }

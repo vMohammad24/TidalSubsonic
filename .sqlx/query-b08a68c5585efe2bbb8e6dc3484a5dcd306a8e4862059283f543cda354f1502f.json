@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT DISTINCT ON (p.id)\n\t\t\t\tp.id, p.username, p.name, p.comment, p.created_at, p.updated_at,\n\t\t\t\tCOUNT(t.track_id) OVER (PARTITION BY p.id) AS \"song_count!\",\n\t\t\t\t0::bigint AS \"duration!\", t.track_id AS \"first_track_id?\"\n\t\t\t FROM local_playlists p\n\t\t\t LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id\n\t\t\t\tAND NOT EXISTS (\n\t\t\t\t\tSELECT FROM blocked_entities b\n\t\t\t\t\tWHERE b.username = p.username AND b.entity_kind = 'track'\n\t\t\t\t\t\tAND b.entity_id = t.track_id\n\t\t\t\t)\n\t\t\t WHERE p.username = $1 ORDER BY p.id, t.position",
+  "query": "SELECT\n\t\t\t\tp.id, p.username, p.name, p.comment, p.created_at, p.updated_at,\n\t\t\t\tCOUNT(t.track_id) AS \"song_count!\", 0::bigint AS \"duration!\",\n\t\t\t\tCOALESCE(ARRAY_AGG(t.track_id::bigint ORDER BY t.position)\n\t\t\t\t\tFILTER (WHERE t.track_id IS NOT NULL), ARRAY[]::bigint[]) AS \"track_ids!\"\n\t\t\t FROM local_playlists p\n\t\t\t LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id\n\t\t\t\tAND t.track_id ~ '^[0-9]{1,18}$'\n\t\t\t\tAND NOT EXISTS (\n\t\t\t\t\tSELECT FROM blocked_entities b\n\t\t\t\t\tWHERE b.username = p.username AND b.entity_kind = 'track'\n\t\t\t\t\t\tAND b.entity_id = t.track_id\n\t\t\t\t)\n\t\t\t WHERE p.username = $1 GROUP BY p.id ORDER BY p.id",
   "describe": {
     "columns": [
       {
@@ -83,14 +83,9 @@
       },
       {
         "ordinal": 8,
-        "name": "first_track_id?",
-        "type_info": "Varchar",
-        "origin": {
-          "Table": {
-            "table": "local_playlist_tracks",
-            "name": "track_id"
-          }
-        }
+        "name": "track_ids!",
+        "type_info": "Int8Array",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -107,8 +102,8 @@
       false,
       null,
       null,
-      false
+      null
     ]
   },
-  "hash": "4c6097aa1d8a932d481a95aabc8e431da1050af28b005047e326abc11ea989f2"
+  "hash": "b08a68c5585efe2bbb8e6dc3484a5dcd306a8e4862059283f543cda354f1502f"
 }

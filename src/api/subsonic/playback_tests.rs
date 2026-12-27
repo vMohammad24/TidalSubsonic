@@ -268,6 +268,7 @@ async fn playlist_writes_return_visible_entries_and_matching_cover_art(
 	let summary = &list["playlists"]["playlist"][0];
 	assert_eq!(summary["coverArt"], playlist["coverArt"]);
 	assert_eq!(summary["songCount"], 2);
+	assert_eq!(summary["duration"], playlist["duration"]);
 	assert!(summary.get("entry").is_none());
 	let q = params(&format!("id={id}"));
 	let (detail, _) = render(get_playlist(q, ctx.clone(), db.clone()).await);

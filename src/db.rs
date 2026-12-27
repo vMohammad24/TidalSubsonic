@@ -87,7 +87,7 @@ pub struct LocalPlaylistWithCount {
 	pub updated_at: DateTime<Utc>,
 	pub song_count: i64,
 	pub duration: i64,
-	pub first_track_id: Option<String>,
+	pub track_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
@@ -638,7 +638,7 @@ impl DbManager {
 			 VALUES ($1, $2, $3)
 			 RETURNING id, username, name, comment, created_at, updated_at,
 				0::bigint AS "song_count!", 0::bigint AS "duration!",
-				NULL::text AS "first_track_id?""#,
+				ARRAY[]::bigint[] AS "track_ids!""#,
 			username,
 			name,
 			comment
@@ -653,18 +653,20 @@ impl DbManager {
 	) -> Result<Vec<LocalPlaylistWithCount>, sqlx::Error> {
 		sqlx::query_as!(
 			LocalPlaylistWithCount,
-			r#"SELECT DISTINCT ON (p.id)
+			r#"SELECT
 				p.id, p.username, p.name, p.comment, p.created_at, p.updated_at,
-				COUNT(t.track_id) OVER (PARTITION BY p.id) AS "song_count!",
-				0::bigint AS "duration!", t.track_id AS "first_track_id?"
+				COUNT(t.track_id) AS "song_count!", 0::bigint AS "duration!",
+				COALESCE(ARRAY_AGG(t.track_id::bigint ORDER BY t.position)
+					FILTER (WHERE t.track_id IS NOT NULL), ARRAY[]::bigint[]) AS "track_ids!"
 			 FROM local_playlists p
 			 LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id
+				AND t.track_id ~ '^[0-9]{1,18}$'
 				AND NOT EXISTS (
 					SELECT FROM blocked_entities b
 					WHERE b.username = p.username AND b.entity_kind = 'track'
 						AND b.entity_id = t.track_id
 				)
-			 WHERE p.username = $1 ORDER BY p.id, t.position"#,
+			 WHERE p.username = $1 GROUP BY p.id ORDER BY p.id"#,
 			username,
 		)
 		.fetch_all(&self.pool)
@@ -872,7 +874,6 @@ impl DbManager {
 		Ok(true)
 	}
 
-	/// Fetch local playlist metadata and ordered track IDs in a single roundtrip.
 	pub async fn get_local_playlist_with_tracks(
 		&self,
 		playlist_id: Uuid,
@@ -918,7 +919,7 @@ impl DbManager {
 					updated_at: r.updated_at,
 					song_count: r.song_count,
 					duration: r.duration,
-					first_track_id: None,
+					track_ids: Vec::new(),
 				},
 				r.track_ids,
 			)
@@ -1116,7 +1117,6 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-star local artists in a single DB roundtrip.
 	pub async fn star_artists_local_batch(
 		&self,
 		username: &str,
@@ -1139,7 +1139,6 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-unstar local artists in a single DB roundtrip.
 	pub async fn unstar_artists_local_batch(
 		&self,
 		username: &str,
@@ -2258,5 +2257,10 @@ mod tests {
 			.expect("exists");
 		assert_eq!(filled_pl.song_count, 3);
 		assert_eq!(filled_tracks, added);
+		let lists = db
+			.get_local_playlists(&username)
+			.await
+			.expect("list playlists");
+		assert_eq!(lists[0].track_ids, [10, 20, 30]);
 	}
 }
