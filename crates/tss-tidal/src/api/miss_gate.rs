@@ -10,6 +10,7 @@ static SPACE: LazyLock<Arc<Notify>> = LazyLock::new(Arc::default);
 pub(super) enum MissKey {
 	Entity(&'static str, i64),
 	Categories(Arc<str>),
+	UserMixes(i64, Arc<str>),
 }
 
 pub(super) struct MissGate(MissKey);

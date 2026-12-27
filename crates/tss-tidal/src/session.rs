@@ -2012,7 +2012,6 @@ mod tests {
 			.await
 			.expect("second request using cached headers");
 
-		// Mutate options directly via pub field and confirm header cache refreshes immediately.
 		{
 			let mut opts = session.options.write().unwrap();
 			opts.access_token = Some("tok_2".to_string());

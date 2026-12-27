@@ -182,15 +182,17 @@ static ARTIST_BIO_CACHE: LazyLock<Cache<i64, Arc<ArtistBio>>> = LazyLock::new(||
 		.build()
 });
 
-static USER_MIXES_CACHE: LazyLock<Cache<i64, Arc<[MixPlaylistInfo]>>> = LazyLock::new(|| {
+type UserMixesCache = Cache<(i64, Arc<str>), Arc<[MixPlaylistInfo]>>;
+
+static USER_MIXES_CACHE: LazyLock<UserMixesCache> = LazyLock::new(|| {
 	Cache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.weigher(|_k, v: &Arc<[MixPlaylistInfo]>| {
+		.weigher(|key: &(i64, Arc<str>), v: &Arc<[MixPlaylistInfo]>| {
 			let bytes = v
 				.iter()
 				.map(MixPlaylistInfo::estimated_bytes)
 				.sum::<usize>();
-			clamp_weight(bytes)
+			clamp_weight(size_of_val(key) + key.1.len() + bytes)
 		})
 		.max_capacity(USER_MIXES_CACHE_MAX_BYTES)
 		.build()
@@ -501,14 +503,6 @@ impl TidalApi {
 				}
 
 				tokio::join!(
-					async {
-						match api.get_user_mixes_arc().await {
-							Ok(mixes) => {
-								tracing::debug!(count = %mixes.len(), "Preloaded user mixes");
-							}
-							Err(e) => tracing::debug!(error = %e, "Failed to preload user mixes"),
-						}
-					},
 					async {
 						for fav_track_id in &favorite_track_ids {
 							if let Ok(recs) =
@@ -831,15 +825,28 @@ impl TidalApi {
 	}
 
 	pub async fn get_user_mixes_arc(&self) -> Result<Arc<[MixPlaylistInfo]>, TidalError> {
-		let user_id = self.user_id().ok_or(TidalError::Authentication(
-			"No authenticated user for mix fetch".to_string(),
-		))?;
-
-		if let Some(cached) = USER_MIXES_CACHE.get(&user_id).await {
-			self.session
-				.observe_cache_access("user_mixes", "hit", USER_MIXES_CACHE.entry_count());
-			return Ok(cached);
+		let user_id = self.user_id().ok_or_else(|| {
+			TidalError::Authentication("No authenticated user for mix fetch".into())
+		})?;
+		let key = (user_id, self.session.country_code_arc());
+		let mut gate = None;
+		loop {
+			if let Some(cached) = USER_MIXES_CACHE.get(&key).await {
+				self.session.observe_cache_access(
+					"user_mixes",
+					"hit",
+					USER_MIXES_CACHE.entry_count(),
+				);
+				return Ok(cached);
+			}
+			if gate.is_some() {
+				break;
+			}
+			gate = MissKey::UserMixes(user_id, Arc::clone(&key.1))
+				.claim_or_wait()
+				.await;
 		}
+
 		self.session
 			.observe_cache_access("user_mixes", "miss", USER_MIXES_CACHE.entry_count());
 
@@ -883,7 +890,7 @@ impl TidalApi {
 
 		let cached: Arc<[MixPlaylistInfo]> = Arc::from(all_mixes);
 		if any_succeeded {
-			USER_MIXES_CACHE.insert(user_id, Arc::clone(&cached)).await;
+			USER_MIXES_CACHE.insert(key, Arc::clone(&cached)).await;
 			self.session.observe_cache_access(
 				"user_mixes",
 				"insert",
@@ -2369,7 +2376,6 @@ mod tests {
 		let ids: Vec<&str> = mix1.iter().map(|m| m.id.as_str()).collect();
 		assert_eq!(ids, vec!["m-daily", "m-disc", "m-off"]);
 
-		// 1 bio + 1 lyrics + 1 contributors + 4 mix endpoints = 7 upstream calls total.
 		assert_eq!(calls.load(Ordering::SeqCst), 7);
 		let mix = &mix1[0];
 		assert_eq!(mix.song_count, 15);
@@ -2388,13 +2394,59 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn mix_requests_retry_failures_and_coalesce_per_user_and_market() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				if call < 4 || !req.path.starts_with("/userDailyMixes/me") {
+					return MockResponse::json(404, "{}");
+				}
+				MockResponse::json(
+					200,
+					r#"{"included":[{"type":"playlists","id":"daily","attributes":{"name":"Daily"}}]}"#,
+				)
+			}
+		})
+		.await;
+		let client = |user, country: &str| {
+			let mut api = browsing_api(&server, country);
+			Arc::get_mut(&mut api.session)
+				.expect("unique session")
+				.user_id = Some(user);
+			api
+		};
+		let api = client(888_002, "US");
+		assert!(api.get_user_mixes_arc().await.expect("fallback").is_empty());
+		assert_eq!(calls.load(Ordering::SeqCst), 4);
+		let peer = client(888_002, "US");
+		let (a, b) = tokio::try_join!(api.get_user_mixes_arc(), peer.get_user_mixes_arc())
+			.expect("shared partial result");
+		assert_eq!(a.len(), 1);
+		assert_eq!(a[0].id, "daily");
+		assert!(Arc::ptr_eq(&a, &b));
+		assert_eq!(calls.load(Ordering::SeqCst), 8);
+		for other in [client(888_002, "GB"), client(888_003, "US")] {
+			let mixes = other.get_user_mixes_arc().await.expect("distinct mixes");
+			assert!(!Arc::ptr_eq(&a, &mixes));
+		}
+		assert_eq!(calls.load(Ordering::SeqCst), 16);
+	}
+
+	#[tokio::test]
 	async fn test_search_arc_returns_shared_arc_and_preload_deduplicates() {
 		let search_calls = Arc::new(AtomicUsize::new(0));
 		let fav_album_calls = Arc::new(AtomicUsize::new(0));
+		let mix_calls = Arc::new(AtomicUsize::new(0));
 		let search_calls_srv = Arc::clone(&search_calls);
 		let fav_album_calls_srv = Arc::clone(&fav_album_calls);
+		let mix_calls_srv = Arc::clone(&mix_calls);
 
 		let server = MockServer::start(move |req: MockRequest| {
+			if req.path.contains("Mixes/me") {
+				mix_calls_srv.fetch_add(1, Ordering::SeqCst);
+			}
 			let search_calls = Arc::clone(&search_calls_srv);
 			let fav_album_calls = Arc::clone(&fav_album_calls_srv);
 			async move {
@@ -2407,7 +2459,7 @@ mod tests {
 				} else if req.path.contains("/favorites/albums") {
 					fav_album_calls.fetch_add(1, Ordering::SeqCst);
 					tokio::time::sleep(Duration::from_millis(30)).await;
-					MockResponse::json(200, r#"{"items":[]}"#)
+					MockResponse::json(200, r#"{"items":[{"item":{"id":991235}}]}"#)
 				} else if req.path.contains("/favorites/") || req.path.contains("/playlists") {
 					MockResponse::json(200, r#"{"items":[]}"#)
 				} else {
@@ -2449,6 +2501,8 @@ mod tests {
 		}
 		tokio::time::sleep(Duration::from_millis(100)).await;
 		assert_eq!(fav_album_calls.load(Ordering::SeqCst), 1);
+		assert!(ALBUM_CACHE.contains_key(&991235));
+		assert_eq!(mix_calls.load(Ordering::SeqCst), 0);
 	}
 
 	#[tokio::test]
