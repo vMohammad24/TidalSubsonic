@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
 
 const MAX_BATCHES_PER_KIND: usize = 6;
+const MAX_IDS_PER_KIND: usize = MAX_BATCHES_PER_KIND * BATCH_SIZE;
 const BUDGET: Duration = Duration::from_secs(2);
 static PERMITS: Semaphore = Semaphore::const_new(8);
 const LIST_WAIT: Duration = Duration::from_millis(160);
@@ -112,6 +113,9 @@ async fn wait_for_list(tickets: &[batch::Ticket]) {
 }
 
 pub(super) fn prime_album_list(api: &TidalApi, ids: &[i64]) {
+	if ids.len() > MAX_IDS_PER_KIND {
+		return;
+	}
 	let Some(account) = api.user_id() else { return };
 	let mut key = (
 		Scope {
@@ -121,16 +125,13 @@ pub(super) fn prime_album_list(api: &TidalApi, ids: &[i64]) {
 		},
 		0,
 	);
-	let mut pending = [0; MAX_BATCHES_PER_KIND * BATCH_SIZE];
+	let mut pending = [0; MAX_IDS_PER_KIND];
 	let mut len = 0;
 	for &id in ids {
 		key.1 = id;
 		if id > 0 && !CATALOG.contains_key(&key) && !ABSENT.contains_key(&key) {
 			pending[len] = id;
 			len += 1;
-			if len == pending.len() {
-				break;
-			}
 		}
 	}
 	fill_list(api, &key.0, &pending[..len]);
@@ -194,7 +195,7 @@ pub(super) async fn prime_songs(api: &TidalApi, ids: impl Iterator<Item = i64>) 
 	};
 	let mut key = (scope.clone(), 0);
 	let mut missing = Vec::new();
-	for id in ids.take(MAX_BATCHES_PER_KIND * BATCH_SIZE) {
+	for id in ids.take(MAX_IDS_PER_KIND) {
 		key.1 = id;
 		if !CATALOG.contains_key(&key) && !ABSENT.contains_key(&key) {
 			missing.push(id);
@@ -234,9 +235,7 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids, album_list: bool) -> HashMap
 			lookup.1 = id;
 			if let Some(fields) = CATALOG.get(&lookup) {
 				result.insert((kind, id), fields);
-			} else if pending.len() < MAX_BATCHES_PER_KIND * BATCH_SIZE
-				&& !ABSENT.contains_key(&lookup)
-			{
+			} else if pending.len() < MAX_IDS_PER_KIND && !ABSENT.contains_key(&lookup) {
 				pending.push(id);
 			}
 		}
@@ -268,7 +267,16 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids, album_list: bool) -> HashMap
 	}
 	for (scope, pending) in missing {
 		let mut lookup = (scope, 0);
-		for id in pending {
+		let capped = album_list && pending.len() == MAX_IDS_PER_KIND;
+		let refresh = if capped {
+			ids.catalog(lookup.0.kind)
+		} else {
+			&pending
+		};
+		for &id in refresh {
+			if capped && result.contains_key(&(lookup.0.kind, id)) {
+				continue;
+			}
 			lookup.1 = id;
 			if let Some(fields) = CATALOG.get(&lookup) {
 				result.insert((lookup.0.kind, id), fields);
@@ -282,6 +290,36 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids, album_list: bool) -> HashMap
 mod tests {
 	use super::*;
 	use crate::tidal::session::{Session, SessionOptions};
+
+	#[tokio::test]
+	async fn oversized_lists_skip_priming_and_pick_up_concurrent_fills_beyond_the_cap() {
+		let mut session = Session::new(SessionOptions::default(), None);
+		session.user_id = Some(973102);
+		let api = TidalApi::new(Arc::new(session), false);
+		let scope = Scope {
+			account: 973102,
+			country: api.catalog_country(),
+			kind: ItemKind::Album,
+		};
+		let last = MAX_IDS_PER_KIND as i64 + 1;
+		let mut page: Vec<_> = (1..=last).rev().collect();
+		prime_album_list(&api, &page);
+		page.reverse();
+		let queue = batch::Queue::for_scope(&scope);
+		let tickets = queue.subscribe(&page[..MAX_IDS_PER_KIND]);
+		assert_eq!(tickets.len(), MAX_BATCHES_PER_KIND);
+		for ticket in &tickets[1..] {
+			ticket.done.set(()).expect("ready batch");
+		}
+		tickets[0].schedule(Instant::now() + LIST_FILL, |_| async move {
+			CATALOG.insert((scope, last), Fields::Empty);
+		});
+		let mut ids = Ids::default();
+		ids.history[ItemKind::Album as usize] = page;
+		ids.needs_catalog[ItemKind::Album as usize] = true;
+		let result = load(&api, &ids, true).await;
+		assert!(result.contains_key(&(ItemKind::Album, last)));
+	}
 
 	#[tokio::test]
 	async fn album_lists_keep_cached_fields_while_a_shared_fill_outlives_the_wait() {
