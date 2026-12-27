@@ -33,6 +33,10 @@ pub struct Metadata {
 	pub credits: Vec<Credit>,
 	pub release_date: Option<Arc<str>>,
 	pub created_at: Option<Arc<str>>,
+	pub bpm: Option<f64>,
+	pub isrc: Option<Arc<str>>,
+	pub version: Option<Arc<str>>,
+	pub album_type: Option<Arc<str>>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +79,12 @@ struct Attributes {
 	role: Option<Arc<str>>,
 	release_date: Option<Arc<str>>,
 	created_at: Option<Arc<str>>,
+	bpm: Option<f64>,
+	isrc: Option<Arc<str>>,
+	version: Option<Arc<str>>,
+	album_type: Option<Arc<str>>,
+	#[serde(rename = "type")]
+	legacy_album_type: Option<Arc<str>>,
 	#[serde(default)]
 	tone_tags: Vec<Arc<str>>,
 }
@@ -150,6 +160,19 @@ impl Resource {
 			moods: self.attributes.tone_tags,
 			release_date: self.attributes.release_date,
 			created_at: self.attributes.created_at,
+			bpm: self
+				.attributes
+				.bpm
+				.filter(|bpm| *bpm > 0.0 && bpm.is_finite()),
+			isrc: self.attributes.isrc.filter(|code| !code.trim().is_empty()),
+			version: self
+				.attributes
+				.version
+				.filter(|value| !value.trim().is_empty()),
+			album_type: self
+				.attributes
+				.album_type
+				.or(self.attributes.legacy_album_type),
 			..Default::default()
 		};
 		let Some(rel) = self.relationships else {
@@ -171,24 +194,35 @@ impl Resource {
 					}));
 			}
 		}
-		if result.genres.is_empty() && !rel.items.data.is_empty() {
+		if self.kind == ResourceType::Albums && !rel.items.data.is_empty() {
+			let derive_genres = result.genres.is_empty();
+			let derive_moods = result.moods.is_empty();
 			let mut counts = HashMap::<&str, usize>::new();
-			for item in rel
-				.items
-				.resolve(included)
-				.filter_map(|item| item.relationships.as_deref())
-			{
-				for name in item.genres.resolve(included).filter_map(Resource::name) {
-					let count = counts.entry(name).or_default();
-					if *count == 0 {
-						result.genres.push(Arc::clone(name));
+			for item in rel.items.resolve(included) {
+				if derive_moods && item.kind == ResourceType::Tracks {
+					for tag in &item.attributes.tone_tags {
+						if !tag.trim().is_empty()
+							&& !result.moods.iter().any(|m| m.eq_ignore_ascii_case(tag))
+						{
+							result.moods.push(Arc::clone(tag));
+						}
 					}
-					*count += 1;
+				}
+				if derive_genres && let Some(links) = &item.relationships {
+					for name in links.genres.resolve(included).filter_map(Resource::name) {
+						let count = counts.entry(name).or_default();
+						if *count == 0 {
+							result.genres.push(Arc::clone(name));
+						}
+						*count += 1;
+					}
 				}
 			}
-			result
-				.genres
-				.sort_by_key(|name| std::cmp::Reverse(counts.get(name.as_ref()).copied()));
+			if derive_genres {
+				result
+					.genres
+					.sort_by_key(|name| std::cmp::Reverse(counts.get(name.as_ref()).copied()));
+			}
 		}
 		result
 	}
@@ -292,6 +326,61 @@ mod tests {
 		assert_eq!(song.credits.len(), 1);
 		assert_eq!(song.credits[0].artist_id.as_deref(), Some("5"));
 		assert!(empty.genres.is_empty());
+	}
+
+	#[test]
+	fn track_attributes_survive_without_relationships() -> Result<(), serde_json::Error> {
+		let doc: Document = serde_json::from_value(json!({
+			"data": [
+				{"id":"4","type":"tracks","attributes":{
+					"bpm":119.75,"isrc":"TEST0001","version":"Live"
+				}},
+				{"id":"5","type":"tracks","attributes":{"bpm":0,"isrc":" ","version":""}}
+			]
+		}))?;
+		let items = doc.into_metadata();
+		let song = &items[0].1;
+		assert_eq!(song.bpm, Some(119.75));
+		assert_eq!(song.isrc.as_deref(), Some("TEST0001"));
+		assert_eq!(song.version.as_deref(), Some("Live"));
+		let empty = &items[1].1;
+		assert!(empty.bpm.is_none() && empty.isrc.is_none() && empty.version.is_none());
+		Ok(())
+	}
+
+	#[test]
+	fn album_retains_its_genres_and_shares_unique_track_moods() -> Result<(), serde_json::Error> {
+		let doc: Document = serde_json::from_value(json!({
+			"data": [
+				{"id":"7","type":"albums",
+					"attributes":{"albumType":"EP","type":"ALBUM","version":"Deluxe"},
+					"relationships":{
+						"genres":{"data":[{"type":"genres","id":"a"}]},
+						"items":{"data":[{"type":"tracks","id":"1"},{"type":"tracks","id":"2"}]}
+					}
+				},
+				{"id":"8","type":"albums","attributes":{"type":"SINGLE"}}
+			],
+			"included":[
+				{"id":"1","type":"tracks","attributes":{"toneTags":["Bright"," "]}},
+				{"id":"2","type":"tracks","attributes":{"toneTags":["bright","Warm"]},
+					"relationships":{"genres":{"data":[{"type":"genres","id":"b"}]}}},
+				{"id":"a","type":"genres","attributes":{"genreName":"Pop"}},
+				{"id":"b","type":"genres","attributes":{"genreName":"Rock"}}
+			]
+		}))?;
+		let tag = Arc::clone(&doc.included[0].attributes.tone_tags[0]);
+		let items = doc.into_metadata();
+		let album = &items[0].1;
+		assert_eq!(album.version.as_deref(), Some("Deluxe"));
+		assert_eq!(album.album_type.as_deref(), Some("EP"));
+		assert_eq!(album.genres.len(), 1);
+		assert_eq!(album.genres[0].as_ref(), "Pop");
+		assert_eq!(album.moods.len(), 2);
+		assert!(Arc::ptr_eq(&album.moods[0], &tag));
+		assert_eq!(album.moods[1].as_ref(), "Warm");
+		assert_eq!(items[1].1.album_type.as_deref(), Some("SINGLE"));
+		Ok(())
 	}
 
 	#[test]
