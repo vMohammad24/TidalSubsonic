@@ -1,10 +1,60 @@
 use super::{BATCH_SIZE, Cache, LazyLock, Scope};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
+use tokio::time::{Instant, timeout_at};
 
 const MAX_PAGES: usize = 64;
-pub(super) type Ticket = Arc<OnceCell<()>>;
+static LIST_PENDING: Semaphore = Semaphore::const_new(48);
+static LIST_ACTIVE: Semaphore = Semaphore::const_new(4);
+
+pub(super) type Ticket = Arc<Flight>;
+
+#[derive(Default)]
+pub(super) struct Flight {
+	pub(super) done: OnceCell<()>,
+	background: OnceLock<Semaphore>,
+}
+
+impl Flight {
+	pub(super) fn schedule<F>(self: &Ticket, deadline: Instant, work: impl FnOnce(Ticket) -> F)
+	where
+		F: Future<Output = ()> + Send + 'static,
+	{
+		if self.done.initialized() || self.background.get().is_some() {
+			return;
+		}
+		let Ok(slot) = LIST_PENDING.try_acquire() else {
+			return;
+		};
+		if self.background.set(Semaphore::new(0)).is_err() {
+			return;
+		}
+		let ticket = Arc::clone(self);
+		let fetch = work(Arc::clone(self));
+		tokio::spawn(async move {
+			let _slot = slot;
+			let fill = async {
+				let Ok(_active) = LIST_ACTIVE.acquire().await else {
+					return;
+				};
+				ticket.done.get_or_init(|| fetch).await;
+			};
+			let _ = timeout_at(deadline, fill).await;
+			if let Some(done) = ticket.background.get() {
+				done.close();
+			}
+		});
+	}
+
+	pub(super) async fn wait_for_fill(&self) {
+		if !self.done.initialized()
+			&& let Some(done) = self.background.get()
+		{
+			let _ = done.acquire().await;
+		}
+	}
+}
 
 struct Page {
 	ids: Arc<Vec<i64>>,
@@ -44,7 +94,7 @@ impl Queue {
 		{
 			page.seal();
 		}
-		let mut tickets = Vec::with_capacity(1);
+		let mut tickets = Vec::with_capacity(ids.len().div_ceil(BATCH_SIZE).min(MAX_PAGES));
 		for &id in ids {
 			let page = if let Some(current) = pages.iter().find(|page| page.ids.contains(&id)) {
 				current

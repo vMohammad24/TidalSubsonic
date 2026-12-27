@@ -1484,11 +1484,15 @@ async fn fetch_paginated_visible_albums(
 	offset: usize,
 	size: usize,
 ) -> Vec<Album> {
+	let filtered = subsonic_ctx.visibility.filters_albums();
+	if !filtered && let Some(page) = album_ids.get(offset..) {
+		super::enrichment::prime_album_list(subsonic_ctx, &page[..page.len().min(size)]);
+	}
 	let albums = fetch_paginated_items_with(
 		album_ids,
 		offset,
 		size,
-		subsonic_ctx.visibility.filters_albums(),
+		filtered,
 		25,
 		|album_id| async move {
 			if !subsonic_ctx.visibility.allows_album_id(album_id) {

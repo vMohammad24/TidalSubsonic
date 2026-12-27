@@ -11,10 +11,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout};
 
 const MAX_BATCHES_PER_KIND: usize = 6;
 const BUDGET: Duration = Duration::from_secs(2);
 static PERMITS: Semaphore = Semaphore::const_new(8);
+const LIST_WAIT: Duration = Duration::from_millis(160);
+const LIST_FILL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Scope {
@@ -44,6 +47,29 @@ static ABSENT: LazyLock<Cache<(Scope, i64), ()>> = LazyLock::new(|| {
 		.build()
 });
 
+async fn dispatch(api: &TidalApi, scope: &Scope, queue: &batch::Queue, ticket: &batch::Ticket) {
+	tokio::time::sleep(Duration::from_millis(4)).await;
+	let Ok(_permit) = PERMITS.acquire().await else {
+		return;
+	};
+	let Some(ids) = queue.seal(ticket) else {
+		return;
+	};
+	let mut key = (scope.clone(), 0);
+	let mut pending = [0; BATCH_SIZE];
+	let mut len = 0;
+	for &id in ids.iter() {
+		key.1 = id;
+		if !CATALOG.contains_key(&key) && !ABSENT.contains_key(&key) {
+			pending[len] = id;
+			len += 1;
+		}
+	}
+	if len > 0 {
+		fetch(api, scope, &pending[..len]).await;
+	}
+}
+
 async fn request(api: &TidalApi, scope: &Scope, page: &[i64]) {
 	let queue = batch::Queue::for_scope(scope);
 	let tickets = queue.subscribe(page);
@@ -51,31 +77,63 @@ async fn request(api: &TidalApi, scope: &Scope, page: &[i64]) {
 	stream::iter(tickets)
 		.for_each_concurrent(4, |ticket| async move {
 			ticket
-				.get_or_init(|| async {
-					tokio::time::sleep(Duration::from_millis(4)).await;
-					let Ok(_permit) = PERMITS.acquire().await else {
-						return;
-					};
-					let Some(ids) = queue.seal(&ticket) else {
-						return;
-					};
-					let mut key = (scope.clone(), 0);
-					let mut pending = [0; BATCH_SIZE];
-					let mut len = 0;
-					for &id in ids.iter() {
-						key.1 = id;
-						if !CATALOG.contains_key(&key) && !ABSENT.contains_key(&key) {
-							pending[len] = id;
-							len += 1;
-						}
-					}
-					if len > 0 {
-						fetch(api, scope, &pending[..len]).await;
-					}
-				})
+				.done
+				.get_or_init(|| dispatch(api, scope, queue, &ticket))
 				.await;
 		})
 		.await;
+}
+
+fn fill_list(api: &TidalApi, scope: &Scope, ids: &[i64]) -> Vec<batch::Ticket> {
+	if ids.is_empty() {
+		return Vec::new();
+	}
+	let queue = batch::Queue::for_scope(scope);
+	let tickets = queue.subscribe(ids);
+	let deadline = Instant::now() + LIST_FILL;
+	for ticket in &tickets {
+		ticket.schedule(deadline, |ticket| {
+			let api = api.clone();
+			let scope = scope.clone();
+			let queue = Arc::clone(&queue);
+			async move { dispatch(&api, &scope, &queue, &ticket).await }
+		});
+	}
+	tickets
+}
+
+async fn wait_for_list(tickets: &[batch::Ticket]) {
+	let _ = timeout(LIST_WAIT, async {
+		for ticket in tickets {
+			ticket.wait_for_fill().await;
+		}
+	})
+	.await;
+}
+
+pub(super) fn prime_album_list(api: &TidalApi, ids: &[i64]) {
+	let Some(account) = api.user_id() else { return };
+	let mut key = (
+		Scope {
+			account,
+			country: api.catalog_country(),
+			kind: ItemKind::Album,
+		},
+		0,
+	);
+	let mut pending = [0; MAX_BATCHES_PER_KIND * BATCH_SIZE];
+	let mut len = 0;
+	for &id in ids {
+		key.1 = id;
+		if id > 0 && !CATALOG.contains_key(&key) && !ABSENT.contains_key(&key) {
+			pending[len] = id;
+			len += 1;
+			if len == pending.len() {
+				break;
+			}
+		}
+	}
+	fill_list(api, &key.0, &pending[..len]);
 }
 
 async fn fetch(api: &TidalApi, scope: &Scope, page: &[i64]) {
@@ -152,7 +210,7 @@ pub(super) async fn prime_songs(api: &TidalApi, ids: impl Iterator<Item = i64>) 
 		.await;
 }
 
-pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Fields> {
+pub(super) async fn load(api: &TidalApi, ids: &Ids, album_list: bool) -> HashMap<Key, Fields> {
 	let mut result = HashMap::new();
 	if !ids.needs_catalog.contains(&true) {
 		return result;
@@ -190,15 +248,24 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Fields> {
 	if hits == lookups {
 		return result;
 	}
-	let batches = (0..MAX_BATCHES_PER_KIND).flat_map(|page| {
-		missing.iter().filter_map(move |(scope, ids)| {
-			let tail = ids.get(page * BATCH_SIZE..)?;
-			(!tail.is_empty()).then(|| (scope, &tail[..tail.len().min(BATCH_SIZE)]))
-		})
-	});
-	let fetch =
-		stream::iter(batches).for_each_concurrent(4, |(scope, page)| request(api, scope, page));
-	let _ = tokio::time::timeout(BUDGET, fetch).await;
+	if album_list {
+		let (scope, pending) = &missing[ItemKind::Album as usize];
+		if pending.is_empty() {
+			return result;
+		}
+		let tickets = fill_list(api, scope, pending);
+		wait_for_list(&tickets).await;
+	} else {
+		let batches = (0..MAX_BATCHES_PER_KIND).flat_map(|page| {
+			missing.iter().filter_map(move |(scope, ids)| {
+				let tail = ids.get(page * BATCH_SIZE..)?;
+				(!tail.is_empty()).then(|| (scope, &tail[..tail.len().min(BATCH_SIZE)]))
+			})
+		});
+		let fetch =
+			stream::iter(batches).for_each_concurrent(4, |(scope, page)| request(api, scope, page));
+		let _ = timeout(BUDGET, fetch).await;
+	}
 	for (scope, pending) in missing {
 		let mut lookup = (scope, 0);
 		for id in pending {
@@ -209,4 +276,64 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Fields> {
 		}
 	}
 	result
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::tidal::session::{Session, SessionOptions};
+
+	#[tokio::test]
+	async fn album_lists_keep_cached_fields_while_a_shared_fill_outlives_the_wait() {
+		let mut session = Session::new(SessionOptions::default(), None);
+		session.user_id = Some(973101);
+		let api = TidalApi::new(Arc::new(session), false);
+		let scope = Scope {
+			account: 973101,
+			country: api.catalog_country(),
+			kind: ItemKind::Album,
+		};
+		let mut ids = Ids::default();
+		ids.history[ItemKind::Album as usize] = vec![11, 12];
+		ids.needs_catalog[ItemKind::Album as usize] = true;
+		CATALOG.insert((scope.clone(), 11), Fields::Empty);
+		let queue = batch::Queue::for_scope(&scope);
+		let tickets = queue.subscribe(&[12]);
+		let (release, resume) = tokio::sync::oneshot::channel();
+		tickets[0].schedule(Instant::now() + LIST_FILL, |_| async move {
+			resume.await.expect("resume fill");
+			CATALOG.insert((scope, 12), Fields::Empty);
+		});
+		prime_album_list(&api, &[11, 12]);
+		let (first, second) = timeout(Duration::from_secs(1), async {
+			tokio::join!(load(&api, &ids, true), load(&api, &ids, true))
+		})
+		.await
+		.expect("list wait is bounded");
+		for result in [first, second] {
+			assert_eq!(result.len(), 1);
+			assert!(result.contains_key(&(ItemKind::Album, 11)));
+		}
+		assert!(!tickets[0].done.initialized());
+		release.send(()).expect("fill still running");
+		timeout(Duration::from_secs(1), tickets[0].wait_for_fill())
+			.await
+			.expect("fill completes");
+		assert!(tickets[0].done.initialized());
+		assert_eq!(load(&api, &ids, true).await.len(), 2);
+	}
+
+	#[tokio::test]
+	async fn a_timed_out_fill_leaves_the_ticket_available_for_detail_requests() {
+		let ticket = batch::Ticket::default();
+		ticket.schedule(Instant::now() + Duration::from_millis(10), |_| {
+			std::future::pending()
+		});
+		timeout(Duration::from_secs(1), ticket.wait_for_fill())
+			.await
+			.expect("fill deadline");
+		assert!(!ticket.done.initialized());
+		ticket.done.get_or_init(|| async {}).await;
+		assert!(ticket.done.initialized());
+	}
 }

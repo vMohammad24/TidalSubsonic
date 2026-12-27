@@ -15,6 +15,12 @@ pub(super) use read_ahead::remember_albums;
 use std::collections::HashMap;
 use visit::Visit;
 
+pub(super) fn prime_album_list(ctx: &SubsonicContext, ids: &[i64]) {
+	if ctx.db.is_some() && !ids.is_empty() && ctx.visibility.is_empty() {
+		catalog::prime_album_list(&ctx.tidal_api, ids);
+	}
+}
+
 pub(super) async fn prime_album(ctx: &SubsonicContext, album_id: i64) {
 	if ctx.db.is_some() && ctx.visibility.is_empty() {
 		read_ahead::observe(ctx, album_id);
@@ -127,9 +133,10 @@ impl SubsonicResponseWrapper {
 			return;
 		}
 		let [songs, albums, artists] = &ids.history;
+		let album_list = self.response.album_list.is_some() || self.response.album_list2.is_some();
 		let (state, catalog) = tokio::join!(
 			db.item_state(&ctx.user, songs, albums, artists),
-			catalog::load(&ctx.tidal_api, &ids),
+			catalog::load(&ctx.tidal_api, &ids, album_list),
 		);
 		let states = match state {
 			Ok(rows) => rows
