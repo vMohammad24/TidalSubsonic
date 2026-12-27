@@ -422,8 +422,14 @@ impl TidalApi {
 				return;
 			}
 			tracing::info!(user = %user_id, "Preloading user");
-			let api = self.clone();
+			let genres = self.clone();
+			handle.spawn(async move {
+				if let Err(error) = genres.get_categories_arc().await {
+					tracing::debug!(%error, "Failed to preload genres");
+				}
+			});
 
+			let api = self.clone();
 			handle.spawn(async move {
 				let (albums_res, tracks_res, artists_res) = tokio::join!(
 					collect_pages(|limit, offset| api.get_favorite_albums(user_id, limit, offset)),
@@ -2470,6 +2476,10 @@ mod tests {
 		let search_calls = Arc::new(AtomicUsize::new(0));
 		let fav_album_calls = Arc::new(AtomicUsize::new(0));
 		let mix_calls = Arc::new(AtomicUsize::new(0));
+		let genre_calls = Arc::new(AtomicUsize::new(0));
+		let ready = Arc::new(tokio::sync::Barrier::new(3));
+		let ready_srv = Arc::clone(&ready);
+		let genre_calls_srv = Arc::clone(&genre_calls);
 		let search_calls_srv = Arc::clone(&search_calls);
 		let fav_album_calls_srv = Arc::clone(&fav_album_calls);
 		let mix_calls_srv = Arc::clone(&mix_calls);
@@ -2478,6 +2488,8 @@ mod tests {
 			if req.path.contains("Mixes/me") {
 				mix_calls_srv.fetch_add(1, Ordering::SeqCst);
 			}
+			let ready = Arc::clone(&ready_srv);
+			let genre_calls = Arc::clone(&genre_calls_srv);
 			let search_calls = Arc::clone(&search_calls_srv);
 			let fav_album_calls = Arc::clone(&fav_album_calls_srv);
 			async move {
@@ -2489,9 +2501,15 @@ mod tests {
 					)
 				} else if req.path.contains("/favorites/albums") {
 					fav_album_calls.fetch_add(1, Ordering::SeqCst);
-					tokio::time::sleep(Duration::from_millis(30)).await;
 					MockResponse::json(200, r#"{"items":[{"item":{"id":991235}}]}"#)
-				} else if req.path.contains("/favorites/") || req.path.contains("/playlists") {
+				} else if req.path.starts_with("/genres") {
+					genre_calls.fetch_add(1, Ordering::SeqCst);
+					ready.wait().await;
+					MockResponse::json(200, r#"[{"name":"Jazz","path":"jazz"}]"#)
+				} else if req.path.contains("/playlists") {
+					ready.wait().await;
+					MockResponse::json(200, r#"{"items":[]}"#)
+				} else if req.path.contains("/favorites/") {
 					MockResponse::json(200, r#"{"items":[]}"#)
 				} else {
 					MockResponse::json(200, r#"{"included":[]}"#)
@@ -2503,7 +2521,7 @@ mod tests {
 		let creds = TidalCredentials::new("api-tok", "cid", "csec");
 		let mut session = Session::new(
 			SessionOptions {
-				country_code: Some("US".to_string()),
+				country_code: Some(format!("PRELOAD_{}", uuid::Uuid::new_v4())),
 				access_token: Some("tok".to_string()),
 				credentials: Some(creds),
 				..Default::default()
@@ -2526,11 +2544,15 @@ mod tests {
 		assert!(Arc::ptr_eq(&r1, &r2));
 		assert_eq!(search_calls.load(Ordering::SeqCst), 1);
 
-		// Concurrent preload calls must only trigger a single upstream preload sequence.
 		for _ in 0..8 {
 			api.preload();
 		}
-		tokio::time::sleep(Duration::from_millis(100)).await;
+		tokio::time::timeout(Duration::from_secs(3), ready.wait())
+			.await
+			.expect("favorites load while the genre response is pending");
+		let genres = api.get_categories_arc().await.expect("preloaded genres");
+		assert_eq!(genres[0].path, "jazz");
+		assert_eq!(genre_calls.load(Ordering::SeqCst), 1);
 		assert_eq!(fav_album_calls.load(Ordering::SeqCst), 1);
 		assert!(ALBUM_CACHE.contains_key(&991235));
 		assert_eq!(mix_calls.load(Ordering::SeqCst), 0);
