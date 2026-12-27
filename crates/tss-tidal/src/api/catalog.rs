@@ -292,15 +292,7 @@ fn duration_track_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i64, D::
 
 fn duration_seconds<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i64, D::Error> {
 	Ok(match TextField::deserialize(de)? {
-		TextField::Text(value) => {
-			if let Some((_, suffix)) = value.split_once('.')
-				&& !suffix.strip_suffix('S').is_some_and(|digits| {
-					!digits.is_empty() && digits.as_bytes().iter().all(u8::is_ascii_digit)
-				}) {
-				return Ok(0);
-			}
-			TidalApi::playlist_duration(&value).unwrap_or_default()
-		}
+		TextField::Text(value) => TidalApi::playlist_duration(&value).unwrap_or_default(),
 		TextField::Other(_) => 0,
 	})
 }

@@ -858,15 +858,27 @@ impl TidalApi {
 
 	fn playlist_duration(value: &str) -> Option<i64> {
 		let mut value = value.strip_prefix("PT")?;
+		if value.is_empty() {
+			return None;
+		}
 		let mut total = 0i64;
 		for (unit, scale) in [('H', 3600), ('M', 60), ('S', 1)] {
 			if let Some((raw, rest)) = value.split_once(unit) {
-				let whole = if unit == 'S' {
-					raw.split_once('.').map_or(raw, |(seconds, _)| seconds)
+				let whole = if let Some((seconds, fraction)) = raw.split_once('.') {
+					if unit != 'S'
+						|| fraction.is_empty()
+						|| !fraction.bytes().all(|b| b.is_ascii_digit())
+					{
+						return None;
+					}
+					seconds
 				} else {
 					raw
 				};
-				let amount = whole.parse::<i64>().ok().filter(|n| *n >= 0)?;
+				if !whole.bytes().all(|b| b.is_ascii_digit()) {
+					return None;
+				}
+				let amount = whole.parse::<i64>().ok()?;
 				total = total.checked_add(amount.checked_mul(scale)?)?;
 				value = rest;
 			}
@@ -1714,6 +1726,9 @@ mod tests {
 		assert_eq!(TidalApi::playlist_duration("PT3M45S"), Some(225));
 		assert_eq!(TidalApi::playlist_duration("PT1H20M30S"), Some(4830));
 		assert_eq!(TidalApi::playlist_duration("PT45.123S"), Some(45));
+		for value in ["PT", "PT+1S", "PT10.badS", "PT10.S", "PT1.1M", "PT10.1.2S"] {
+			assert_eq!(TidalApi::playlist_duration(value), None, "{value}");
+		}
 		assert_eq!(TidalApi::playlist_duration("PT10M"), Some(600));
 		assert_eq!(TidalApi::playlist_duration("PT9223372036854775807H"), None);
 		assert_eq!(TidalApi::playlist_duration("invalid_string"), None);
