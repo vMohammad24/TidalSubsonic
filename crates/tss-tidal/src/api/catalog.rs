@@ -242,9 +242,97 @@ impl Document {
 	}
 }
 
+fn catalog_filter(ids: &[i64]) -> Result<StackStr<{ BATCH_SIZE * 20 }>, TidalError> {
+	if ids.len() > BATCH_SIZE || ids.iter().any(|id| *id <= 0) {
+		return Err(TidalError::Unexpected("Invalid catalog ID batch".into()));
+	}
+	let mut filter = StackStr::<{ BATCH_SIZE * 20 }>::new();
+	for (i, &id) in ids.iter().enumerate() {
+		if i != 0 {
+			filter.push_str(",");
+		}
+		filter.push_i64(id);
+	}
+	Ok(filter)
+}
+
+#[derive(Deserialize)]
+struct DurationDocument {
+	data: Vec<DurationTrack>,
+}
+
+#[derive(Deserialize)]
+struct DurationTrack {
+	#[serde(default, deserialize_with = "duration_track_id")]
+	id: i64,
+	attributes: Option<DurationAttributes>,
+}
+
+#[derive(Deserialize)]
+struct DurationAttributes {
+	#[serde(default, deserialize_with = "duration_seconds")]
+	duration: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TextField<'a> {
+	Text(#[serde(borrow)] std::borrow::Cow<'a, str>),
+	Other(serde::de::IgnoredAny),
+}
+
+fn duration_track_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i64, D::Error> {
+	Ok(match TextField::deserialize(de)? {
+		TextField::Text(value) if value.as_bytes().iter().all(u8::is_ascii_digit) => {
+			value.parse().unwrap_or_default()
+		}
+		_ => 0,
+	})
+}
+
+fn duration_seconds<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i64, D::Error> {
+	Ok(match TextField::deserialize(de)? {
+		TextField::Text(value) => {
+			if let Some((_, suffix)) = value.split_once('.')
+				&& !suffix.strip_suffix('S').is_some_and(|digits| {
+					!digits.is_empty() && digits.as_bytes().iter().all(u8::is_ascii_digit)
+				}) {
+				return Ok(0);
+			}
+			TidalApi::playlist_duration(&value).unwrap_or_default()
+		}
+		TextField::Other(_) => 0,
+	})
+}
+
 impl TidalApi {
 	pub fn catalog_country(&self) -> Arc<str> {
 		self.session.country_code_arc()
+	}
+
+	pub async fn track_durations(&self, ids: &[i64]) -> Result<Vec<(i64, i64)>, TidalError> {
+		if ids.is_empty() {
+			return Ok(Vec::new());
+		}
+		let filter = catalog_filter(ids)?;
+		let response = self
+			.session
+			.request::<DurationDocument>(
+				Method::GET,
+				"/tracks",
+				Some(&[("filter[id]", filter.as_str())]),
+				None,
+				ApiVersion::OpenApi,
+			)
+			.await?;
+		Ok(response
+			.data
+			.into_iter()
+			.filter_map(|track| {
+				let seconds = track.attributes?.duration;
+				(seconds > 0 && ids.contains(&track.id)).then_some((track.id, seconds))
+			})
+			.collect())
 	}
 
 	pub async fn catalog_metadata(
@@ -255,16 +343,7 @@ impl TidalApi {
 		if ids.is_empty() {
 			return Ok(Vec::new());
 		}
-		if ids.len() > BATCH_SIZE || ids.iter().any(|id| *id <= 0) {
-			return Err(TidalError::Unexpected("Invalid catalog ID batch".into()));
-		}
-		let mut filter = StackStr::<{ BATCH_SIZE * 20 }>::new();
-		for (i, &id) in ids.iter().enumerate() {
-			if i != 0 {
-				filter.push_str(",");
-			}
-			filter.push_i64(id);
-		}
+		let filter = catalog_filter(ids)?;
 		let (path, include) = match kind {
 			Kind::Track => ("/tracks", "genres,albums.artists,credits"),
 			Kind::Album => ("/albums", "genres,providers,items.genres"),
@@ -293,6 +372,55 @@ impl TidalApi {
 mod tests {
 	use super::*;
 	use serde_json::json;
+
+	#[tokio::test]
+	async fn duration_lookup_only_returns_requested_tracks_with_positive_durations() {
+		use super::super::tests::browsing_api;
+		use crate::session::test_http::{MockRequest, MockResponse, MockServer};
+
+		let server = MockServer::start(|req: MockRequest| async move {
+			assert!(req.path.starts_with("/tracks?"));
+			assert!(
+				req.path
+					.contains("filter%5Bid%5D=1%2C2%2C3%2C4%2C5%2C6%2C7%2C8")
+			);
+			assert!(!req.path.contains("include"));
+			MockResponse::json(
+				200,
+				r#"{"data":[
+				{"id":"8","attributes":{"duration":"PT1H2M3S","bpm":"unused"}},
+				{"id":"7","attributes":{"duration":"PT0S"}},
+				{"id":"6","attributes":{"duration":"PT-1S"}},
+				{"id":"5","attributes":{"duration":"invalid"}},
+				{"id":"4","attributes":{"duration":17}},
+				{"id":"3","attributes":{}},
+				{"id":"2"},
+				{"id":"1","attributes":{"duration":"PT1M15.75S"}},
+				{"id":"0","attributes":{"duration":"PT10S"}},
+				{"id":"9","attributes":{"duration":"PT10S"}},
+				{"id":"bad","attributes":{"duration":"PT10S"}},
+				{"id":"+2","attributes":{"duration":"PT10S"}},
+				{"id":"2","attributes":{"duration":"PT10.badS"}},
+				{"attributes":{"duration":"PT10S"}}
+			]}"#,
+			)
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let rows = api
+			.track_durations(&[1, 2, 3, 4, 5, 6, 7, 8])
+			.await
+			.expect("durations");
+		assert_eq!(rows, [(8, 3723), (1, 75)]);
+		assert!(
+			api.track_durations(&[])
+				.await
+				.expect("empty batch")
+				.is_empty()
+		);
+		assert!(api.track_durations(&[0]).await.is_err());
+		assert!(api.track_durations(&[1; BATCH_SIZE + 1]).await.is_err());
+	}
 
 	#[test]
 	fn catalog_resolves_links_by_type_and_id_instead_of_response_order() {
