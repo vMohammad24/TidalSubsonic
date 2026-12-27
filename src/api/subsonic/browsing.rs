@@ -717,29 +717,36 @@ fn clean_artist_bio(text: &str) -> String {
 	}
 }
 
+fn genre_key(value: &str) -> impl Iterator<Item = char> + '_ {
+	value
+		.chars()
+		.filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '/'))
+		.flat_map(char::to_lowercase)
+}
+
 fn resolve_genre_path<'a>(genre: &'a str, categories: &'a [Category]) -> &'a str {
 	let trimmed = genre.trim();
 	if trimmed.is_empty() {
 		return "";
 	}
 
-	let needle_non_ascii = (!trimmed.is_ascii()).then(|| trimmed.to_lowercase());
-	categories
-		.iter()
-		.find(|cat| {
-			let path = cat.path.trim();
-			if path.is_empty() {
-				return false;
-			}
-			let name = cat.name.trim();
-			if let Some(needle) = &needle_non_ascii {
-				name.to_lowercase() == *needle || path.to_lowercase() == *needle
-			} else {
-				eq_case_insensitive(name, trimmed) || eq_case_insensitive(path, trimmed)
-			}
-		})
-		.map(|cat| cat.path.trim())
-		.unwrap_or(trimmed)
+	let mut alias = None;
+	for category in categories {
+		let path = category.path.trim();
+		if path.is_empty() {
+			continue;
+		}
+		let name = category.name.trim();
+		if eq_case_insensitive(name, trimmed) || eq_case_insensitive(path, trimmed) {
+			return path;
+		}
+		if alias.is_none()
+			&& (genre_key(name).eq(genre_key(trimmed)) || genre_key(path).eq(genre_key(trimmed)))
+		{
+			alias = Some(path);
+		}
+	}
+	alias.unwrap_or(trimmed)
 }
 
 fn pick_random_genre_path<'a>(categories: &'a [Category], rng: &mut impl rand::Rng) -> &'a str {
@@ -1601,6 +1608,9 @@ pub async fn get_album_list(
 			};
 			let categories = api.get_categories_arc().await.unwrap_or_default();
 			let path = resolve_genre_path(genre, &categories);
+			if path.contains('/') && !categories.is_empty() {
+				return album_list_response(req.path(), Vec::new(), Some(0), &subsonic_ctx).await;
+			}
 			match visible_page(
 				offset,
 				size,
@@ -2719,6 +2729,31 @@ mod tests {
 	}
 
 	#[test]
+	fn by_genre_accepts_catalog_labels_and_preserves_exact_paths() {
+		let query: AlbumListQuery =
+			serde_qs::from_str("genre=Hip%20Hop%2FRap&offset=0&size=20&type=byGenre")
+				.expect("album list query");
+		let genre = query.genre.as_deref().expect("genre");
+		let categories = [
+			Category {
+				name: "Hip Hop / Rap".into(),
+				path: "HipHop".into(),
+				..Default::default()
+			},
+			Category {
+				name: "R&B / Soul".into(),
+				path: "RnB".into(),
+				..Default::default()
+			},
+		];
+		assert_eq!(resolve_genre_path(genre, &categories), "HipHop");
+		assert_eq!(resolve_genre_path("hip-hop/rap", &categories), "HipHop");
+		assert_eq!(resolve_genre_path("R&B/Soul", &categories), "RnB");
+		assert_eq!(resolve_genre_path("RnB", &categories), "RnB");
+		assert_eq!(resolve_genre_path("../HipHop", &categories), "../HipHop");
+	}
+
+	#[test]
 	fn test_resolve_genre_path_matches_name_path_and_fallbacks() {
 		use crate::tidal::models::entities::Category;
 
@@ -2746,7 +2781,6 @@ mod tests {
 			},
 		];
 
-		// Exact display name match
 		assert_eq!(
 			resolve_genre_path("Indie / Rock", &categories),
 			"indie-rock"
@@ -2756,7 +2790,6 @@ mod tests {
 			"hip-hop-rap"
 		);
 
-		// Case-insensitive and whitespace-trimmed name match
 		assert_eq!(
 			resolve_genre_path("  indie / rock  ", &categories),
 			"indie-rock"
@@ -2766,7 +2799,6 @@ mod tests {
 			"hip-hop-rap"
 		);
 
-		// Path passthrough (exact and case-insensitive)
 		assert_eq!(resolve_genre_path("indie-rock", &categories), "indie-rock");
 		assert_eq!(
 			resolve_genre_path("HIP-HOP-RAP", &categories),
