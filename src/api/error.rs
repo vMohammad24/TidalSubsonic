@@ -1,11 +1,12 @@
 use crate::tidal::error::TidalError;
+use std::sync::Arc;
 use thiserror::Error;
 
 #[allow(dead_code)]
 #[derive(Error, Debug)]
 pub enum AppError {
 	#[error("Tidal API error: {0}")]
-	Tidal(#[from] TidalError),
+	Tidal(#[from] Arc<TidalError>),
 
 	#[error("Database error: {0}")]
 	Database(#[from] sqlx::Error),
@@ -21,6 +22,12 @@ pub enum AppError {
 
 	#[error("Internal error: {0}")]
 	Internal(String),
+}
+
+impl From<TidalError> for AppError {
+	fn from(error: TidalError) -> Self {
+		Self::Tidal(Arc::new(error))
+	}
 }
 
 pub(crate) fn upstream_response(error: &TidalError) -> (i32, &'static str) {
@@ -67,7 +74,7 @@ mod tests {
 			(TidalError::ApiError(500, "hidden".into()), 0),
 			(TidalError::RateLimitAfter(60), 0),
 		] {
-			let (code, message) = AppError::Tidal(upstream).into_subsonic_code_and_msg();
+			let (code, message) = AppError::from(upstream).into_subsonic_code_and_msg();
 			assert_eq!(code, expected);
 			assert!(!message.contains("hidden"));
 		}

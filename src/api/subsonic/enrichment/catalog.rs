@@ -66,6 +66,47 @@ async fn request(api: &TidalApi, scope: &Scope, page: &[i64]) {
 		.await;
 }
 
+pub(super) async fn prime_album(api: &TidalApi, album_id: i64) {
+	let Some(account) = api.user_id() else { return };
+	let mut scope = Scope {
+		account,
+		country: api.catalog_country(),
+		kind: ItemKind::Album,
+	};
+	let key = (scope.clone(), album_id);
+	let album = match CATALOG.get(&key) {
+		Some(album) => album,
+		None => {
+			request(api, &scope, &[album_id]).await;
+			let Some(album) = CATALOG.get(&key) else {
+				return;
+			};
+			album
+		}
+	};
+	scope.kind = ItemKind::Song;
+	let mut key = (scope.clone(), 0);
+	let mut missing = Vec::new();
+	for &id in album
+		.track_ids
+		.iter()
+		.take(MAX_BATCHES_PER_KIND * BATCH_SIZE)
+	{
+		key.1 = id;
+		if !CATALOG.contains_key(&key) {
+			missing.push(id);
+		}
+	}
+	if missing.is_empty() {
+		return;
+	}
+	missing.sort_unstable();
+	missing.dedup();
+	for page in missing.chunks(BATCH_SIZE).take(MAX_BATCHES_PER_KIND) {
+		request(api, &scope, page).await;
+	}
+}
+
 pub(super) async fn load(api: &TidalApi, ids: &Ids) -> HashMap<Key, Arc<Fields>> {
 	let mut result = HashMap::new();
 	if !ids.needs_catalog.contains(&true) {

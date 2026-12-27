@@ -749,12 +749,21 @@ pub async fn download(
 				None
 			};
 
-			let mut album_tracks =
-				crate::api::subsonic::browsing::fetch_all_album_tracks(api, id).await;
-			if visibility_restricted {
-				album_tracks.retain(|track| subsonic_ctx.visibility.allows_track(track));
-			}
-
+			let album_tracks = match api.album_tracks_arc(id).await {
+				Ok(tracks) => tracks,
+				Err(error) => match error.as_ref() {
+					TidalError::ResourceNotFound(..) | TidalError::ApiError(404, _) => {
+						Arc::default()
+					}
+					TidalError::RateLimitAfter(seconds) => {
+						return media_error_to_response(ChunkError::RateLimitAfter(*seconds));
+					}
+					TidalError::RateLimit | TidalError::ApiError(429, _) => {
+						return HttpResponse::TooManyRequests().finish();
+					}
+					_ => return HttpResponse::BadGateway().finish(),
+				},
+			};
 			if !album_tracks.is_empty() {
 				(prefetched_album, album_tracks)
 			} else if !visibility_restricted
@@ -784,27 +793,30 @@ pub async fn download(
 		}
 	};
 
-	let mut iter = album_tracks.into_iter();
+	let visibility = subsonic_ctx.visibility.clone();
+	let mut iter = album_tracks
+		.iter()
+		.enumerate()
+		.filter(|(_, track)| visibility.allows_track(track));
 	let mut first_ready = None;
-	for track in iter.by_ref() {
+	for (index, track) in iter.by_ref() {
 		if let Ok(info) = api.get_stream_url(track.id, Quality::HiRes).await {
-			first_ready = Some((track, info));
+			first_ready = Some((index, info));
 			break;
 		}
 	}
-	let Some((first_track, first_playback_info)) = first_ready else {
+	let Some((start, first_playback_info)) = first_ready else {
 		return HttpResponse::NotFound().finish();
 	};
-	let remaining_tracks: Vec<Track> = iter.collect();
-	if remaining_tracks.is_empty() {
-		let fallback_id = first_track.id;
+	if iter.next().is_none() {
+		let first_track = &album_tracks[start];
 		return build_single_track_download_response(
 			&req,
 			api,
 			client,
 			first_playback_info,
-			fallback_id,
-			Some(&first_track),
+			first_track.id,
+			Some(first_track),
 			prefetched_album.as_deref(),
 		)
 		.await;
@@ -815,8 +827,9 @@ pub async fn download(
 		.map(|a| a.title.as_str())
 		.filter(|title| !title.is_empty())
 		.or_else(|| {
-			std::iter::once(&first_track)
-				.chain(remaining_tracks.iter())
+			album_tracks[start..]
+				.iter()
+				.filter(|track| visibility.allows_track(track))
 				.map(|track| track.album.title.as_str())
 				.find(|title| !title.is_empty())
 		})
@@ -838,7 +851,10 @@ pub async fn download(
 
 		let mut unique_album_ids: HashSet<i64> = HashSet::new();
 		let mut unique_covers: Vec<String> = Vec::new();
-		for track in std::iter::once(&first_track).chain(remaining_tracks.iter()) {
+		let tracks = album_tracks[start..]
+			.iter()
+			.filter(|track| visibility.allows_track(track));
+		for track in tracks.clone() {
 			if track.album.id > 0 && !albums.contains_key(&track.album.id) {
 				unique_album_ids.insert(track.album.id);
 			}
@@ -882,22 +898,17 @@ pub async fn download(
 			.collect()
 			.await;
 
-		let multi_disc = std::iter::once(&first_track)
-			.chain(remaining_tracks.iter())
-			.any(|track| {
-				track_disc_number(track).is_some_and(|d| d > 1)
-					|| track.album.number_of_volumes.is_some_and(|v| v > 1)
-					|| albums
-						.get(&track.album.id)
-						.and_then(|a| a.number_of_volumes)
-						.is_some_and(|v| v > 1)
-			});
-		let mut used_filenames = HashSet::with_capacity(remaining_tracks.len() + 1);
-
-		let tracks_with_initial_info = std::iter::once((first_track, Some(first_playback_info)))
-			.chain(remaining_tracks.into_iter().map(|track| (track, None)));
-
-		for (index, (track, prefetched_info)) in tracks_with_initial_info.enumerate() {
+		let multi_disc = tracks.clone().any(|track| {
+			track_disc_number(track).is_some_and(|d| d > 1)
+				|| track.album.number_of_volumes.is_some_and(|v| v > 1)
+				|| albums
+					.get(&track.album.id)
+					.and_then(|a| a.number_of_volumes)
+					.is_some_and(|v| v > 1)
+		});
+		let mut used_filenames = HashSet::with_capacity(album_tracks.len() - start);
+		let mut initial_info = Some(first_playback_info);
+		for (index, track) in tracks.enumerate() {
 			let cover_art = track
 				.album
 				.cover
@@ -907,7 +918,7 @@ pub async fn download(
 				.get(&track.album.id)
 				.map(Arc::as_ref)
 				.unwrap_or(&track.album);
-			let (playback_info, lyrics, contributors) = match prefetched_info {
+			let (playback_info, lyrics, contributors) = match initial_info.take() {
 				Some(info) => {
 					let (lyrics, contributors) = tokio::join!(
 						api.get_lyrics_arc(track.id),
@@ -932,7 +943,7 @@ pub async fn download(
 			};
 
 			let metadata = assemble_download_metadata(
-				&track,
+				track,
 				resolved_album,
 				&playback_info,
 				cover_art,
@@ -961,7 +972,7 @@ pub async fn download(
 			let mut track_stream = opened.stream;
 
 			let filename = format_zip_track_filename(
-				Some(&track),
+				Some(track),
 				index,
 				&safe_title,
 				content_type_extension(&content_type),
@@ -1675,7 +1686,6 @@ mod tests {
 			format_zip_track_filename(None, 2, "Untitled", "flac", false, &mut used),
 			"03 - Untitled.flac"
 		);
-		// Colliding filename (including case-insensitive collision)
 		assert_eq!(
 			format_zip_track_filename(
 				Some(&single_track),
@@ -1699,7 +1709,6 @@ mod tests {
 			"04 - track four (3).flac"
 		);
 
-		// Multi-disc album prefixes D01-, D02-
 		let mut multi_used = HashSet::new();
 		let disc1 = Track {
 			track_number: 1,
@@ -1721,7 +1730,6 @@ mod tests {
 			format_zip_track_filename(Some(&disc2), 1, "Intro", "flac", true, &mut multi_used),
 			"D02-01 - Intro.flac"
 		);
-		// Duplicate on same disc still deduplicates
 		assert_eq!(
 			format_zip_track_filename(Some(&disc2), 2, "Intro", "flac", true, &mut multi_used),
 			"D02-01 - Intro (2).flac"

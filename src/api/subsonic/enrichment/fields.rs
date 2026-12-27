@@ -7,6 +7,7 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 pub(super) struct Fields {
+	pub(super) track_ids: Box<[i64]>,
 	genres: Box<[ItemGenre]>,
 	labels: Arc<[RecordLabel]>,
 	moods: Arc<[Arc<str>]>,
@@ -69,6 +70,7 @@ impl From<Metadata> for Fields {
 				_ => kind,
 			});
 		Self {
+			track_ids: data.track_ids.into_boxed_slice(),
 			genres: data
 				.genres
 				.into_iter()
@@ -213,6 +215,7 @@ impl Fields {
 		let artist_bytes =
 			|a: &ArtistRef| a.name.capacity() + a.id.as_ref().map_or(0, String::capacity);
 		let mut bytes = size_of::<Self>()
+			+ size_of_val(self.track_ids.as_ref())
 			+ self.created.capacity()
 			+ self
 				.display_composer

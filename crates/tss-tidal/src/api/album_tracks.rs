@@ -58,6 +58,13 @@ impl TidalApi {
 			return Ok(self.fetch_album_tracks(album_id).await?.into());
 		};
 		let key = (user_id, self.session.country_code_arc(), album_id);
+		if let Some(tracks) = ALBUM_TRACKS.get(&key).await {
+			self.session
+				.observe_cache_access("album_tracks", "hit", ALBUM_TRACKS.entry_count());
+			return Ok(tracks);
+		}
+		self.session
+			.observe_cache_access("album_tracks", "miss", ALBUM_TRACKS.entry_count());
 		ALBUM_TRACKS
 			.try_get_with(key, async {
 				let tracks = self.fetch_album_tracks(album_id).await?;

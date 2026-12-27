@@ -31,8 +31,6 @@ use moka::sync::Cache;
 use rand::seq::{IteratorRandom, SliceRandom};
 use serde::Deserialize;
 
-const ALBUM_TRACKS_PAGE_SIZE: u32 = 500;
-const MAX_ALBUM_TRACK_PAGES: usize = 20;
 const DEFAULT_RANDOM_GENRE: &str = "Pop";
 const MUSIC_FOLDER_ID: i32 = 1;
 const IGNORED_ARTICLES: &str = "The A An";
@@ -1764,74 +1762,6 @@ async fn album_list_response(
 	response
 }
 
-pub(crate) async fn fetch_all_album_tracks(
-	api: &crate::tidal::api::TidalApi,
-	album_id: i64,
-) -> Vec<crate::tidal::models::entities::Track> {
-	fetch_all_album_tracks_with(
-		ALBUM_TRACKS_PAGE_SIZE,
-		MAX_ALBUM_TRACK_PAGES,
-		|limit, offset| async move { api.get_album_tracks(album_id, limit, offset).await },
-	)
-	.await
-}
-
-async fn fetch_all_album_tracks_with<F, Fut>(
-	page_size: u32,
-	max_pages: usize,
-	mut fetch_page: F,
-) -> Vec<crate::tidal::models::entities::Track>
-where
-	F: FnMut(u32, u32) -> Fut,
-	Fut: std::future::Future<
-			Output = Result<
-				crate::tidal::models::SearchResultItems<crate::tidal::models::entities::Track>,
-				crate::tidal::error::TidalError,
-			>,
-		>,
-{
-	let mut all_tracks = Vec::new();
-	let mut offset = 0u32;
-
-	for _ in 0..max_pages {
-		let Ok(page) = fetch_page(page_size, offset).await else {
-			break;
-		};
-		let received = page.items.len();
-		let total = page
-			.total_number_of_items
-			.and_then(|n| usize::try_from(n).ok());
-
-		if all_tracks.is_empty() {
-			all_tracks = page.items;
-		} else {
-			all_tracks.extend(page.items);
-		}
-
-		if received == 0 {
-			break;
-		}
-		if let Some(total) = total {
-			if all_tracks.len() >= total {
-				break;
-			}
-			let max_expected = total.min((page_size as usize).saturating_mul(max_pages));
-			if max_expected > all_tracks.capacity() {
-				all_tracks.reserve(max_expected - all_tracks.len());
-			}
-		} else if received < page_size as usize {
-			break;
-		}
-
-		let Some(next_offset) = offset.checked_add(received as u32) else {
-			break;
-		};
-		offset = next_offset;
-	}
-
-	all_tracks
-}
-
 fn merge_artist_discography(
 	artist_id: i64,
 	albums_res: Result<Vec<TidalAlbum>, TidalError>,
@@ -1867,51 +1797,63 @@ async fn fetch_artist_discography(api: &TidalApi, artist_id: i64) -> Vec<TidalAl
 	merge_artist_discography(artist_id, albums, singles)
 }
 
-pub async fn get_album(
-	query: QsQuery<IdQuery>,
-	_manager: web::Data<TidalClientManager>,
-	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-) -> ApiResult {
-	ApiResult::from_result(
-		async move {
-			let api = &subsonic_ctx.tidal_api;
-
-			let album_id = query
-				.id
-				.parse::<i64>()
-				.map_err(|_| AppError::BadRequest("Invalid album ID".into()))?;
-
-			let tidal_album = api.get_album_arc(album_id).await?;
-			if !subsonic_ctx.visibility.allows_album(&tidal_album) {
-				return Err(AppError::NotFound("Album not found".into()));
-			}
-			let tracks = fetch_all_album_tracks(api, album_id).await;
-			let songs = mapping::map_tidal_tracks_batch(
-				tracks
-					.into_iter()
-					.filter(|track| subsonic_ctx.visibility.allows_track(track)),
-				&subsonic_ctx,
-				Some(&tidal_album),
-				true,
-			);
-
-			let starred_lookup = subsonic_ctx.starred_lookup();
-			let starred = starred_lookup.read();
-			let mut subsonic_album =
-				mapping::map_tidal_album_ref_with_starred(&tidal_album, &starred, None);
-			drop(starred);
-
-			subsonic_album.song_count = songs.len() as i32;
-			subsonic_album.duration = songs.iter().map(|song| song.duration).sum();
-			subsonic_album.song = Some(songs);
-
-			let mut resp = SubsonicResponseWrapper::ok();
-			resp.response.album = Some(subsonic_album);
-			resp.enrich(&subsonic_ctx).await;
-			Ok::<_, AppError>(resp)
-		}
-		.await,
+fn album_songs(
+	ctx: &SubsonicContext,
+	album: &TidalAlbum,
+	tracks: &[Arc<Track>],
+) -> Vec<super::models::Song> {
+	let tracks = tracks.iter().map(Arc::as_ref);
+	if ctx.visibility.is_empty() {
+		return mapping::map_tidal_tracks_ref_batch(tracks, ctx, Some(album));
+	}
+	mapping::map_tidal_tracks_ref_batch(
+		tracks.filter(|track| ctx.visibility.allows_track(track)),
+		ctx,
+		Some(album),
 	)
+}
+
+async fn album_response(
+	ctx: &SubsonicContext,
+	album_id: i64,
+) -> Result<SubsonicResponseWrapper, AppError> {
+	let api = &ctx.tidal_api;
+	let (album, tracks) = if ctx.visibility.is_empty() {
+		tokio::try_join!(
+			async { api.get_album_arc(album_id).await.map_err(Arc::new) },
+			api.album_tracks_arc(album_id)
+		)?
+	} else {
+		let album = api.get_album_arc(album_id).await?;
+		if !ctx.visibility.allows_album(&album) {
+			return Err(AppError::NotFound("Album not found".into()));
+		}
+		(album, api.album_tracks_arc(album_id).await?)
+	};
+
+	let songs = album_songs(ctx, &album, &tracks);
+	let mut result =
+		mapping::map_tidal_album_ref_with_starred(&album, &ctx.starred_lookup().read(), None);
+	result.song_count = songs.len() as i32;
+	result.duration = songs.iter().map(|song| song.duration).sum();
+	result.song = Some(songs);
+	let mut resp = SubsonicResponseWrapper::ok();
+	resp.response.album = Some(result);
+	resp.enrich(ctx).await;
+	Ok(resp)
+}
+
+pub async fn get_album(query: QsQuery<IdQuery>, ctx: web::ReqData<SubsonicContext>) -> ApiResult {
+	let Ok(album_id @ 1..) = query.id.parse::<i64>() else {
+		return ApiResult(Err(AppError::BadRequest("Invalid album ID".into())));
+	};
+	let response = album_response(&ctx, album_id);
+	tokio::pin!(response);
+	ApiResult(tokio::select! {
+		biased;
+		result = &mut response => result,
+		_ = super::enrichment::prime_album(&ctx, album_id) => response.await,
+	})
 }
 
 pub async fn get_artist(
@@ -2038,22 +1980,27 @@ pub async fn get_music_directory(
 
 	if let Ok(num_id) = query.id.parse::<i64>() {
 		let folder_id = query.0.id;
-		if let Ok(tidal_album) = api.get_album_arc(num_id).await {
+		let album = match api.get_album_arc(num_id).await {
+			Ok(album) => Some(album),
+			Err(TidalError::ResourceNotFound(..) | TidalError::ApiError(404, _)) => None,
+			Err(error) => {
+				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
+			}
+		};
+		if let Some(tidal_album) = album {
 			if !subsonic_ctx.visibility.allows_album(&tidal_album) {
 				return SubsonicResponder(SubsonicResponseWrapper::error(
 					70,
 					"Directory not found",
 				));
 			}
-			let tracks = fetch_all_album_tracks(api, num_id).await;
-			let songs = mapping::map_tidal_tracks_batch(
-				tracks
-					.into_iter()
-					.filter(|track| subsonic_ctx.visibility.allows_track(track)),
-				&subsonic_ctx,
-				Some(&tidal_album),
-				true,
-			);
+			let tracks = match api.album_tracks_arc(num_id).await {
+				Ok(tracks) => tracks,
+				Err(error) => {
+					return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
+				}
+			};
+			let songs = album_songs(&subsonic_ctx, &tidal_album, &tracks);
 			let children: Vec<_> = songs
 				.into_iter()
 				.map(|song| Child::from_song(song, &folder_id))
@@ -2277,6 +2224,10 @@ mod tests {
 	}
 
 	fn test_context() -> SubsonicContext {
+		context_with_visibility(VisibilityPolicy::default())
+	}
+
+	fn context_with_visibility(visibility: VisibilityPolicy) -> SubsonicContext {
 		use crate::api::subsonic::middleware::SubsonicContextInner;
 		use crate::tidal::session::{Session, SessionOptions};
 		SubsonicContext::new(SubsonicContextInner {
@@ -2290,8 +2241,34 @@ mod tests {
 			use_playlists: false,
 			use_favorites: false,
 			use_event_batch: false,
-			visibility: Default::default(),
+			visibility,
 		})
+	}
+
+	#[tokio::test]
+	async fn shared_album_tracks_preserve_order_and_profile_visibility() {
+		let album = TidalAlbum {
+			id: 914100,
+			..Default::default()
+		};
+		let track = |id| {
+			Arc::new(Track {
+				id,
+				album: album.clone(),
+				..Default::default()
+			})
+		};
+		let a = track(914102);
+		let tracks = [Arc::clone(&a), track(914101), a];
+		let restricted = context_with_visibility(VisibilityPolicy::new([], [], [914102]));
+		let visible = album_songs(&restricted, &album, &tracks);
+		assert_eq!(visible.len(), 1);
+		assert_eq!(visible[0].id, "914101");
+		let full = album_songs(&test_context(), &album, &tracks);
+		assert_eq!(
+			full.iter().map(|song| song.id.as_str()).collect::<Vec<_>>(),
+			["914102", "914101", "914102"]
+		);
 	}
 
 	#[tokio::test]
@@ -2660,42 +2637,6 @@ mod tests {
 		};
 		assert_eq!(rank_history(plays(), true), [7, 8, 6]);
 		assert_eq!(rank_history(plays(), false), [8, 6, 7]);
-	}
-
-	#[tokio::test]
-	async fn test_fetch_all_album_tracks_paginates_until_total() {
-		use crate::tidal::models::SearchResultItems;
-		use crate::tidal::models::entities::Track;
-
-		let offsets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let offsets_clone = offsets.clone();
-
-		let tracks = fetch_all_album_tracks_with(500, 10, move |_limit, offset| {
-			let offsets = offsets_clone.clone();
-			async move {
-				offsets.lock().unwrap().push(offset);
-				let total = 230usize;
-				let start = offset as usize;
-				let end = (start + 100).min(total);
-				let items = (start..end)
-					.map(|i| Track {
-						id: i as i64 + 1,
-						track_number: i as i32 + 1,
-						..Default::default()
-					})
-					.collect();
-				Ok(SearchResultItems {
-					items,
-					limit: Some(100),
-					offset: Some(offset as i32),
-					total_number_of_items: Some(total as i32),
-				})
-			}
-		})
-		.await;
-
-		assert_eq!(tracks.len(), 230);
-		assert_eq!(*offsets.lock().unwrap(), vec![0, 100, 200]);
 	}
 
 	#[test]

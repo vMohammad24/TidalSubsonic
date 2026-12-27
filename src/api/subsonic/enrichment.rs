@@ -13,6 +13,12 @@ use fields::Fields;
 use std::collections::HashMap;
 use visit::Visit;
 
+pub(super) async fn prime_album(ctx: &SubsonicContext, album_id: i64) {
+	if ctx.db.is_some() && ctx.visibility.is_empty() {
+		catalog::prime_album(&ctx.tidal_api, album_id).await;
+	}
+}
+
 type Key = (ItemKind, i64);
 const KINDS: [ItemKind; 3] = [ItemKind::Song, ItemKind::Album, ItemKind::Artist];
 
