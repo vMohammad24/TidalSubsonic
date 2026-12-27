@@ -1,4 +1,8 @@
-use actix_web::{FromRequest, HttpMessage, HttpRequest, dev::Payload, error::ErrorBadRequest};
+use crate::api::subsonic::models::SubsonicResponseWrapper;
+use crate::api::subsonic::response::SubsonicResponder;
+use actix_web::{
+	FromRequest, HttpMessage, HttpRequest, Responder, dev::Payload, error::InternalError,
+};
 use serde::Deserializer;
 use serde::de::{self, DeserializeOwned, Visitor};
 use std::borrow::Cow;
@@ -126,14 +130,12 @@ where
 
 	fn from_request(req: &HttpRequest, _payload: &mut Payload) -> Self::Future {
 		let parsed = with_merged_query_string(req, |query| serde_qs::from_str::<T>(query));
-
-		match parsed {
-			Ok(val) => ready(Ok(QsQuery(val))),
-			Err(e) => {
-				tracing::error!(error = %e, path = %req.path(), "Query deserialize error");
-				ready(Err(ErrorBadRequest("Query deserialize error")))
-			}
-		}
+		ready(parsed.map(QsQuery).map_err(|_| {
+			const MESSAGE: &str = "Missing or invalid request parameters";
+			let response =
+				SubsonicResponder(SubsonicResponseWrapper::error(10, MESSAGE)).respond_to(req);
+			InternalError::from_response(MESSAGE, response).into()
+		}))
 	}
 }
 
@@ -162,6 +164,52 @@ mod tests {
 			with_merged_query_string(&req, str::to_owned),
 			"id=from_body&size=300"
 		);
+	}
+
+	#[actix_web::test]
+	async fn query_errors_use_the_requested_subsonic_format() {
+		use crate::api::subsonic::middleware::SubsonicAuth;
+		use actix_web::{App, HttpResponse, http::header, web};
+
+		let app = actix_test::init_service(App::new().wrap(SubsonicAuth).route(
+			"/rest/getCoverArt",
+			web::to(|_: QsQuery<SampleQuery>| async { HttpResponse::NoContent().finish() }),
+		))
+		.await;
+
+		let missing = actix_test::TestRequest::get()
+			.uri("/rest/getCoverArt")
+			.to_request();
+		let response = actix_test::call_service(&app, missing).await;
+		assert_eq!(response.status(), 200);
+		let body = actix_test::read_body(response).await;
+		let xml = std::str::from_utf8(&body).expect("error XML");
+		assert!(xml.contains(r#"status="failed""#));
+		assert!(xml.contains(r#"<error code="10""#));
+
+		let malformed = actix_test::TestRequest::post()
+			.uri("/rest/getCoverArt?id=1")
+			.insert_header((header::CONTENT_TYPE, "application/x-www-form-urlencoded"))
+			.set_payload("f=json&size=invalid-secret-value")
+			.to_request();
+		let response = actix_test::call_service(&app, malformed).await;
+		assert_eq!(response.status(), 200);
+		let body: serde_json::Value = actix_test::read_body_json(response).await;
+		let error = &body["subsonic-response"];
+		assert_eq!(error["status"], "failed");
+		assert_eq!(error["openSubsonic"], true);
+		assert_eq!(error["error"]["code"], 10);
+		assert_eq!(
+			error["error"]["message"],
+			"Missing or invalid request parameters"
+		);
+
+		let jsonp = actix_test::TestRequest::get()
+			.uri("/rest/getCoverArt?f=jsonp&callback=showError")
+			.to_request();
+		let body = actix_test::call_and_read_body(&app, jsonp).await;
+		assert!(body.starts_with(b"showError("));
+		assert!(body.ends_with(b");"));
 	}
 
 	#[actix_web::test]

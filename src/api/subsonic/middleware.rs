@@ -1403,14 +1403,11 @@ mod tests {
 		assert_eq!(decoded.p.as_deref(), Some("pass word"));
 		assert_eq!(decoded.format, "jsonp");
 
-		// Identical duplicate params succeed; conflicting params are rejected.
 		assert!(parse_auth_query("u=alice&u=alice&p=secret").is_ok());
 		assert!(parse_auth_query("u=alice&u=bob&p=secret").is_err());
 
-		// Invalid UTF-8 percent escape is rejected.
 		assert!(parse_auth_query("u=alice%FF&p=secret").is_err());
 
-		// Unicode char length check (128 chars valid, 129 chars invalid).
 		let ok_unicode = format!("u={}&p=x", "é".repeat(128));
 		assert!(parse_auth_query(&ok_unicode).unwrap().is_valid_lengths());
 		let bad_unicode = format!("u={}&p=x", "é".repeat(129));
