@@ -646,12 +646,11 @@ fn map_track(
 	};
 	let external_album = album_attrs.or(cached_album.as_deref());
 	let album = external_album.unwrap_or(&track.album);
-	let date = track
+	let release_date = track
 		.release_date
 		.as_deref()
 		.or(track.album.release_date.as_deref())
-		.or(album.release_date.as_deref())
-		.or(track.stream_start_date.as_deref());
+		.or(album.release_date.as_deref());
 	let (content_type, suffix, bit_rate) = audio_format(&track);
 	let mut track_id_buf = [0u8; 20];
 	let track_id = format_i64_buf(track.id, &mut track_id_buf);
@@ -663,7 +662,7 @@ fn map_track(
 		parent: album.id.to_string(),
 		album_id: album.id.to_string(),
 		track: track.track_number,
-		year: extract_year(date),
+		year: extract_year(release_date),
 		content_type: Cow::Borrowed(content_type),
 		suffix: Cow::Borrowed(suffix),
 		starred: starred.get(track.id).map(|d| format_date(Some(d))),
@@ -674,7 +673,8 @@ fn map_track(
 			.disc_number
 			.filter(|d| *d > 0)
 			.or_else(|| (track.volume_number > 0).then_some(track.volume_number)),
-		created: date
+		created: release_date
+			.or(track.stream_start_date.as_deref())
 			.map(|date| format_date(Some(date)))
 			.filter(|date| !date.is_empty()),
 		type_: Cow::Borrowed("music"),
@@ -1050,6 +1050,21 @@ mod tests {
 		);
 		assert!(xml.contains(r#"<isrc>TEST0001</isrc>"#), "{xml}");
 		Ok(())
+	}
+
+	#[test]
+	fn stream_availability_is_not_the_release_year() {
+		let track = TidalTrack {
+			stream_start_date: Some("2024-06-20T00:00:00Z".into()),
+			..Default::default()
+		};
+		let song = map_tidal_track_ref_with_starred(&track, &StarredGuard::empty(), None, None);
+		assert!(song.year.is_none());
+		assert!(
+			song.created
+				.as_deref()
+				.is_some_and(|date| date.starts_with("2024-06-20"))
+		);
 	}
 
 	#[test]
