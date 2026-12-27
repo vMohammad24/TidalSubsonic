@@ -756,12 +756,42 @@ where
 			.and_then(|n| usize::try_from(n).ok());
 		return Ok((result.items, total));
 	}
-	let mut items = collect_pages(fetch).await?;
-	items.retain(visible);
-	let total = items.len();
-	items.drain(..(offset as usize).min(total));
-	items.truncate(size);
-	Ok((items, Some(total)))
+	let mut items = Vec::with_capacity(size);
+	let mut seen = 0usize;
+	let mut start = 0u32;
+	let mut limit = offset.saturating_add(size as u32).clamp(32, 500);
+	for _ in 0..512 {
+		let page = fetch(limit, start).await?;
+		if page.items.is_empty() {
+			return Ok((items, Some(seen)));
+		}
+		if page.offset.is_some_and(|n| n != start as i32) {
+			return Err(TidalError::Unexpected(
+				"Inconsistent Tidal page offset".into(),
+			));
+		}
+		let received = page.items.len() as u32;
+		start = start.saturating_add(received);
+		let page_size = page.limit.filter(|&n| n > 0).map_or(limit, |n| n as u32);
+		let exhausted = page
+			.total_number_of_items
+			.and_then(|n| u32::try_from(n).ok())
+			.map_or(received < page_size, |total| start >= total);
+		for item in page.items.into_iter().filter(&visible) {
+			if seen >= offset as usize && items.len() < size {
+				items.push(item);
+				if items.len() == size && !exhausted {
+					return Ok((items, None));
+				}
+			}
+			seen += 1;
+		}
+		if exhausted {
+			return Ok((items, Some(seen)));
+		}
+		limit = (limit * 2).min(500);
+	}
+	Err(TidalError::Unexpected("Too many Tidal pages".into()))
 }
 
 pub async fn get_random_songs(
@@ -1304,6 +1334,7 @@ async fn fetch_paginated_items_with<T, R, F, Fut>(
 	items: Vec<T>,
 	offset: usize,
 	size: usize,
+	filtered: bool,
 	concurrency: usize,
 	fetch: F,
 ) -> (Vec<R>, bool)
@@ -1311,30 +1342,29 @@ where
 	F: Fn(T) -> Fut,
 	Fut: std::future::Future<Output = Option<R>>,
 {
-	let target = offset.saturating_add(size);
 	if size == 0 || items.is_empty() {
 		return (Vec::new(), false);
 	}
+	if !filtered {
+		let ids = items.into_iter().skip(offset).take(size);
+		let page = crate::util::fetch_concurrently_iter(ids, concurrency, fetch).await;
+		let had_any = offset != 0 || !page.is_empty();
+		return (page, had_any);
+	}
 
 	let batch_size = concurrency.max(1);
-	let mut collected = Vec::with_capacity(target.min(items.len()));
+	let mut collected = Vec::with_capacity(size.min(items.len()));
 	let mut iter = items.into_iter();
-
-	while collected.len() < target {
-		let batch: Vec<T> = iter.by_ref().take(batch_size).collect();
-		if batch.is_empty() {
-			break;
-		}
-		let fetched = crate::util::fetch_concurrently(batch, batch_size, &fetch).await;
-		collected.extend(fetched);
+	let mut remaining = offset;
+	while collected.len() < size && iter.len() > 0 {
+		let batch = iter.by_ref().take(batch_size);
+		let fetched = crate::util::fetch_concurrently_iter(batch, batch_size, &fetch).await;
+		let skip = remaining.min(fetched.len());
+		remaining -= skip;
+		collected.extend(fetched.into_iter().skip(skip).take(size - collected.len()));
 	}
 
-	let had_any = !collected.is_empty();
-	collected.truncate(target);
-	if offset > 0 {
-		let drop_count = offset.min(collected.len());
-		collected.drain(..drop_count);
-	}
+	let had_any = remaining < offset || !collected.is_empty();
 	(collected, had_any)
 }
 
@@ -1345,19 +1375,26 @@ async fn fetch_paginated_visible_albums(
 	offset: usize,
 	size: usize,
 ) -> (Vec<crate::api::subsonic::models::Album>, bool) {
-	let starred_lookup = subsonic_ctx.starred_lookup();
-	let starred_ref = &starred_lookup;
-	fetch_paginated_items_with(album_ids, offset, size, 25, |album_id| async move {
-		let album = api.get_album_arc(album_id).await.ok()?;
-		if !subsonic_ctx.visibility.allows_album(&album) {
-			return None;
-		}
-		let starred = starred_ref.read();
-		Some(mapping::map_tidal_album_ref_with_starred(
-			&album, &starred, None,
-		))
-	})
-	.await
+	let filtered = !subsonic_ctx.visibility.is_empty();
+	let (albums, had_any) = fetch_paginated_items_with(
+		album_ids,
+		offset,
+		size,
+		filtered,
+		25,
+		|album_id| async move {
+			let album = api.get_album_arc(album_id).await.ok()?;
+			subsonic_ctx
+				.visibility
+				.allows_album(&album)
+				.then_some(album)
+		},
+	)
+	.await;
+	(
+		mapping::map_tidal_albums_ref_batch(albums, subsonic_ctx, None),
+		had_any,
+	)
 }
 
 pub async fn get_album_list(
@@ -2144,6 +2181,63 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn visible_page_stops_after_filling_a_filtered_page() {
+		let mut calls = Vec::new();
+		let (page, total) = visible_page(
+			2,
+			1,
+			true,
+			|limit, offset| {
+				calls.push((limit, offset));
+				async move {
+					Ok(SearchResultItems {
+						items: (offset..offset + 4).collect(),
+						limit: Some(4),
+						offset: Some(offset as i32),
+						total_number_of_items: Some(50_000),
+					})
+				}
+			},
+			|n| n % 2 == 1,
+		)
+		.await
+		.expect("filtered page");
+		assert_eq!(page, [5]);
+		assert_eq!(total, None);
+		assert_eq!(calls.len(), 2);
+		assert_eq!(calls[0].1, 0);
+		assert_eq!(calls[1].1, 4);
+		assert!(calls[0].0 < 500);
+	}
+
+	#[tokio::test]
+	async fn visible_page_counts_only_visible_items_when_exhausted() {
+		let mut calls = 0;
+		let (page, total) = visible_page(
+			5,
+			1,
+			true,
+			|_, offset| {
+				calls += 1;
+				async move {
+					Ok(SearchResultItems {
+						items: (offset..(offset + 4).min(6)).collect(),
+						limit: Some(4),
+						offset: Some(offset as i32),
+						total_number_of_items: None,
+					})
+				}
+			},
+			|n| n % 2 == 0,
+		)
+		.await
+		.expect("exhausted page");
+		assert!(page.is_empty());
+		assert_eq!(total, Some(3));
+		assert_eq!(calls, 2);
+	}
+
+	#[tokio::test]
 	async fn visible_page_filters_before_applying_client_offsets() {
 		let fetch = |limit: u32, offset: u32| async move {
 			Ok(SearchResultItems {
@@ -2382,7 +2476,6 @@ mod tests {
 		let by_name_ids: Vec<i64> = by_name.iter().map(|a| a.id).collect();
 		assert_eq!(by_name_ids, vec![2, 4, 3, 1]);
 
-		// Verify bounded_top_page matches full alphabetical ordering
 		let bounded_by_name: Vec<i64> = bounded_top_page(
 			by_name
 				.into_iter()
@@ -2692,12 +2785,29 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn unfiltered_album_page_fetches_only_the_requested_ids() {
+		let calls = std::cell::Cell::new(0);
+		let fetch = |id| {
+			calls.set(calls.get() + 1);
+			std::future::ready(Some(id))
+		};
+		let ids = || (1..=100).collect();
+		let (page, had_any) = fetch_paginated_items_with(ids(), 80, 1, false, 25, fetch).await;
+		assert_eq!(page, [81]);
+		assert!(had_any);
+		let (page, had_any) = fetch_paginated_items_with(ids(), 100, 10, false, 25, fetch).await;
+		assert!(page.is_empty());
+		assert!(had_any);
+		assert_eq!(calls.get(), 1);
+	}
+
+	#[tokio::test]
 	async fn test_fetch_paginated_items_stops_early_after_page_filled() {
 		let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 		let calls_ref = calls.clone();
 		let ids: Vec<i64> = (1..=100).collect();
 
-		let (page, had_any) = fetch_paginated_items_with(ids, 2, 3, 4, move |id| {
+		let (page, had_any) = fetch_paginated_items_with(ids, 2, 3, true, 4, move |id| {
 			let calls = calls_ref.clone();
 			async move {
 				calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2708,7 +2818,6 @@ mod tests {
 
 		assert!(had_any);
 		assert_eq!(page, vec![5, 7, 9]);
-		// Needed 5 odd items (1,3,5,7,9) -> 3 batches of 4 = 12 fetches instead of all 100.
 		assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 12);
 	}
 
