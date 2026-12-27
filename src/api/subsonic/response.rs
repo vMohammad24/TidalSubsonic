@@ -841,10 +841,16 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 	{
 		cap = cap.saturating_add(list.len().saturating_mul(64));
 	}
-	if let Some(pq) = &resp.play_queue
+	if let Some(pq) = resp
+		.play_queue
+		.as_ref()
+		.or(resp.play_queue_by_index.as_ref())
 		&& let Some(entries) = &pq.entry
 	{
 		cap = cap.saturating_add(entries.len().saturating_mul(512));
+	}
+	if let Some(bookmarks) = &resp.bookmarks {
+		cap = cap.saturating_add(bookmarks.bookmark.len().saturating_mul(640));
 	}
 	if let Some(dir) = &resp.directory
 		&& let Some(children) = &dir.child
@@ -1565,7 +1571,9 @@ mod tests {
 			position: Some(5000),
 			username: "alice".to_string(),
 			changed: Cow::Borrowed("1970-01-01T00:00:00+00:00"),
-			changed_schema: 0,
+			current_index: None,
+			changed_by: String::new(),
+			changed_schema: Some(0),
 			entry: Some(vec![song.clone()]),
 		});
 		wrapper.response.lyrics = Some(SubsonicLyrics {

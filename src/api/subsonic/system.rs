@@ -32,7 +32,11 @@ const fn extension(name: &'static str) -> OpenSubsonicExtension {
 	}
 }
 
-const EXTENSIONS: &[OpenSubsonicExtension] = &[extension("songLyrics"), extension("formPost")];
+const EXTENSIONS: &[OpenSubsonicExtension] = &[
+	extension("songLyrics"),
+	extension("formPost"),
+	extension("indexBasedQueue"),
+];
 
 pub async fn get_open_subsonic_extensions() -> impl Responder {
 	let mut resp = SubsonicResponseWrapper::ok();
@@ -116,7 +120,8 @@ mod tests {
 			parsed["subsonic-response"]["openSubsonicExtensions"],
 			serde_json::json!([
 				{ "name": "songLyrics", "versions": [1] },
-				{ "name": "formPost", "versions": [1] }
+				{ "name": "formPost", "versions": [1] },
+				{ "name": "indexBasedQueue", "versions": [1] }
 			])
 		);
 	}

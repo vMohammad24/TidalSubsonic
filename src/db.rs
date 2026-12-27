@@ -1,3 +1,5 @@
+mod bookmarks;
+
 use chrono::{DateTime, Utc};
 use sqlx::{
 	Pool, Postgres,
@@ -90,6 +92,8 @@ pub struct LocalPlaylistWithCount {
 pub struct PlayQueue {
 	pub username: String,
 	pub current_track_id: Option<String>,
+	pub current_index: Option<i32>,
+	pub changed_by: String,
 	pub position_ms: Option<i64>,
 	pub track_ids: Vec<String>,
 	pub updated_at: DateTime<Utc>,
@@ -580,23 +584,35 @@ impl DbManager {
 		Ok(result.rows_affected())
 	}
 
-	pub async fn save_play_queue(&self, queue: &PlayQueue) -> Result<(), sqlx::Error> {
+	pub async fn save_play_queue(
+		&self,
+		username: &str,
+		track_ids: &[String],
+		current_index: Option<i32>,
+		position_ms: Option<i64>,
+		changed_by: &str,
+	) -> Result<(), sqlx::Error> {
+		let current = current_index.and_then(|index| track_ids.get(index as usize));
 		sqlx::query!(
-            "INSERT INTO play_queues (username, current_track_id, position_ms, track_ids, updated_at)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (username) DO UPDATE SET
-                 current_track_id = EXCLUDED.current_track_id,
-                 position_ms = EXCLUDED.position_ms,
-                 track_ids = EXCLUDED.track_ids,
-                 updated_at = EXCLUDED.updated_at",
-            queue.username,
-            queue.current_track_id,
-            queue.position_ms,
-            &queue.track_ids,
-            queue.updated_at
-        )
-        .execute(&self.pool)
-        .await?;
+			"INSERT INTO play_queues
+			 (username, current_track_id, current_index, position_ms, track_ids, changed_by, updated_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, NOW())
+			 ON CONFLICT (username) DO UPDATE SET
+				current_track_id = EXCLUDED.current_track_id,
+				current_index = EXCLUDED.current_index,
+				position_ms = EXCLUDED.position_ms,
+				track_ids = EXCLUDED.track_ids,
+				changed_by = EXCLUDED.changed_by,
+				updated_at = EXCLUDED.updated_at",
+			username,
+			current.map(String::as_str),
+			current_index,
+			position_ms,
+			track_ids,
+			changed_by,
+		)
+		.execute(&self.pool)
+		.await?;
 		Ok(())
 	}
 
@@ -635,12 +651,13 @@ impl DbManager {
 
 	pub async fn get_play_queue(&self, username: &str) -> Result<Option<PlayQueue>, sqlx::Error> {
 		sqlx::query_as!(
-            PlayQueue,
-            "SELECT username, current_track_id, position_ms, track_ids, updated_at FROM play_queues WHERE username = $1",
-            username
-        )
-        .fetch_optional(&self.pool)
-        .await
+			PlayQueue,
+			"SELECT username, current_track_id, current_index, position_ms, track_ids,
+			 changed_by, updated_at FROM play_queues WHERE username = $1",
+			username
+		)
+		.fetch_optional(&self.pool)
+		.await
 	}
 
 	pub async fn get_play_queues_for_tidal_user(
@@ -649,10 +666,11 @@ impl DbManager {
 	) -> Result<Vec<PlayQueue>, sqlx::Error> {
 		sqlx::query_as!(
 			PlayQueue,
-			"SELECT q.username, q.current_track_id, q.position_ms, q.track_ids, q.updated_at
-             FROM play_queues q
-             JOIN subsonic_users u ON q.username = u.username
-             WHERE u.tidal_user_id = $1",
+			"SELECT q.username, q.current_track_id, q.current_index, q.position_ms,
+			 q.track_ids, q.changed_by, q.updated_at
+			 FROM play_queues q
+			 JOIN subsonic_users u ON q.username = u.username
+			 WHERE u.tidal_user_id = $1",
 			tidal_user_id
 		)
 		.fetch_all(&self.pool)
@@ -1712,21 +1730,20 @@ mod tests {
 		let db = DbManager { pool };
 
 		let (username, _) = setup_test_user(&db).await;
-		let queue = PlayQueue {
-			username: username.clone(),
-			current_track_id: Some("1056708".into()),
-			position_ms: Some(12000),
-			track_ids: vec!["1056708".into(), "140516546".into()],
-			updated_at: Utc::now(),
-		};
+		let ids = vec!["1056708".into(), "140516546".into(), "1056708".into()];
+		db.save_play_queue(&username, &ids, Some(2), Some(12000), "Player")
+			.await
+			.expect("Save play queue");
 
-		db.save_play_queue(&queue).await.expect("Save play queue");
-
-		let fetched = db.get_play_queue(&username).await.expect("Get play queue");
-		assert!(fetched.is_some());
-		let q = fetched.unwrap();
+		let q = db
+			.get_play_queue(&username)
+			.await
+			.expect("Get play queue")
+			.expect("saved queue");
 		assert_eq!(q.current_track_id.as_deref(), Some("1056708"));
-		assert_eq!(q.track_ids.len(), 2);
+		assert_eq!(q.current_index, Some(2));
+		assert_eq!(q.changed_by, "Player");
+		assert_eq!(q.track_ids, ids);
 	}
 
 	#[sqlx::test]

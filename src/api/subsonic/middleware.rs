@@ -74,6 +74,7 @@ static AUTH_USER_LOCKOUT_CACHE: LazyLock<Cache<String, ()>> = LazyLock::new(|| {
 
 pub fn invalidate_subsonic_user_cache(username: &str) {
 	SUBSONIC_USER_CACHE.invalidate(username);
+	super::now_playing::invalidate(username);
 }
 
 #[cfg(test)]
@@ -1305,11 +1306,9 @@ mod tests {
 		let hex_encoded = format!("enc:{}", hex::encode(password.as_bytes()));
 		let hex_encoded_upper = format!("enc:{}", hex::encode_upper(password.as_bytes()));
 
-		// Plaintext
 		assert!(verify_credentials(password, Some(password), None, None));
 		assert!(!verify_credentials(password, Some("wrong"), None, None));
 
-		// Token + salt (lowercase and uppercase hex)
 		assert!(verify_credentials(
 			password,
 			None,
@@ -1329,7 +1328,6 @@ mod tests {
 			Some("wrong_salt")
 		));
 
-		// Hex-encoded enc:<hex> (lowercase and uppercase hex, invalid hex, invalid utf-8)
 		assert!(verify_credentials(password, Some(&hex_encoded), None, None));
 		assert!(verify_credentials(
 			password,

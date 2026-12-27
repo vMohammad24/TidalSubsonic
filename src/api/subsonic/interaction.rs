@@ -1,5 +1,9 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
 
+use super::now_playing;
 use crate::api::listenbrainz::{LISTENBRAINZ_CLIENT, ScrobbleTrack};
 use crate::api::subsonic::mapping::map_tidal_track_ref_with_starred;
 use crate::api::subsonic::middleware::SubsonicContext;
@@ -7,8 +11,10 @@ use crate::api::subsonic::models::{PlayQueue, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::{DbManager, PlayQueue as DbPlayQueue};
 use crate::tidal::event_batch::PlaybackEvent;
+use crate::tidal::models::entities::Track;
 use crate::util::http_client::QsQuery;
 use actix_web::{Responder, web};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use tracing::Instrument;
 
@@ -33,6 +39,9 @@ pub struct ScrobbleQuery {
 	)]
 	pub time: Option<Vec<String>>,
 	pub submission: Option<String>,
+	#[serde(default, rename = "c")]
+	pub client: String,
+	pub position: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +49,8 @@ struct ParsedScrobbleParams {
 	ids: Vec<String>,
 	times: Vec<Option<i64>>,
 	submission: bool,
+	client: String,
+	position: u64,
 }
 
 fn parse_scrobble_query(query: ScrobbleQuery) -> ParsedScrobbleParams {
@@ -58,6 +69,8 @@ fn parse_scrobble_query(query: ScrobbleQuery) -> ParsedScrobbleParams {
 		ids,
 		times,
 		submission,
+		client: query.client,
+		position: query.position.unwrap_or_default(),
 	}
 }
 
@@ -147,7 +160,10 @@ pub async fn scrobble(
 		ids,
 		times,
 		submission,
+		client,
+		position,
 	} = parse_scrobble_query(query.0);
+	let received = Instant::now();
 
 	if ids.is_empty() {
 		return SubsonicResponder(SubsonicResponseWrapper::ok());
@@ -180,9 +196,14 @@ pub async fn scrobble(
 	};
 
 	if !submission {
-		if let Ok(tid) = ids[0].parse::<i64>()
-			&& let Ok(track) = subsonic_ctx.tidal_api.get_track_arc(tid).await
-		{
+		if let Some(track) = visible_track(&subsonic_ctx, &ids[0]).await {
+			now_playing::start(
+				&subsonic_ctx,
+				Arc::clone(&track),
+				client,
+				position,
+				received,
+			);
 			let played_at = times
 				.first()
 				.copied()
@@ -255,9 +276,7 @@ pub async fn scrobble(
 			if processed >= 50 || scrobbles.len() >= 50 {
 				break;
 			}
-			if let Ok(tid) = id_str.parse::<i64>()
-				&& let Ok(track) = subsonic_ctx.tidal_api.get_track_arc(tid).await
-			{
+			if let Some(track) = visible_track(&subsonic_ctx, id_str).await {
 				let now = chrono::Utc::now();
 				let timestamp = times
 					.get(i)
@@ -333,6 +352,7 @@ pub async fn scrobble(
 		}
 
 		if !db_entries.is_empty() {
+			now_playing::finish(&subsonic_ctx, &client, &db_entries, received);
 			let _ = db
 				.record_scrobbles_batch(&subsonic_ctx.user, &db_entries)
 				.await;
@@ -372,11 +392,21 @@ pub async fn scrobble(
 	SubsonicResponder(SubsonicResponseWrapper::ok())
 }
 
-pub async fn get_queue(
-	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<DbManager>,
-) -> impl Responder {
-	get_play_queue_impl(subsonic_ctx, db).await
+pub(super) async fn visible_track(ctx: &SubsonicContext, id: &str) -> Option<Arc<Track>> {
+	let id = id.parse::<i64>().ok()?;
+	if id <= 0 || !ctx.visibility.allows_track_id(id) {
+		return None;
+	}
+	let track = ctx.tidal_api.get_track_arc(id).await.ok()?;
+	ctx.visibility.allows_track(&track).then_some(track)
+}
+
+pub(super) fn database_error(error: sqlx::Error) -> SubsonicResponder {
+	tracing::error!(%error, "Failed to access Subsonic playback data");
+	SubsonicResponder(SubsonicResponseWrapper::error(
+		0,
+		"Failed to access playback data",
+	))
 }
 
 #[derive(Deserialize)]
@@ -384,126 +414,175 @@ pub struct SavePlayQueueQuery {
 	#[serde(default)]
 	pub id: Vec<String>,
 	pub current: Option<String>,
+	#[serde(rename = "currentIndex")]
+	pub current_index: Option<String>,
 	pub position: Option<f64>,
+	#[serde(default, rename = "c")]
+	pub client: String,
 }
 
-pub async fn save_queue(
-	query: QsQuery<SavePlayQueueQuery>,
-	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<DbManager>,
-) -> impl Responder {
-	save_play_queue_impl(query, subsonic_ctx, db).await
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueMode {
+	Id,
+	Index,
 }
 
-pub async fn get_play_queue(
-	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<DbManager>,
-) -> impl Responder {
-	get_play_queue_impl(subsonic_ctx, db).await
+impl SavePlayQueueQuery {
+	fn selected_index(&self, mode: QueueMode) -> Result<Option<i32>, &'static str> {
+		if mode == QueueMode::Id {
+			return Ok(self
+				.current
+				.as_ref()
+				.and_then(|current| self.id.iter().position(|id| id == current))
+				.and_then(|index| i32::try_from(index).ok()));
+		}
+		if self.id.is_empty() && self.current_index.is_none() {
+			return Ok(None);
+		}
+		self.current_index
+			.as_deref()
+			.and_then(|raw| raw.parse::<i32>().ok())
+			.filter(|&index| index >= 0 && (index as usize) < self.id.len())
+			.map(Some)
+			.ok_or("Missing or invalid currentIndex")
+	}
 }
 
 pub async fn save_play_queue(
 	query: QsQuery<SavePlayQueueQuery>,
-	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
+	ctx: web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
-) -> impl Responder {
-	save_play_queue_impl(query, subsonic_ctx, db).await
+) -> SubsonicResponder {
+	save_play_queue_impl(&query, &ctx, &db, QueueMode::Id).await
+}
+
+pub async fn save_play_queue_by_index(
+	query: QsQuery<SavePlayQueueQuery>,
+	ctx: web::ReqData<SubsonicContext>,
+	db: web::Data<DbManager>,
+) -> SubsonicResponder {
+	save_play_queue_impl(&query, &ctx, &db, QueueMode::Index).await
 }
 
 async fn save_play_queue_impl(
-	query: QsQuery<SavePlayQueueQuery>,
-	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<DbManager>,
-) -> impl Responder {
-	let q = query.0;
-	let track_ids = q.id;
-	let current_track_id = q.current;
-	let position_ms = q.position.map(|p| p.round() as i64);
-	let updated_at = chrono::Utc::now();
-
-	let queue = DbPlayQueue {
-		username: subsonic_ctx.user.clone(),
-		current_track_id,
-		position_ms,
-		track_ids,
-		updated_at,
+	q: &SavePlayQueueQuery,
+	ctx: &SubsonicContext,
+	db: &DbManager,
+	mode: QueueMode,
+) -> SubsonicResponder {
+	let current_index = match q.selected_index(mode) {
+		Ok(index) => index,
+		Err(message) => return SubsonicResponder(SubsonicResponseWrapper::error(10, message)),
 	};
+	let position = q.position.unwrap_or_default();
+	if !position.is_finite() || position < 0.0 || position >= i64::MAX as f64 {
+		return SubsonicResponder(SubsonicResponseWrapper::error(10, "Invalid position"));
+	}
+	let position_ms = current_index.map(|_| position.round() as i64);
+	match db
+		.save_play_queue(&ctx.user, &q.id, current_index, position_ms, &q.client)
+		.await
+	{
+		Ok(()) => SubsonicResponder(SubsonicResponseWrapper::ok()),
+		Err(error) => database_error(error),
+	}
+}
 
-	if let Err(e) = db.save_play_queue(&queue).await {
-		return SubsonicResponder(SubsonicResponseWrapper::error(
-			0,
-			format!("Failed to save play queue: {}", e),
-		));
+pub async fn get_play_queue(
+	ctx: web::ReqData<SubsonicContext>,
+	db: web::Data<DbManager>,
+) -> SubsonicResponder {
+	get_play_queue_impl(&ctx, &db, QueueMode::Id).await
+}
+
+pub async fn get_play_queue_by_index(
+	ctx: web::ReqData<SubsonicContext>,
+	db: web::Data<DbManager>,
+) -> SubsonicResponder {
+	get_play_queue_impl(&ctx, &db, QueueMode::Index).await
+}
+
+async fn read_queue(ctx: &SubsonicContext, queue: DbPlayQueue, mode: QueueMode) -> PlayQueue {
+	let selected = queue
+		.current_index
+		.and_then(|index| usize::try_from(index).ok())
+		.filter(|&index| queue.track_ids.get(index) == queue.current_track_id.as_ref())
+		.or_else(|| {
+			queue
+				.current_track_id
+				.as_ref()
+				.and_then(|id| queue.track_ids.iter().position(|track_id| track_id == id))
+		});
+
+	let mut tracks: HashMap<_, _> = queue
+		.track_ids
+		.iter()
+		.map(|id| (id.as_str(), None))
+		.collect();
+	futures_util::stream::iter(&mut tracks)
+		.for_each_concurrent(25, |(&id, slot)| async move {
+			*slot = visible_track(ctx, id).await;
+		})
+		.await;
+
+	let mut current = None;
+	let mut current_index = None;
+	let mut position = None;
+	let mut songs = Vec::with_capacity(queue.track_ids.len());
+	let starred = ctx.starred_lookup();
+	let starred = starred.read();
+	for (original_index, id) in queue.track_ids.iter().enumerate() {
+		let Some(Some(track)) = tracks.get(id.as_str()) else {
+			continue;
+		};
+		let song = map_tidal_track_ref_with_starred(track, &starred, None, None);
+		if Some(original_index) == selected {
+			match mode {
+				QueueMode::Id => current = Some(song.id.clone()),
+				QueueMode::Index => current_index = Some(songs.len()),
+			}
+			position = Some(queue.position_ms.unwrap_or_default());
+		}
+		songs.push(song);
 	}
 
-	SubsonicResponder(SubsonicResponseWrapper::ok())
+	PlayQueue {
+		current,
+		current_index,
+		position,
+		username: queue.username,
+		changed: Cow::Owned(queue.updated_at.to_rfc3339()),
+		changed_by: queue.changed_by,
+		changed_schema: (mode == QueueMode::Id).then(|| queue.updated_at.timestamp_millis()),
+		entry: Some(songs),
+	}
 }
 
 async fn get_play_queue_impl(
-	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
-	db: web::Data<DbManager>,
-) -> impl Responder {
-	let ctx = subsonic_ctx.into_inner();
-
-	match db.get_play_queue(&ctx.user).await {
-		Ok(Some(db_queue)) => {
-			let changed = Cow::Owned(db_queue.updated_at.to_rfc3339());
-			let songs = if !db_queue.track_ids.is_empty() {
-				let api = &ctx.tidal_api;
-				let ctx_ref = &ctx;
-				let starred_lookup = ctx.starred_lookup();
-				let starred_ref = &starred_lookup;
-				crate::util::fetch_concurrently(db_queue.track_ids, 25, |id_str| async move {
-					let tid = id_str.parse::<i64>().ok()?;
-					let track = api.get_track_arc(tid).await.ok()?;
-					if !ctx_ref.visibility.allows_track(&track) {
-						return None;
-					}
-					let starred = starred_ref.read();
-					Some(map_tidal_track_ref_with_starred(
-						&track, &starred, None, None,
-					))
-				})
-				.await
-			} else {
-				Vec::new()
-			};
-
-			let current = db_queue
-				.current_track_id
-				.filter(|current| songs.iter().any(|song| song.id == *current));
-			let position = current.as_ref().and(db_queue.position_ms);
-			let entry = if songs.is_empty() { None } else { Some(songs) };
-			let play_queue = PlayQueue {
-				current,
-				position,
-				username: ctx.user.clone(),
-				changed,
-				changed_schema: db_queue.updated_at.timestamp_millis(),
-				entry,
-			};
-
-			let mut resp = SubsonicResponseWrapper::ok();
-			resp.response.play_queue = Some(play_queue);
-			SubsonicResponder(resp)
-		}
-		Ok(None) => {
-			let mut resp = SubsonicResponseWrapper::ok();
-			resp.response.play_queue = Some(PlayQueue {
-				current: None,
-				position: None,
-				username: ctx.user.clone(),
-				changed: Cow::Borrowed(UNIX_EPOCH_RFC3339),
-				changed_schema: 0,
-				entry: Some(Vec::new()),
-			});
-			SubsonicResponder(resp)
-		}
-		Err(e) => SubsonicResponder(SubsonicResponseWrapper::error(
-			0,
-			format!("Failed to retrieve play queue: {}", e),
-		)),
+	ctx: &SubsonicContext,
+	db: &DbManager,
+	mode: QueueMode,
+) -> SubsonicResponder {
+	let queue = match db.get_play_queue(&ctx.user).await {
+		Ok(Some(queue)) => read_queue(ctx, queue, mode).await,
+		Ok(None) => PlayQueue {
+			current: None,
+			current_index: None,
+			position: None,
+			username: ctx.user.clone(),
+			changed: Cow::Borrowed(UNIX_EPOCH_RFC3339),
+			changed_by: String::new(),
+			changed_schema: (mode == QueueMode::Id).then_some(0),
+			entry: Some(Vec::new()),
+		},
+		Err(error) => return database_error(error),
+	};
+	let mut resp = SubsonicResponseWrapper::ok();
+	match mode {
+		QueueMode::Id => resp.response.play_queue = Some(queue),
+		QueueMode::Index => resp.response.play_queue_by_index = Some(queue),
 	}
+	SubsonicResponder(resp)
 }
 
 #[cfg(test)]

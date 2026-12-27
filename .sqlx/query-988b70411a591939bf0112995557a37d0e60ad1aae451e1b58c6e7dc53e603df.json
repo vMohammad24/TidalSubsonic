@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO play_queues\n\t\t\t (username, current_track_id, current_index, position_ms, track_ids, changed_by, updated_at)\n\t\t\t VALUES ($1, $2, $3, $4, $5, $6, NOW())\n\t\t\t ON CONFLICT (username) DO UPDATE SET\n\t\t\t\tcurrent_track_id = EXCLUDED.current_track_id,\n\t\t\t\tcurrent_index = EXCLUDED.current_index,\n\t\t\t\tposition_ms = EXCLUDED.position_ms,\n\t\t\t\ttrack_ids = EXCLUDED.track_ids,\n\t\t\t\tchanged_by = EXCLUDED.changed_by,\n\t\t\t\tupdated_at = EXCLUDED.updated_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Int4",
+        "Int8",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "988b70411a591939bf0112995557a37d0e60ad1aae451e1b58c6e7dc53e603df"
+}

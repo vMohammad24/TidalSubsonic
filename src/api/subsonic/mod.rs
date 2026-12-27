@@ -3,9 +3,13 @@ pub mod middleware;
 pub mod models;
 pub mod response;
 
+mod bookmarks;
 pub mod browsing;
 pub mod interaction;
 pub mod media;
+mod now_playing;
+#[cfg(test)]
+mod playback_tests;
 pub mod playlists;
 pub mod search;
 pub mod starred;
@@ -99,10 +103,24 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 	// Interaction
 	sub_route!(scope, "/setRating", interaction::set_rating);
 	sub_route!(scope, "/scrobble", interaction::scrobble);
-	sub_route!(scope, "/getQueue", interaction::get_queue);
-	sub_route!(scope, "/saveQueue", interaction::save_queue);
+	sub_route!(scope, "/getNowPlaying", now_playing::get_now_playing);
+	sub_route!(scope, "/getBookmarks", bookmarks::get_bookmarks);
+	sub_route!(scope, "/createBookmark", bookmarks::create_bookmark);
+	sub_route!(scope, "/deleteBookmark", bookmarks::delete_bookmark);
+	sub_route!(scope, "/getQueue", interaction::get_play_queue);
+	sub_route!(scope, "/saveQueue", interaction::save_play_queue);
 	sub_route!(scope, "/getPlayQueue", interaction::get_play_queue);
 	sub_route!(scope, "/savePlayQueue", interaction::save_play_queue);
+	sub_route!(
+		scope,
+		"/getPlayQueueByIndex",
+		interaction::get_play_queue_by_index
+	);
+	sub_route!(
+		scope,
+		"/savePlayQueueByIndex",
+		interaction::save_play_queue_by_index
+	);
 
 	cfg.service(scope);
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT q.username, q.current_track_id, q.position_ms, q.track_ids, q.updated_at\n             FROM play_queues q\n             JOIN subsonic_users u ON q.username = u.username\n             WHERE u.tidal_user_id = $1",
+  "query": "SELECT q.username, q.current_track_id, q.current_index, q.position_ms,\n\t\t\t q.track_ids, q.changed_by, q.updated_at\n\t\t\t FROM play_queues q\n\t\t\t JOIN subsonic_users u ON q.username = u.username\n\t\t\t WHERE u.tidal_user_id = $1",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "current_index",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "play_queues",
+            "name": "current_index"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "position_ms",
         "type_info": "Int8",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "track_ids",
         "type_info": "TextArray",
         "origin": {
@@ -48,7 +59,18 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
+        "name": "changed_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "play_queues",
+            "name": "changed_by"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -68,9 +90,11 @@
       false,
       true,
       true,
+      true,
+      false,
       false,
       false
     ]
   },
-  "hash": "5f1196a1c02ed676e1d0c18097e07f7fd0abe89c360240a48fdb86578b818fe6"
+  "hash": "27ed937f4604fe3448a71de4481ae11cf80235f4a1a95e825bed047ad32f0945"
 }

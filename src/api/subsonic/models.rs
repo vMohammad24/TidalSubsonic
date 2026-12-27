@@ -330,6 +330,12 @@ pub struct SubsonicResponse {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub play_queue: Option<PlayQueue>,
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub play_queue_by_index: Option<PlayQueue>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub bookmarks: Option<Bookmarks>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub now_playing: Option<NowPlaying>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub artists: Option<Indexes>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub artist_info: Option<ArtistInfoBase>,
@@ -390,16 +396,71 @@ pub struct ArtistInfoBase {
 pub struct PlayQueue {
 	#[serde(rename = "@current", skip_serializing_if = "Option::is_none")]
 	pub current: Option<String>,
+	#[serde(rename = "@currentIndex", skip_serializing_if = "Option::is_none")]
+	pub current_index: Option<usize>,
 	#[serde(rename = "@position", skip_serializing_if = "Option::is_none")]
 	pub position: Option<i64>,
 	#[serde(rename = "@username")]
 	pub username: String,
 	#[serde(rename = "@changed")]
 	pub changed: Cow<'static, str>,
-	#[serde(rename = "@changedSchema")]
-	pub changed_schema: i64,
+	#[serde(rename = "@changedBy")]
+	pub changed_by: String,
+	#[serde(rename = "@changedSchema", skip_serializing_if = "Option::is_none")]
+	pub changed_schema: Option<i64>,
 	#[serde(rename = "entry", skip_serializing_if = "Option::is_none")]
 	pub entry: Option<Vec<Song>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Bookmarks {
+	#[serde(default)]
+	pub bookmark: Vec<Bookmark>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Bookmark {
+	#[serde(rename = "@position")]
+	pub position: i64,
+	#[serde(rename = "@username")]
+	pub username: String,
+	#[serde(rename = "@comment")]
+	pub comment: String,
+	#[serde(rename = "@created")]
+	pub created: String,
+	#[serde(rename = "@changed")]
+	pub changed: String,
+	pub entry: Song,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NowPlaying {
+	#[serde(default)]
+	pub entry: Vec<NowPlayingEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NowPlayingEntry {
+	#[serde(rename = "@username")]
+	pub username: String,
+	#[serde(rename = "@minutesAgo")]
+	pub minutes_ago: u64,
+	#[serde(rename = "@playerId")]
+	pub player_id: u32,
+	#[serde(
+		rename = "@playerName",
+		skip_serializing_if = "String::is_empty",
+		default
+	)]
+	pub player_name: String,
+	#[serde(rename = "@state")]
+	pub state: Cow<'static, str>,
+	#[serde(rename = "@positionMs")]
+	pub position_ms: u64,
+	#[serde(rename = "@playbackRate")]
+	pub playback_rate: f64,
+	#[serde(flatten)]
+	pub song: Song,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

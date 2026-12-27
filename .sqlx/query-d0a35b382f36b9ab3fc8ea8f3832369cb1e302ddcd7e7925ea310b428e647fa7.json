@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO bookmarks (username, track_id, position_ms, comment)\n\t\t\t VALUES ($1, $2, $3, $4)\n\t\t\t ON CONFLICT (username, track_id) DO UPDATE SET\n\t\t\t\tposition_ms = EXCLUDED.position_ms,\n\t\t\t\tcomment = EXCLUDED.comment,\n\t\t\t\tupdated_at = NOW()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d0a35b382f36b9ab3fc8ea8f3832369cb1e302ddcd7e7925ea310b428e647fa7"
+}
