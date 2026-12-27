@@ -27,7 +27,38 @@ pub(crate) struct Play<'a> {
 	pub played_at: DateTime<Utc>,
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct AlbumHistory {
+	pub album_id: Option<i64>,
+	pub track_id: Option<String>,
+	pub play_count: i64,
+	pub played_at: DateTime<Utc>,
+}
+
 impl DbManager {
+	pub(crate) async fn album_history(
+		&self,
+		username: &str,
+		frequent: bool,
+		filtered: bool,
+		limit: i64,
+	) -> Result<Vec<AlbumHistory>, sqlx::Error> {
+		sqlx::query_as(
+			"SELECT album_id, CASE WHEN $3 OR album_id IS NULL THEN track_id END AS track_id,
+					COUNT(*) AS play_count, MAX(played_at) AS played_at
+			 FROM scrobbles WHERE username = $1 AND submission
+			 GROUP BY 1, 2
+			 ORDER BY CASE WHEN $2 THEN COUNT(*) END DESC, MAX(played_at) DESC, 1, 2
+			 LIMIT $4",
+		)
+		.bind(username)
+		.bind(frequent)
+		.bind(filtered)
+		.bind(limit.max(0))
+		.fetch_all(&self.pool)
+		.await
+	}
+
 	pub(crate) async fn set_rating(
 		&self,
 		username: &str,
@@ -171,6 +202,39 @@ impl DbManager {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[sqlx::test]
+	async fn album_history_groups_songs_before_paging_and_skips_heartbeats(
+		pool: sqlx::PgPool,
+	) -> Result<(), sqlx::Error> {
+		let db = DbManager { pool };
+		sqlx::query("INSERT INTO tidal_tokens (tidal_user_id) VALUES ('1')")
+			.execute(&db.pool)
+			.await?;
+		db.create_user("me", "1", None, true, true, false).await?;
+		let now = Utc::now();
+		let play = |track_id, album_id, mins| Play {
+			track_id,
+			album_id,
+			artist_id: 10,
+			played_at: now - chrono::Duration::minutes(mins),
+		};
+		db.record_scrobbles_batch("me", &[play("1", 9, 3), play("2", 9, 2), play("3", 8, 1)])
+			.await?;
+		db.record_scrobble("me", "4", now, false).await?;
+		let frequent = db.album_history("me", true, false, 1).await?;
+		assert_eq!(frequent.len(), 1);
+		assert_eq!(frequent[0].album_id, Some(9));
+		assert_eq!(frequent[0].play_count, 2);
+		assert!(frequent[0].track_id.is_none());
+		let recent = db.album_history("me", false, false, 10).await?;
+		assert_eq!(recent.len(), 2);
+		assert_eq!(recent[0].album_id, Some(8));
+		let filtered = db.album_history("me", false, true, 10).await?;
+		assert_eq!(filtered.len(), 3);
+		assert_eq!(filtered[0].track_id.as_deref(), Some("3"));
+		Ok(())
+	}
 
 	#[sqlx::test]
 	async fn personal_history_and_ratings_respect_resource_and_account_boundaries(

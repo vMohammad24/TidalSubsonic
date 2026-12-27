@@ -1,6 +1,6 @@
 use std::borrow::Cow;
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -1249,17 +1249,41 @@ impl Ord for AlphaByArtistAlbum {
 	}
 }
 
-fn dedupe_ordered_album_ids(album_ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
-	let iter = album_ids.into_iter();
-	let cap = iter.size_hint().0;
-	let mut seen = HashSet::with_capacity(cap);
-	let mut ordered = Vec::with_capacity(cap);
-	for id in iter {
-		if id > 0 && seen.insert(id) {
-			ordered.push(id);
+fn rank_history(plays: Vec<(i64, i64, chrono::DateTime<chrono::Utc>)>, frequent: bool) -> Vec<i64> {
+	let mut albums = HashMap::with_capacity(plays.len());
+	for (id, count, played) in plays {
+		if id > 0 {
+			let stats = albums.entry(id).or_insert((0i64, played));
+			stats.0 = stats.0.saturating_add(count);
+			stats.1 = stats.1.max(played);
 		}
 	}
-	ordered
+	let mut ranked: Vec<_> = albums.into_iter().collect();
+	ranked.sort_unstable_by_key(|&(id, (count, played))| {
+		(Reverse(frequent.then_some(count)), Reverse(played), id)
+	});
+	ranked.into_iter().map(|(id, _)| id).collect()
+}
+
+async fn history_album_ids(
+	ctx: &SubsonicContext,
+	history: Vec<crate::db::library::AlbumHistory>,
+	frequent: bool,
+) -> Vec<i64> {
+	if history.iter().all(|row| row.track_id.is_none()) {
+		return history.into_iter().filter_map(|row| row.album_id).collect();
+	}
+	let plays = crate::util::fetch_concurrently(history, 25, |row| async move {
+		let album_id = if let Some(track_id) = row.track_id {
+			let track = super::interaction::visible_track(ctx, &track_id).await?;
+			track.album.id
+		} else {
+			row.album_id?
+		};
+		Some((album_id, row.play_count, row.played_at))
+	})
+	.await;
+	rank_history(plays, frequent)
 }
 
 fn cached_album_page(
@@ -1364,19 +1388,17 @@ async fn fetch_paginated_items_with<T, R, F, Fut>(
 	filtered: bool,
 	concurrency: usize,
 	fetch: F,
-) -> (Vec<R>, bool)
+) -> Vec<R>
 where
 	F: Fn(T) -> Fut,
 	Fut: std::future::Future<Output = Option<R>>,
 {
 	if size == 0 || items.is_empty() {
-		return (Vec::new(), false);
+		return Vec::new();
 	}
 	if !filtered {
 		let ids = items.into_iter().skip(offset).take(size);
-		let page = crate::util::fetch_concurrently_iter(ids, concurrency, fetch).await;
-		let had_any = offset != 0 || !page.is_empty();
-		return (page, had_any);
+		return crate::util::fetch_concurrently_iter(ids, concurrency, fetch).await;
 	}
 
 	let batch_size = concurrency.max(1);
@@ -1391,8 +1413,7 @@ where
 		collected.extend(fetched.into_iter().skip(skip).take(size - collected.len()));
 	}
 
-	let had_any = remaining < offset || !collected.is_empty();
-	(collected, had_any)
+	collected
 }
 
 async fn fetch_paginated_visible_albums(
@@ -1401,9 +1422,9 @@ async fn fetch_paginated_visible_albums(
 	album_ids: Vec<i64>,
 	offset: usize,
 	size: usize,
-) -> (Vec<crate::api::subsonic::models::Album>, bool) {
+) -> Vec<Album> {
 	let filtered = !subsonic_ctx.visibility.is_empty();
-	let (albums, had_any) = fetch_paginated_items_with(
+	let albums = fetch_paginated_items_with(
 		album_ids,
 		offset,
 		size,
@@ -1418,10 +1439,7 @@ async fn fetch_paginated_visible_albums(
 		},
 	)
 	.await;
-	(
-		mapping::map_tidal_albums_ref_batch(albums, subsonic_ctx, None),
-		had_any,
-	)
+	mapping::map_tidal_albums_ref_batch(albums, subsonic_ctx, None)
 }
 
 pub async fn get_album_list(
@@ -1564,7 +1582,7 @@ pub async fn get_album_list(
 					list_type = effective_type,
 					error = %error,
 					error_debug = ?error,
-					"ListenBrainz album list request failed, falling back to cache"
+					"ListenBrainz album list request failed, using local results"
 				);
 			}
 		}
@@ -1616,7 +1634,7 @@ pub async fn get_album_list(
 				total_count = Some(ids.len());
 			}
 			if size > 0 {
-				(subsonic_albums, _) =
+				subsonic_albums =
 					fetch_paginated_visible_albums(api, &subsonic_ctx, ids, offset as usize, size)
 						.await;
 			}
@@ -1647,7 +1665,7 @@ pub async fn get_album_list(
 				if ctx_ref.visibility.is_empty() {
 					total_count = Some(parsed_album_ids.len());
 				}
-				let (visible_albums, _) = fetch_paginated_visible_albums(
+				subsonic_albums = fetch_paginated_visible_albums(
 					api,
 					ctx_ref,
 					parsed_album_ids,
@@ -1655,7 +1673,6 @@ pub async fn get_album_list(
 					size,
 				)
 				.await;
-				subsonic_albums = visible_albums;
 			} else if let Some(user_id) = api.user_id() {
 				match visible_page(
 					offset,
@@ -1675,69 +1692,32 @@ pub async fn get_album_list(
 					}
 				}
 			}
-		} else if size > 0 && matches!(effective_type, "recent" | "frequent") {
+		} else if matches!(effective_type, "recent" | "frequent") {
 			let scrobble_limit = size
 				.saturating_add(offset as usize)
 				.saturating_mul(10)
 				.clamp(100, 1000) as i64;
-			let scrobbles_res = if effective_type == "frequent" {
-				manager
-					.db
-					.list_frequent_scrobbles(&subsonic_ctx.user, scrobble_limit)
-					.await
-			} else {
-				manager
-					.db
-					.list_recent_scrobbles(&subsonic_ctx.user, scrobble_limit)
-					.await
-			};
-			let scrobbles = match scrobbles_res {
+			let frequent = effective_type == "frequent";
+			let filtered = !subsonic_ctx.visibility.is_empty();
+			let scrobbles = match manager
+				.db
+				.album_history(&subsonic_ctx.user, frequent, filtered, scrobble_limit)
+				.await
+			{
 				Ok(scrobbles) => scrobbles,
-				Err(error) => {
-					tracing::warn!(
-						user = %subsonic_ctx.user,
-						list_type = effective_type,
-						error = %error,
-						"Failed to load scrobbles for getAlbumList, falling back to cache"
-					);
-					Vec::new()
-				}
+				Err(error) => return super::interaction::database_error(error).customize(),
 			};
-
-			let ctx_ref = &*subsonic_ctx;
-			let scrobble_album_ids = if !scrobbles.is_empty() {
-				let unique_track_ids = dedupe_ordered_album_ids(
-					scrobbles
-						.into_iter()
-						.filter_map(|s| s.track_id.parse::<i64>().ok()),
-				);
-				let track_album_ids =
-					crate::util::fetch_concurrently(unique_track_ids, 25, |track_id| async move {
-						let track = api.get_track_arc(track_id).await.ok()?;
-						if !ctx_ref.visibility.allows_track(&track) {
-							return None;
-						}
-						Some(track.album.id)
-					})
-					.await;
-				dedupe_ordered_album_ids(track_album_ids)
-			} else {
-				Vec::new()
-			};
-
-			let (visible_albums, had_visible) = fetch_paginated_visible_albums(
-				api,
-				ctx_ref,
-				scrobble_album_ids,
-				offset as usize,
-				size,
-			)
-			.await;
-			if had_visible {
-				subsonic_albums = visible_albums;
-			} else {
-				(subsonic_albums, total_count) =
-					cached_album_page(ctx_ref, effective_type, &list_query, offset as usize, size);
+			if !filtered
+				&& scrobbles.len() < scrobble_limit as usize
+				&& scrobbles.iter().all(|row| row.track_id.is_none())
+			{
+				total_count = Some(scrobbles.len());
+			}
+			if size > 0 {
+				let ids = history_album_ids(&subsonic_ctx, scrobbles, frequent).await;
+				subsonic_albums =
+					fetch_paginated_visible_albums(api, &subsonic_ctx, ids, offset as usize, size)
+						.await;
 			}
 		} else {
 			(subsonic_albums, total_count) = cached_album_page(
@@ -2656,11 +2636,20 @@ mod tests {
 	}
 
 	#[test]
-	fn test_dedupe_ordered_album_ids_preserves_recency() {
-		assert_eq!(
-			dedupe_ordered_album_ids([0, -5, 42, 17, 42, 99, 17, 8]),
-			vec![42, 17, 99, 8]
-		);
+	fn history_combines_legacy_plays_and_ranks_albums_by_frequency_or_recency() {
+		let now = chrono::Utc::now();
+		let older = now - chrono::Duration::minutes(1);
+		let plays = || {
+			vec![
+				(7, 1, older),
+				(8, 2, now),
+				(7, 2, older),
+				(6, 2, older),
+				(-1, 9, now),
+			]
+		};
+		assert_eq!(rank_history(plays(), true), [7, 8, 6]);
+		assert_eq!(rank_history(plays(), false), [8, 6, 7]);
 	}
 
 	#[tokio::test]
@@ -2873,12 +2862,10 @@ mod tests {
 			std::future::ready(Some(id))
 		};
 		let ids = || (1..=100).collect();
-		let (page, had_any) = fetch_paginated_items_with(ids(), 80, 1, false, 25, fetch).await;
+		let page = fetch_paginated_items_with(ids(), 80, 1, false, 25, fetch).await;
 		assert_eq!(page, [81]);
-		assert!(had_any);
-		let (page, had_any) = fetch_paginated_items_with(ids(), 100, 10, false, 25, fetch).await;
+		let page = fetch_paginated_items_with(ids(), 100, 10, false, 25, fetch).await;
 		assert!(page.is_empty());
-		assert!(had_any);
 		assert_eq!(calls.get(), 1);
 	}
 
@@ -2888,7 +2875,7 @@ mod tests {
 		let calls_ref = calls.clone();
 		let ids: Vec<i64> = (1..=100).collect();
 
-		let (page, had_any) = fetch_paginated_items_with(ids, 2, 3, true, 4, move |id| {
+		let page = fetch_paginated_items_with(ids, 2, 3, true, 4, move |id| {
 			let calls = calls_ref.clone();
 			async move {
 				calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2897,7 +2884,6 @@ mod tests {
 		})
 		.await;
 
-		assert!(had_any);
 		assert_eq!(page, vec![5, 7, 9]);
 		assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 12);
 	}

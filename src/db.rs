@@ -469,22 +469,6 @@ impl DbManager {
 		.await
 	}
 
-	pub async fn list_frequent_scrobbles(
-		&self,
-		username: &str,
-		limit: i64,
-	) -> Result<Vec<RecentScrobble>, sqlx::Error> {
-		sqlx::query_as::<_, RecentScrobble>(
-			"SELECT track_id, MAX(played_at) AS played_at FROM scrobbles \
-			 WHERE username = $1 AND submission = TRUE GROUP BY track_id \
-			 ORDER BY COUNT(*) DESC, MAX(played_at) DESC LIMIT $2",
-		)
-		.bind(username)
-		.bind(limit.max(0))
-		.fetch_all(&self.pool)
-		.await
-	}
-
 	pub async fn save_web_session(
 		&self,
 		token_hash: &str,
@@ -1091,7 +1075,6 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-star local albums in a single DB roundtrip.
 	pub async fn star_albums_local_batch(
 		&self,
 		username: &str,
@@ -1114,7 +1097,6 @@ impl DbManager {
 		Ok(())
 	}
 
-	/// Batch-unstar local albums in a single DB roundtrip.
 	pub async fn unstar_albums_local_batch(
 		&self,
 		username: &str,
@@ -1961,10 +1943,13 @@ mod tests {
 			.expect("Record now-playing only");
 
 		let frequent = db
-			.list_frequent_scrobbles(&username, 10)
+			.album_history(&username, true, false, 10)
 			.await
 			.expect("List frequent scrobbles");
-		let ids: Vec<&str> = frequent.iter().map(|s| s.track_id.as_str()).collect();
+		let ids: Vec<&str> = frequent
+			.iter()
+			.filter_map(|s| s.track_id.as_deref())
+			.collect();
 		assert_eq!(ids, vec!["most-played", "tie-newer", "tie-older"]);
 	}
 
@@ -2236,11 +2221,11 @@ mod tests {
 		.await
 		.expect("batch scrobbles");
 		let frequent = db
-			.list_frequent_scrobbles(&username, 5)
+			.album_history(&username, true, false, 5)
 			.await
 			.expect("frequent");
 		assert_eq!(frequent.len(), 2);
-		assert_eq!(frequent[0].track_id, "t1");
+		assert_eq!(frequent[0].track_id.as_deref(), Some("t1"));
 
 		let pl = db
 			.create_local_playlist(&username, "Combined", None)

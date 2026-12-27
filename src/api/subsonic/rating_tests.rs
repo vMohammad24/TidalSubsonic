@@ -141,6 +141,45 @@ async fn malformed_or_hidden_ratings_are_rejected_before_writing(
 }
 
 #[sqlx::test]
+async fn empty_history_never_falls_back_to_the_shared_album_cache(
+	pool: sqlx::PgPool,
+) -> Result<(), sqlx::Error> {
+	let db = setup(pool).await?;
+	let _lock = GLOBAL_CONFIG_TEST_LOCK.lock().await;
+	let cancel = CancellationToken::new();
+	let (manager, handle) = TidalClientManager::new(
+		&AppConfig::from_env(),
+		None,
+		db.into_inner(),
+		cancel.clone(),
+		Metrics::new(false).expect("metrics"),
+	);
+	let manager = web::Data::new(manager);
+	let req = test::TestRequest::get()
+		.uri("/rest/getAlbumList2.view?f=json")
+		.to_http_request();
+	let ctx = context(VisibilityPolicy::default()).await;
+	for params in ["type=recent", "type=frequent", "type=recent&size=0"] {
+		let query = QsQuery(serde_qs::from_str(params).expect("list query"));
+		let response = get_album_list(query, req.clone(), manager.clone(), ctx.clone())
+			.await
+			.respond_to(&req);
+		assert_eq!(response.headers().get("X-Total-Count").expect("count"), "0");
+		let Ok(bytes) = to_bytes(response.into_body()).await else {
+			panic!("expected album list body");
+		};
+		let json: serde_json::Value = serde_json::from_slice(&bytes).expect("album list JSON");
+		assert_eq!(
+			json["subsonic-response"]["albumList2"]["album"],
+			serde_json::json!([])
+		);
+	}
+	cancel.cancel();
+	handle.await.expect("token drain task");
+	Ok(())
+}
+
+#[sqlx::test]
 async fn highest_albums_are_ranked_and_filtered_before_paging(
 	pool: sqlx::PgPool,
 ) -> Result<(), sqlx::Error> {
