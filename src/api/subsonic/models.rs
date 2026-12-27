@@ -266,10 +266,11 @@ pub struct Directory {
 	pub child: Option<Vec<Child>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[serde(rename = "subsonic-response")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename = "subsonic-response")]
 pub struct SubsonicResponse {
+	#[serde(rename = "@xmlns", skip_serializing_if = "Option::is_none")]
+	pub xmlns: Option<Cow<'static, str>>,
 	#[serde(rename = "@serverVersion")]
 	pub server_version: Cow<'static, str>,
 	#[serde(rename = "@status")]
@@ -321,6 +322,10 @@ pub struct SubsonicResponse {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub user: Option<User>,
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub users: Option<Users>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub token_info: Option<TokenInfo>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub genres: Option<Genres>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub play_queue: Option<PlayQueue>,
@@ -337,7 +342,7 @@ pub struct SubsonicResponse {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub license: Option<License>,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub open_subsonic_extensions: Option<Vec<OpenSubsonicExtension>>,
+	pub open_subsonic_extensions: Option<Cow<'static, [OpenSubsonicExtension]>>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub lyrics: Option<SubsonicLyrics>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -407,7 +412,7 @@ pub struct Genres {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Genre {
-	#[serde(rename = "@value")]
+	#[serde(rename = "$text")]
 	pub value: String,
 	#[serde(rename = "@songCount")]
 	pub song_count: i32,
@@ -417,6 +422,17 @@ pub struct Genre {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TokenInfo {
+	#[serde(rename = "@username")]
+	pub username: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Users {
+	pub user: [User; 1],
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct User {
 	#[serde(rename = "@username")]
 	pub username: String,
@@ -444,6 +460,9 @@ pub struct User {
 	pub share_role: bool,
 	#[serde(rename = "@scrobblingEnabled")]
 	pub scrobbling_enabled: bool,
+	#[serde(rename = "@videoConversionRole")]
+	pub video_conversion_role: bool,
+	pub folder: [i32; 1],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -677,7 +696,7 @@ pub struct MusicFolder {
 pub struct Indexes {
 	#[serde(rename = "@lastModified")]
 	pub last_modified: u64,
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[serde(rename = "@ignoredArticles", skip_serializing_if = "Option::is_none")]
 	pub ignored_articles: Option<Cow<'static, str>>,
 	pub index: Vec<Index>,
 }
@@ -694,92 +713,24 @@ impl SubsonicResponseWrapper {
 	pub fn ok() -> Self {
 		Self {
 			response: SubsonicResponse {
-				server_version: Cow::Borrowed("0.1.0 (tidal)"),
+				server_version: Cow::Borrowed(concat!(env!("CARGO_PKG_VERSION"), " (tidal)")),
 				status: Cow::Borrowed("ok"),
 				type_: Cow::Borrowed("tidal-subsonic"),
 				version: Cow::Borrowed("1.16.1"),
 				open_subsonic: Some(true),
-				error: None,
-				internet_radio_stations: None,
-				album_list: None,
-				album_list2: None,
-				album: None,
-				song: None,
-				artist: None,
-				search_result2: None,
-				search_result3: None,
-				top_songs: None,
-				playlists: None,
-				playlist: None,
-				similar_songs: None,
-				music_folders: None,
-				indexes: None,
-				random_songs: None,
-				songs_by_genre: None,
-				starred: None,
-				starred2: None,
-				user: None,
-				genres: None,
-				play_queue: None,
-				artists: None,
-				artist_info: None,
-				artist_info2: None,
-				album_info: None,
-				album_info2: None,
-				license: None,
-				open_subsonic_extensions: None,
-				lyrics: None,
-				lyrics_list: None,
-				directory: None,
+				..Default::default()
 			},
 		}
 	}
 
 	pub fn error(code: i32, message: impl Into<Cow<'static, str>>) -> Self {
-		Self {
-			response: SubsonicResponse {
-				server_version: Cow::Borrowed("0.1.0 (tidal)"),
-				status: Cow::Borrowed("failed"),
-				type_: Cow::Borrowed("tidal-subsonic"),
-				version: Cow::Borrowed("1.16.1"),
-				open_subsonic: None,
-				error: Some(SubsonicError {
-					code,
-					message: message.into(),
-				}),
-				internet_radio_stations: None,
-				album_list: None,
-				album_list2: None,
-				album: None,
-				song: None,
-				artist: None,
-				search_result2: None,
-				search_result3: None,
-				top_songs: None,
-				playlists: None,
-				playlist: None,
-				similar_songs: None,
-				music_folders: None,
-				indexes: None,
-				random_songs: None,
-				songs_by_genre: None,
-				starred: None,
-				starred2: None,
-				user: None,
-				genres: None,
-				play_queue: None,
-				artists: None,
-				artist_info: None,
-				artist_info2: None,
-				album_info: None,
-				album_info2: None,
-				license: None,
-				open_subsonic_extensions: None,
-				lyrics: None,
-				lyrics_list: None,
-				directory: None,
-			},
-		}
+		let mut resp = Self::ok();
+		resp.response.status = Cow::Borrowed("failed");
+		resp.response.error = Some(SubsonicError {
+			code,
+			message: message.into(),
+		});
+		resp
 	}
 
 	pub fn from_upstream_error<E: std::fmt::Debug>(err: &E) -> Self {

@@ -865,7 +865,7 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 impl Responder for SubsonicResponder {
 	type Body = BoxBody;
 
-	fn respond_to(self, req: &HttpRequest) -> HttpResponse<Self::Body> {
+	fn respond_to(mut self, req: &HttpRequest) -> HttpResponse<Self::Body> {
 		let format: &'static str = if let Some(ctx) = req.extensions().get::<SubsonicContext>() {
 			normalize_format(Some(ctx.format))
 		} else {
@@ -875,6 +875,7 @@ impl Responder for SubsonicResponder {
 		let estimated_cap = estimate_response_capacity(&self.0.response);
 
 		if format == "xml" {
+			self.0.response.xmlns = Some(Cow::Borrowed("http://subsonic.org/restapi"));
 			let mut xml_buf = String::with_capacity(XML_DECLARATION.len() + estimated_cap);
 			xml_buf.push_str(XML_DECLARATION);
 			return match quick_xml::se::to_writer(&mut xml_buf, &self.0.response) {
@@ -890,9 +891,9 @@ impl Responder for SubsonicResponder {
 		if format == "jsonp" {
 			let jsonp_body = with_merged_query_string(req, |query| {
 				let Ok(callback) = extract_jsonp_callback(query) else {
-					return Err(HttpResponse::BadRequest()
-						.content_type(ContentType::plaintext())
-						.body("Invalid JSONP callback parameter"));
+					let error =
+						SubsonicResponseWrapper::error(0, "Invalid JSONP callback parameter");
+					return Err(HttpResponse::BadRequest().json(JsonKeyTransformSerialize(&error)));
 				};
 
 				let mut buf = Vec::with_capacity(estimated_cap + callback.len() + 3);
@@ -972,6 +973,35 @@ mod tests {
 	}
 
 	#[actix_web::test]
+	async fn genres_use_xml_text_and_json_value() {
+		use crate::api::subsonic::models::{Genre, Genres};
+		let mut wrapper = SubsonicResponseWrapper::ok();
+		wrapper.response.genres = Some(Genres {
+			genre: Some(vec![Genre {
+				value: "R&B".to_owned(),
+				song_count: 9,
+				album_count: 3,
+			}]),
+		});
+		let mut json = Vec::new();
+		serialize_subsonic_json_into(&wrapper, &mut json).expect("genre JSON");
+		let parsed: serde_json::Value = serde_json::from_slice(&json).expect("genre object");
+		assert_eq!(
+			parsed["subsonic-response"]["genres"]["genre"][0]["value"],
+			"R&B"
+		);
+		let req = test::TestRequest::get()
+			.uri("/rest/getGenres")
+			.to_http_request();
+		let response = SubsonicResponder(wrapper).respond_to(&req);
+		let xml = to_bytes(response.into_body()).await.expect("genre XML");
+		assert!(
+			String::from_utf8_lossy(&xml)
+				.contains(r#"<genre songCount="9" albumCount="3">R&amp;B</genre>"#)
+		);
+	}
+
+	#[actix_web::test]
 	async fn test_subsonic_responder_xml_output() {
 		let wrapper = SubsonicResponseWrapper::ok();
 		let req = test::TestRequest::get()
@@ -984,7 +1014,7 @@ mod tests {
 		let body_bytes = to_bytes(resp.into_body()).await.unwrap();
 		let body_str = String::from_utf8_lossy(&body_bytes);
 		assert!(body_str.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
-		assert!(body_str.contains("<subsonic-response"));
+		assert!(body_str.contains("<subsonic-response xmlns=\"http://subsonic.org/restapi\""));
 		assert!(body_str.contains("status=\"ok\""));
 	}
 
@@ -1004,6 +1034,7 @@ mod tests {
 		assert!(body_str.contains("\"status\":\"ok\""));
 		// verify @ was stripped
 		assert!(!body_str.contains("\"@status\""));
+		assert!(!body_str.contains("xmlns"));
 	}
 
 	#[actix_web::test]
@@ -1046,7 +1077,6 @@ mod tests {
 			);
 		}
 
-		// Default callback when omitted
 		let req_default = test::TestRequest::get()
 			.uri("/rest/ping?f=jsonp")
 			.to_http_request();
@@ -1056,7 +1086,6 @@ mod tests {
 		let body_default = to_bytes(resp_default.into_body()).await.unwrap();
 		assert!(String::from_utf8_lossy(&body_default).starts_with("subsonicCallback("));
 
-		// MergedQueryString fallback for POST formPost
 		let req_merged = test::TestRequest::post()
 			.uri("/rest/ping")
 			.to_http_request();
@@ -1095,12 +1124,17 @@ mod tests {
 			);
 		}
 
-		// Parameter pollution: valid + invalid callback must be rejected
 		let req_hpp = test::TestRequest::get()
 			.uri("/rest/ping?f=jsonp&callback=validCb&callback=alert(1)")
 			.to_http_request();
 		let resp_hpp = SubsonicResponder(SubsonicResponseWrapper::ok()).respond_to(&req_hpp);
 		assert_eq!(resp_hpp.status(), actix_web::http::StatusCode::BAD_REQUEST);
+		let bytes = to_bytes(resp_hpp.into_body())
+			.await
+			.expect("error response");
+		let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("structured error");
+		assert_eq!(parsed["subsonic-response"]["openSubsonic"], true);
+		assert_eq!(parsed["subsonic-response"]["error"]["code"], 0);
 	}
 
 	#[actix_web::test]
@@ -1263,6 +1297,7 @@ mod tests {
 		let body_bytes = to_bytes(resp.into_body()).await.unwrap();
 		let body_str = String::from_utf8_lossy(&body_bytes);
 		assert!(body_str.contains("<indexes lastModified=\"1600000000000\""));
+		assert!(body_str.contains("ignoredArticles=\"The A An\""));
 		assert!(body_str.contains("<searchResult3"));
 	}
 
@@ -1465,10 +1500,10 @@ mod tests {
 
 		let mut wrapper = SubsonicResponseWrapper::ok();
 		wrapper.response.license = Some(License { valid: true });
-		wrapper.response.open_subsonic_extensions = Some(vec![OpenSubsonicExtension {
+		wrapper.response.open_subsonic_extensions = Some(Cow::Owned(vec![OpenSubsonicExtension {
 			name: Cow::Borrowed("songLyrics"),
 			versions: Cow::Borrowed(&[1]),
-		}]);
+		}]));
 		wrapper.response.music_folders = Some(MusicFolders {
 			music_folder: vec![MusicFolder {
 				id: 1,
@@ -1496,6 +1531,8 @@ mod tests {
 			jukebox_role: false,
 			share_role: false,
 			scrobbling_enabled: true,
+			video_conversion_role: false,
+			folder: [1],
 		});
 		wrapper.response.indexes = Some(Indexes {
 			last_modified: 1700000000000,
@@ -1569,9 +1606,11 @@ mod tests {
 		serialize_subsonic_json_into(&wrapper, &mut streamed).unwrap();
 		let streamed_str = std::str::from_utf8(&streamed).unwrap();
 		assert!(
-			streamed_str.starts_with(
-				r#"{"subsonic-response":{"serverVersion":"0.1.0 (tidal)","status":"ok","type":"tidal-subsonic","version":"1.16.1","openSubsonic":true,"#
-			),
+			streamed_str.starts_with(concat!(
+				r#"{"subsonic-response":{"serverVersion":""#,
+				env!("CARGO_PKG_VERSION"),
+				r#" (tidal)","status":"ok","type":"tidal-subsonic","version":"1.16.1","openSubsonic":true,"#
+			)),
 			"streaming serializer preserves struct field order without preserve_order: {streamed_str}"
 		);
 

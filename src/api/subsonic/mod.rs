@@ -37,6 +37,7 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 	sub_route!(scope, "/ping", system::ping);
 	sub_route!(scope, "/getCoverArt", media::get_cover_art);
 	sub_route!(scope, "/getLicense", system::get_license);
+	sub_route!(scope, "/tokenInfo", system::token_info);
 	sub_route!(
 		scope,
 		"/getOpenSubsonicExtensions",
@@ -86,6 +87,7 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 
 	// User
 	sub_route!(scope, "/getUser", user::get_user);
+	sub_route!(scope, "/getUsers", user::get_users);
 	sub_route!(scope, "/getAvatar", user::get_avatar);
 
 	// Starred
@@ -110,6 +112,23 @@ mod tests {
 	use super::*;
 	use actix_web::{App, http::StatusCode, http::header, test};
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+	#[actix_web::test]
+	async fn extension_discovery_works_before_login() {
+		let app = test::init_service(App::new().configure(config)).await;
+		for req in [
+			test::TestRequest::get().uri("/rest/getOpenSubsonicExtensions.view?f=json"),
+			test::TestRequest::post()
+				.uri("/rest/getOpenSubsonicExtensions")
+				.insert_header((header::CONTENT_TYPE, "application/x-www-form-urlencoded"))
+				.set_payload("f=json"),
+		] {
+			let body: serde_json::Value =
+				test::call_and_read_body_json(&app, req.to_request()).await;
+			assert_eq!(body["subsonic-response"]["status"], "ok");
+			assert!(body["subsonic-response"]["openSubsonicExtensions"].is_array());
+		}
+	}
 
 	#[actix_web::test]
 	async fn sub_routes_accept_both_get_and_post() {

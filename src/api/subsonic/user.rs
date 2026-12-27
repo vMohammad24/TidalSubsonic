@@ -1,14 +1,30 @@
-use actix_web::{Responder, web};
+use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use serde::Deserialize;
 
 use crate::api::subsonic::middleware::SubsonicContext;
-use crate::api::subsonic::models::{SubsonicResponseWrapper, User};
+use crate::api::subsonic::models::{SubsonicResponseWrapper, User, Users};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::util::http_client::QsQuery;
 
-pub async fn get_avatar() -> impl Responder {
-	tracing::warn!("getAvatar called, but avatars are not supported.");
-	SubsonicResponder(SubsonicResponseWrapper::error(70, "Avatars not supported"))
+const AVATAR: &str = concat!(
+	r##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">"##,
+	r##"<rect width="128" height="128" rx="64" fill="#282828"/>"##,
+	r##"<g fill="#ddd"><circle cx="64" cy="47" r="23"/>"##,
+	r##"<path d="M23 109a41 34 0 0 1 82 0Z"/></g></svg>"##
+);
+
+pub async fn get_avatar(
+	req: HttpRequest,
+	query: QsQuery<GetUserQuery>,
+	ctx: web::ReqData<SubsonicContext>,
+) -> HttpResponse {
+	if !query.matches(&ctx.user) {
+		return forbidden().respond_to(&req);
+	}
+	HttpResponse::Ok()
+		.insert_header(("Cache-Control", "private, max-age=86400"))
+		.content_type("image/svg+xml")
+		.body(AVATAR)
 }
 
 #[derive(Deserialize)]
@@ -16,26 +32,23 @@ pub struct GetUserQuery {
 	pub username: Option<String>,
 }
 
-pub async fn get_user(
-	query: QsQuery<GetUserQuery>,
-	subsonic_ctx: web::ReqData<SubsonicContext>,
-) -> impl Responder {
-	if let Some(requested) = query
-		.username
-		.as_deref()
-		.map(str::trim)
-		.filter(|name| !name.is_empty())
-		&& requested != subsonic_ctx.user
-	{
-		return SubsonicResponder(SubsonicResponseWrapper::error(
-			50,
-			"User is not authorized for the given operation",
-		));
+impl GetUserQuery {
+	fn matches(&self, username: &str) -> bool {
+		self.username
+			.as_deref()
+			.map(str::trim)
+			.is_none_or(|name| name.is_empty() || name == username)
 	}
-
-	let mut resp = SubsonicResponseWrapper::ok();
-	resp.response.user = Some(User {
-		username: subsonic_ctx.user.clone(),
+}
+fn forbidden() -> SubsonicResponder {
+	SubsonicResponder(SubsonicResponseWrapper::error(
+		50,
+		"User is not authorized for the given operation",
+	))
+}
+fn current_user(ctx: &SubsonicContext) -> User {
+	User {
+		username: ctx.user.clone(),
 		admin_role: false,
 		settings_role: false,
 		download_role: true,
@@ -48,6 +61,27 @@ pub async fn get_user(
 		jukebox_role: false,
 		share_role: false,
 		scrobbling_enabled: true,
+		video_conversion_role: false,
+		folder: [1],
+	}
+}
+
+pub async fn get_user(
+	query: QsQuery<GetUserQuery>,
+	ctx: web::ReqData<SubsonicContext>,
+) -> impl Responder {
+	if !query.matches(&ctx.user) {
+		return forbidden();
+	}
+	let mut resp = SubsonicResponseWrapper::ok();
+	resp.response.user = Some(current_user(&ctx));
+	SubsonicResponder(resp)
+}
+
+pub async fn get_users(ctx: web::ReqData<SubsonicContext>) -> SubsonicResponder {
+	let mut resp = SubsonicResponseWrapper::ok();
+	resp.response.users = Some(Users {
+		user: [current_user(&ctx)],
 	});
 	SubsonicResponder(resp)
 }
@@ -75,6 +109,40 @@ mod tests {
 			use_event_batch: false,
 			visibility: VisibilityPolicy::default(),
 		})
+	}
+
+	#[actix_web::test]
+	async fn user_listing_and_avatar_are_scoped_to_the_authenticated_account() {
+		let req = test::TestRequest::get()
+			.uri("/rest/getUsers?f=json")
+			.to_http_request();
+		req.extensions_mut().insert(test_context("alice", "json"));
+		let ctx = web::ReqData::<SubsonicContext>::from_request(&req, &mut Payload::None)
+			.await
+			.expect("context extraction");
+		let resp = get_users(ctx.clone()).await.respond_to(&req);
+		let body = to_bytes(resp.into_body()).await.expect("user list");
+		let users: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
+		let users = &users["subsonic-response"]["users"]["user"];
+		assert_eq!(users.as_array().map(Vec::len), Some(1));
+		assert_eq!(users[0]["username"], "alice");
+
+		let query = |name: &str| {
+			QsQuery(GetUserQuery {
+				username: Some(name.to_owned()),
+			})
+		};
+		let resp = get_avatar(req.clone(), query("alice"), ctx.clone()).await;
+		assert_eq!(
+			resp.headers()
+				.get("content-type")
+				.and_then(|v| v.to_str().ok()),
+			Some("image/svg+xml")
+		);
+		let resp = get_avatar(req, query("bob"), ctx).await;
+		let body = to_bytes(resp.into_body()).await.expect("denied avatar");
+		let error: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
+		assert_eq!(error["subsonic-response"]["error"]["code"], 50);
 	}
 
 	#[actix_web::test]
@@ -111,6 +179,8 @@ mod tests {
 		assert_eq!(user["jukeboxRole"], false);
 		assert_eq!(user["shareRole"], false);
 		assert_eq!(user["scrobblingEnabled"], true);
+		assert_eq!(user["videoConversionRole"], false);
+		assert_eq!(user["folder"], serde_json::json!([1]));
 	}
 
 	#[actix_web::test]

@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 
-use crate::api::subsonic::models::{License, OpenSubsonicExtension, SubsonicResponseWrapper};
+use crate::api::subsonic::middleware::SubsonicContext;
+use crate::api::subsonic::models::{
+	License, OpenSubsonicExtension, SubsonicResponseWrapper, TokenInfo,
+};
 use crate::api::subsonic::response::SubsonicResponder;
 use actix_web::Responder;
 
@@ -14,18 +17,26 @@ pub async fn get_license() -> impl Responder {
 	SubsonicResponder(resp)
 }
 
+pub async fn token_info(ctx: actix_web::web::ReqData<SubsonicContext>) -> impl Responder {
+	let mut resp = SubsonicResponseWrapper::ok();
+	resp.response.token_info = Some(TokenInfo {
+		username: ctx.user.clone(),
+	});
+	SubsonicResponder(resp)
+}
+
+const fn extension(name: &'static str) -> OpenSubsonicExtension {
+	OpenSubsonicExtension {
+		name: Cow::Borrowed(name),
+		versions: Cow::Borrowed(&[1]),
+	}
+}
+
+const EXTENSIONS: &[OpenSubsonicExtension] = &[extension("songLyrics"), extension("formPost")];
+
 pub async fn get_open_subsonic_extensions() -> impl Responder {
 	let mut resp = SubsonicResponseWrapper::ok();
-	resp.response.open_subsonic_extensions = Some(vec![
-		OpenSubsonicExtension {
-			name: Cow::Borrowed("songLyrics"),
-			versions: Cow::Borrowed(&[1]),
-		},
-		OpenSubsonicExtension {
-			name: Cow::Borrowed("formPost"),
-			versions: Cow::Borrowed(&[1]),
-		},
-	]);
+	resp.response.open_subsonic_extensions = Some(Cow::Borrowed(EXTENSIONS));
 	SubsonicResponder(resp)
 }
 

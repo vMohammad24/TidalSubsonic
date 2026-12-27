@@ -462,7 +462,7 @@ pub struct SubsonicAuthMiddleware<S> {
 }
 
 enum FastAuthOutcome {
-	BypassCoverArt,
+	Public,
 	InvalidRequest(&'static str),
 	RateLimited {
 		username: String,
@@ -498,7 +498,7 @@ enum FastAuthOutcome {
 fn evaluate_auth_sync(
 	req: &ServiceRequest,
 	query_str: &str,
-	is_cover_art: bool,
+	allow_anonymous: bool,
 ) -> FastAuthOutcome {
 	let metrics = req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref);
 
@@ -508,8 +508,8 @@ fn evaluate_auth_sync(
 	};
 
 	let has_credentials = parsed.has_credentials();
-	if is_cover_art && !has_credentials {
-		return FastAuthOutcome::BypassCoverArt;
+	if allow_anonymous && !has_credentials {
+		return FastAuthOutcome::Public;
 	}
 	if !has_credentials {
 		return FastAuthOutcome::InvalidRequest("Required parameter is missing");
@@ -663,10 +663,9 @@ where
 		let service = Arc::clone(&self.service);
 
 		Box::pin(async move {
-			let is_cover_art = {
-				let path = req.path();
-				path.ends_with("/getCoverArt.view") || path.ends_with("/getCoverArt")
-			};
+			let path = req.path().strip_suffix(".view").unwrap_or(req.path());
+			let allow_anonymous =
+				path.ends_with("/getCoverArt") || path.ends_with("/getOpenSubsonicExtensions");
 
 			let outcome = if is_form_urlencoded(&req) {
 				let form_body = match read_form_body(&mut req).await {
@@ -693,16 +692,16 @@ where
 						s
 					}
 				};
-				let outcome = evaluate_auth_sync(&req, &merged, is_cover_art);
+				let outcome = evaluate_auth_sync(&req, &merged, allow_anonymous);
 				req.extensions_mut().insert(MergedQueryString(merged));
 				outcome
 			} else {
-				evaluate_auth_sync(&req, req.query_string(), is_cover_art)
+				evaluate_auth_sync(&req, req.query_string(), allow_anonymous)
 			};
 
 			let (username, format, use_playlists, use_favorites, use_event_batch, span) =
 				match outcome {
-					FastAuthOutcome::BypassCoverArt => {
+					FastAuthOutcome::Public => {
 						record_auth_attempt(
 							req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
 							"bypassed",
