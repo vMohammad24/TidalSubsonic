@@ -727,6 +727,7 @@ where
 			let path = req.path().strip_suffix(".view").unwrap_or(req.path());
 			let discovery = path.ends_with("/getOpenSubsonicExtensions");
 			let cover_art = path.ends_with("/getCoverArt");
+			let connecting = path.ends_with("/ping") || path.ends_with("/getMusicFolders");
 			let authenticate = |req: &ServiceRequest, query: &str| {
 				if discovery {
 					FastAuthOutcome::Public
@@ -949,7 +950,13 @@ where
 						.get_client_for_tidal_user(&details.tidal_user_id)
 						.await
 					{
-						Ok(session) => super::enrichment::tidal_api(session),
+						Ok(session) => {
+							let api = super::enrichment::tidal_api(session);
+							if connecting && !details.use_playlists {
+								api.preload_user_mixes(Arc::clone(&manager.db));
+							}
+							api
+						}
 						Err(error) => {
 							tracing::warn!(
 								%error,

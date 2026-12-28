@@ -363,6 +363,9 @@ async fn update_features_form(
 	{
 		Ok(true) => {
 			crate::api::subsonic::middleware::invalidate_subsonic_user_cache(&form.username);
+			if !use_playlists {
+				manager.preload_remote_mixes(&tidal_user_id).await;
+			}
 			Some(StatusMessage::Success(format!(
 				"Features updated for \"{}\"",
 				form.username

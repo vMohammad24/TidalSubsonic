@@ -17,19 +17,25 @@ pub(super) struct MissGate(MissKey);
 
 impl MissKey {
 	pub(super) async fn claim_or_wait(self) -> Option<MissGate> {
-		let wait = {
-			let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-			if let Some(notify) = pending.get(&self) {
-				Arc::clone(notify).notified_owned()
-			} else if pending.len() == MAX_PENDING {
-				Arc::clone(&SPACE).notified_owned()
-			} else {
-				pending.insert(self.clone(), Arc::new(Notify::new()));
-				return Some(MissGate(self));
+		match self.try_claim() {
+			Ok(gate) => Some(gate),
+			Err(wait) => {
+				wait.await;
+				None
 			}
-		};
-		wait.await;
-		None
+		}
+	}
+
+	pub(super) fn try_claim(self) -> Result<MissGate, tokio::sync::futures::OwnedNotified> {
+		let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(notify) = pending.get(&self) {
+			return Err(Arc::clone(notify).notified_owned());
+		}
+		if pending.len() == MAX_PENDING {
+			return Err(Arc::clone(&SPACE).notified_owned());
+		}
+		pending.insert(self.clone(), Arc::new(Notify::new()));
+		Ok(MissGate(self))
 	}
 }
 

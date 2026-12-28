@@ -284,6 +284,13 @@ impl TidalClientManager {
 		self.update_cache_entries();
 	}
 
+	pub(crate) async fn preload_remote_mixes(&self, tidal_user_id: &str) {
+		if let Ok(session) = self.get_client_for_tidal_user(tidal_user_id).await {
+			crate::tidal::api::TidalApi::new(session, false)
+				.preload_user_mixes(Arc::clone(&self.db));
+		}
+	}
+
 	pub async fn get_client_for_subsonic_user(
 		&self,
 		subsonic_username: &str,

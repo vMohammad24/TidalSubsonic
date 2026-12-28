@@ -702,6 +702,31 @@ impl TidalApi {
 		self.get_user_mixes_with_store(&()).await
 	}
 
+	pub fn preload_user_mixes(&self, store: Arc<impl MixTotalsStore + Send + 'static>) {
+		static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+		let Some(id) = self.user_id() else {
+			return;
+		};
+		let key = (id, self.session.country_code_arc());
+		if USER_MIXES_CACHE.contains_key(&key) {
+			return;
+		}
+		let (Ok(permit), Ok(handle)) = (SLOTS.try_acquire(), tokio::runtime::Handle::try_current())
+		else {
+			return;
+		};
+		let Ok(gate) = MissKey::UserMixes(id, Arc::clone(&key.1)).try_claim() else {
+			return;
+		};
+		let api = self.clone();
+		handle.spawn(async move {
+			let _guard = (permit, gate);
+			if !USER_MIXES_CACHE.contains_key(&key) {
+				api.fetch_user_mixes(key, store.as_ref(), true).await;
+			}
+		});
+	}
+
 	pub async fn get_user_mixes_with_store(
 		&self,
 		store: &impl MixTotalsStore,
@@ -728,11 +753,20 @@ impl TidalApi {
 				.await;
 		}
 
+		Ok(self.fetch_user_mixes(key, store, false).await)
+	}
+
+	async fn fetch_user_mixes(
+		&self,
+		key: (i64, Arc<str>),
+		store: &impl MixTotalsStore,
+		preloading: bool,
+	) -> Arc<[MixPlaylistInfo]> {
 		self.session
 			.observe_cache_access("user_mixes", "miss", USER_MIXES_CACHE.entry_count());
 
 		let budget = Duration::from_millis(75);
-		let saved = tokio::time::timeout(budget, store.load(user_id, &key.1))
+		let saved = tokio::time::timeout(budget, store.load(key.0, &key.1))
 			.await
 			.unwrap_or_default();
 		let endpoints = [
@@ -777,7 +811,15 @@ impl TidalApi {
 
 		let cached: Arc<[MixPlaylistInfo]> = Arc::from(all_mixes);
 		if complete && MixTotals::needs_update(&saved, &cached) {
-			let _ = tokio::time::timeout(budget, store.save(user_id, &key.1, &cached)).await;
+			let _ = tokio::time::timeout(budget, store.save(key.0, &key.1, &cached)).await;
+		}
+		if preloading
+			&& (!complete
+				|| cached
+					.iter()
+					.any(|m| m.song_count <= 0 || m.duration_secs <= 0))
+		{
+			return cached;
 		}
 		if any_succeeded {
 			USER_MIXES_CACHE.insert(key, Arc::clone(&cached)).await;
@@ -788,7 +830,7 @@ impl TidalApi {
 			);
 		}
 
-		Ok(cached)
+		cached
 	}
 
 	pub async fn get_user_mixes(&self) -> Result<Vec<MixPlaylistInfo>, TidalError> {
@@ -1853,6 +1895,125 @@ mod tests {
 		assert_eq!(detail.last_updated, mix.last_updated);
 		assert_eq!(detail.duration_secs, mix.duration_secs);
 		assert_eq!(detail.public_playlist, mix.public_playlist);
+	}
+
+	#[tokio::test]
+	async fn mix_preload_shares_one_fill_and_prefers_saved_totals_on_restart() {
+		struct Store {
+			started: tokio::sync::Notify,
+			loads: AtomicUsize,
+			saves: AtomicUsize,
+		}
+		impl MixTotalsStore for Store {
+			async fn load(&self, user: i64, country: &str) -> Vec<MixTotals> {
+				assert_eq!((user, country), (888_038, "US"));
+				self.loads.fetch_add(1, Ordering::SeqCst);
+				self.started.notify_one();
+				if self.saves.load(Ordering::SeqCst) == 0 {
+					return Vec::new();
+				}
+				vec![MixTotals {
+					id: "daily".into(),
+					last_updated: "2026-12-28T00:00:00Z".into(),
+					song_count: 1,
+					duration_secs: 31,
+				}]
+			}
+
+			async fn save(&self, user: i64, country: &str, mixes: &[MixPlaylistInfo]) {
+				assert_eq!((user, country), (888_038, "US"));
+				assert_eq!(mixes.len(), 1);
+				assert_eq!(mixes[0].duration_secs, 31);
+				self.saves.fetch_add(1, Ordering::SeqCst);
+			}
+		}
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				if req.path.starts_with("/userDailyMixes/") {
+					return MockResponse::json(
+						200,
+						r#"{"included":[{"type":"playlists","id":"daily",
+						"attributes":{"name":"Today","lastModifiedAt":"2026-12-28T00:00:00Z"}}]}"#,
+					);
+				}
+				if req.path.starts_with("/mixes/daily/items?") {
+					return MockResponse::json(
+						200,
+						r#"{"totalNumberOfItems":1,"offset":0,
+						"items":[{"type":"track","item":{"id":5,"duration":31}}]}"#,
+					);
+				}
+				MockResponse::json(200, r#"{"included":[]}"#)
+			}
+		})
+		.await;
+		let mut api = browsing_api(&server, "US");
+		Arc::get_mut(&mut api.session)
+			.expect("unique session")
+			.user_id = Some(888_038);
+		let store = Arc::new(Store {
+			started: tokio::sync::Notify::new(),
+			loads: AtomicUsize::new(0),
+			saves: AtomicUsize::new(0),
+		});
+		api.preload_user_mixes(Arc::clone(&store));
+		tokio::time::timeout(Duration::from_secs(3), store.started.notified())
+			.await
+			.expect("preload");
+		let first = api
+			.get_user_mixes_with_store(store.as_ref())
+			.await
+			.expect("first");
+		assert_eq!(first[0].duration_secs, 31);
+		assert_eq!(calls.load(Ordering::SeqCst), 5);
+		assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+		USER_MIXES_CACHE
+			.invalidate(&(888_038, api.session.country_code_arc()))
+			.await;
+		let next = api
+			.get_user_mixes_with_store(store.as_ref())
+			.await
+			.expect("cold");
+		assert_eq!(next[0].duration_secs, 31);
+		assert_eq!(calls.load(Ordering::SeqCst), 9);
+		assert_eq!(store.loads.load(Ordering::SeqCst), 2);
+		assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+	}
+
+	#[tokio::test]
+	async fn incomplete_preload_leaves_the_next_listing_free_to_retry() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let n = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				if req.path.starts_with("/userDailyMixes/") {
+					if n < 4 {
+						return MockResponse::json(404, "{}");
+					}
+					return MockResponse::json(
+						200,
+						r#"{"included":[{"type":"playlists","id":"daily",
+						"attributes":{"name":"Daily","duration":"PT1M","numberOfItems":1}}]}"#,
+					);
+				}
+				MockResponse::json(200, r#"{"included":[]}"#)
+			}
+		})
+		.await;
+		let mut api = browsing_api(&server, "US");
+		Arc::get_mut(&mut api.session)
+			.expect("unique session")
+			.user_id = Some(888_039);
+		api.preload_user_mixes(Arc::new(()));
+		api.preload_user_mixes(Arc::new(()));
+		let list = api.get_user_mixes_arc().await.expect("retry");
+		assert_eq!(list.len(), 1);
+		assert_eq!(list[0].duration_secs, 60);
+		assert_eq!(calls.load(Ordering::SeqCst), 8);
 	}
 
 	#[tokio::test]

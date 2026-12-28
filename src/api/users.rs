@@ -250,6 +250,9 @@ async fn update_features(
 	}
 
 	crate::api::subsonic::middleware::invalidate_subsonic_user_cache(username);
+	if use_playlists == Some(false) {
+		manager.preload_remote_mixes(&tidal_user_id).await;
+	}
 	HttpResponse::Ok()
 		.content_type("application/json")
 		.body(r#"{"success":true}"#)
