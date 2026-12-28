@@ -1158,10 +1158,7 @@ pub async fn get_lyrics(
 		&& let (Some(artist), Some(title)) = (&query.artist, &query.title)
 	{
 		let search_query = format!("{} {}", artist, title);
-		if let Ok(res) = api.search_shared(&search_query, 10, 0).await
-			&& let Some(tracks) = res.tracks.as_ref()
-			&& let Some(first) = tracks.items.first()
-		{
+		if let Ok(Some(first)) = api.search_first_track(&search_query).await {
 			track_id = Some(first.id);
 		}
 	}

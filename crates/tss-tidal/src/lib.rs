@@ -125,12 +125,6 @@ pub(crate) mod stack_buf {
 		}
 
 		#[inline]
-		pub(crate) fn push_u32(&mut self, value: u32) {
-			let mut int_buf = IntBuf::new();
-			self.push_str(int_buf.format_u32(value));
-		}
-
-		#[inline]
 		pub(crate) fn as_str(&self) -> &str {
 			if let Some(ref ov) = self.overflow {
 				ov.as_str()

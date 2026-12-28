@@ -949,7 +949,7 @@ where
 						.get_client_for_tidal_user(&details.tidal_user_id)
 						.await
 					{
-						Ok(session) => TidalApi::new(session, true),
+						Ok(session) => super::enrichment::tidal_api(session),
 						Err(error) => {
 							tracing::warn!(
 								%error,

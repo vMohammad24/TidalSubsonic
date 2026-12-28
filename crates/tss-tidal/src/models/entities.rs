@@ -454,7 +454,7 @@ pub struct UserProfile {
 	#[serde(rename = "lastName")]
 	pub last_name: Option<String>,
 	pub email: Option<String>,
-	#[serde(rename = "countryCode")]
+	#[serde(rename = "countryCode", alias = "country")]
 	pub country_code: Option<String>,
 	pub created: Option<String>,
 	pub picture: Option<String>,

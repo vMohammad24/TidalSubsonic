@@ -28,7 +28,6 @@ pub(super) struct SongFields {
 
 pub(super) struct AlbumFields {
 	common: Common,
-	track_ids: Box<[i64]>,
 	labels: Option<Arc<[RecordLabel]>>,
 	release_date: Option<ItemDate>,
 	version: Option<Arc<str>>,
@@ -187,7 +186,6 @@ impl AlbumFields {
 	fn new(mut data: Metadata) -> Self {
 		Self {
 			common: Common::take(&mut data),
-			track_ids: data.track_ids.into_boxed_slice(),
 			labels: (!data.providers.is_empty()).then(|| {
 				data.providers
 					.into_iter()
@@ -202,7 +200,6 @@ impl AlbumFields {
 
 	fn heap_bytes(&self) -> usize {
 		self.common.heap_bytes()
-			+ size_of_val(self.track_ids.as_ref())
 			+ self.labels.as_ref().map_or(0, |labels| {
 				arc_bytes(labels) + labels.iter().map(|l| arc_bytes(&l.name)).sum::<usize>()
 			}) + self.version.as_ref().map_or(0, arc_bytes)
@@ -229,13 +226,6 @@ impl Fields {
 					Self::Artist(roles.into())
 				}
 			}
-		}
-	}
-
-	pub(super) fn track_ids(&self) -> &[i64] {
-		match self {
-			Self::Album(fields) => &fields.track_ids,
-			_ => &[],
 		}
 	}
 
@@ -495,23 +485,13 @@ mod tests {
 	}
 
 	#[test]
-	fn only_album_entries_retain_and_weigh_track_hints() {
+	fn catalog_fields_do_not_duplicate_cached_track_lists() {
 		let data = || Metadata {
 			track_ids: vec![4, 8, 4, 1],
 			..Default::default()
 		};
-		let album = Fields::new(ItemKind::Album, data());
-		let duplicate = album.clone();
-		assert_eq!(album.track_ids(), [4, 8, 4, 1]);
-		assert!(std::ptr::eq(album.track_ids(), duplicate.track_ids()));
-		let base = Fields::new(ItemKind::Album, Metadata::default());
-		assert_eq!(
-			(album.weight() - base.weight()) as usize,
-			size_of_val(album.track_ids())
-		);
-		for kind in [ItemKind::Song, ItemKind::Artist] {
+		for kind in [ItemKind::Album, ItemKind::Song, ItemKind::Artist] {
 			let fields = Fields::new(kind, data());
-			assert!(fields.track_ids().is_empty());
 			assert_eq!(
 				fields.weight(),
 				Fields::new(kind, Metadata::default()).weight()

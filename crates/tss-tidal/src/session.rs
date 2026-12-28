@@ -8,7 +8,7 @@ use crate::tidal::{
 		DEVICE_METADATA_CACHE, DeviceMetadata, EVENT_BATCH_URL, MAX_EVENTS_PER_BATCH,
 		PlaybackEvent, TokenClaims,
 	},
-	models::{AudioMode, Quality, VideoQuality},
+	models::{AudioMode, JsonApiResponse, Quality, UserProfile, VideoQuality},
 };
 use crate::util::http_client_ref;
 use chrono::Utc;
@@ -233,13 +233,6 @@ struct RequestSnapshot {
 	api_token_header: HeaderValue,
 	auth: AuthHeader,
 	country_code: Arc<str>,
-}
-
-#[derive(Clone, Copy)]
-enum FormParams<'a> {
-	None,
-	Owned(&'a [(&'a str, String)]),
-	Borrowed(&'a [(&'a str, &'a str)]),
 }
 
 struct RequestObservation<'a> {
@@ -631,6 +624,24 @@ impl Session {
 		self.observer.catalog_cache_accesses(hits, misses, entries);
 	}
 
+	pub async fn current_user_profile(&self) -> Result<UserProfile, TidalError> {
+		let user = self
+			.user_id
+			.filter(|&id| id > 0)
+			.ok_or_else(|| TidalError::Authentication("No linked Tidal account".into()))?;
+		let response: JsonApiResponse<UserProfile> = self
+			.request(Method::GET, "/users/me", None, None, ApiVersion::OpenApi)
+			.await?;
+		let data = response.data;
+		if data.r#type != "users" || data.id.parse::<i64>() != Ok(user) {
+			return Err(TidalError::Unexpected("Mismatched Tidal account".into()));
+		}
+		Ok(UserProfile {
+			user_id: user,
+			..data.attributes
+		})
+	}
+
 	pub async fn device_authorization(&self) -> Result<DeviceAuthorizationResponse, TidalError> {
 		let client_id = self.resolve_client_id()?;
 		let request_timeout = self.request_timeout();
@@ -679,7 +690,7 @@ impl Session {
 		api_version: ApiVersion,
 		snapshot: &RequestSnapshot,
 		query: Option<&[(&str, &str)]>,
-		form: FormParams<'_>,
+		form: Option<&[(&str, String)]>,
 		json: Option<&B>,
 	) -> Result<reqwest::Response, TidalError> {
 		let mut req = http_client_ref()
@@ -725,17 +736,14 @@ impl Session {
 			req = req.query(q);
 		}
 
-		match form {
-			FormParams::None => {}
-			FormParams::Owned(f) => {
-				req = req.form(f);
-			}
-			FormParams::Borrowed(f) => {
-				req = req.form(f);
-			}
+		if let Some(form) = form {
+			req = req.form(form);
 		}
 
 		if let Some(j) = json {
+			if api_version == ApiVersion::OpenApi {
+				req = req.header(reqwest::header::CONTENT_TYPE, HEADER_VAL_ACCEPT_OPENAPI);
+			}
 			req = req.json(j);
 		}
 
@@ -751,21 +759,7 @@ impl Session {
 		form: Option<&[(&str, String)]>,
 		api_version: ApiVersion,
 	) -> Result<T, TidalError> {
-		let form_params = form.map_or(FormParams::None, FormParams::Owned);
-		self.request_observed::<T, ()>(method, path, query, form_params, None, api_version)
-			.await
-	}
-
-	pub(crate) async fn request_form_str<T: for<'de> Deserialize<'de>>(
-		&self,
-		method: Method,
-		path: &str,
-		query: Option<&[(&str, &str)]>,
-		form: Option<&[(&str, &str)]>,
-		api_version: ApiVersion,
-	) -> Result<T, TidalError> {
-		let form_params = form.map_or(FormParams::None, FormParams::Borrowed);
-		self.request_observed::<T, ()>(method, path, query, form_params, None, api_version)
+		self.request_observed::<T, ()>(method, path, query, form, None, api_version)
 			.await
 	}
 
@@ -777,15 +771,8 @@ impl Session {
 		json: &B,
 		api_version: ApiVersion,
 	) -> Result<T, TidalError> {
-		self.request_observed(
-			method,
-			path,
-			query,
-			FormParams::None,
-			Some(json),
-			api_version,
-		)
-		.await
+		self.request_observed(method, path, query, None, Some(json), api_version)
+			.await
 	}
 
 	pub async fn request_full<T: for<'de> Deserialize<'de>>(
@@ -797,8 +784,7 @@ impl Session {
 		json: Option<serde_json::Value>,
 		api_version: ApiVersion,
 	) -> Result<T, TidalError> {
-		let form_params = form.map_or(FormParams::None, FormParams::Owned);
-		self.request_observed(method, path, query, form_params, json.as_ref(), api_version)
+		self.request_observed(method, path, query, form, json.as_ref(), api_version)
 			.await
 	}
 
@@ -807,7 +793,7 @@ impl Session {
 		method: Method,
 		path: &str,
 		query: Option<&[(&str, &str)]>,
-		form: FormParams<'_>,
+		form: Option<&[(&str, String)]>,
 		json: Option<&B>,
 		api_version: ApiVersion,
 	) -> Result<T, TidalError> {
@@ -836,7 +822,7 @@ impl Session {
 		method: Method,
 		path: &str,
 		query: Option<&[(&str, &str)]>,
-		form: FormParams<'_>,
+		form: Option<&[(&str, String)]>,
 		json: Option<&B>,
 		api_version: ApiVersion,
 	) -> Result<T, TidalError> {
@@ -852,7 +838,11 @@ impl Session {
 		loop {
 			let snapshot = self.snapshot_request_context()?;
 			let request_timeout = snapshot.request_timeout;
-			let max_retries = snapshot.max_retries;
+			let max_retries = if api_version == ApiVersion::OpenApi && !method.is_safe() {
+				0
+			} else {
+				snapshot.max_retries
+			};
 
 			let request_fut = self.send_request_inner(
 				method.clone(),
@@ -925,7 +915,7 @@ impl Session {
 					}
 
 					let body = res.bytes().await?;
-					if body.is_empty() && std::any::type_name::<T>() == "()" {
+					if body.is_empty() {
 						return serde_json::from_slice(b"null").map_err(Into::into);
 					}
 
@@ -1589,6 +1579,96 @@ mod tests {
 
 	fn test_credentials() -> TidalCredentials {
 		TidalCredentials::new("test-api-token", "test-client-id", "test-client-secret")
+	}
+
+	#[tokio::test]
+	async fn public_profile_requires_the_authenticated_account() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			assert!(req.path.starts_with("/users/me?"));
+			assert_eq!(req.headers["accept"], "application/vnd.api+json");
+			MockResponse::json(
+				200,
+				r#"{"data":{"type":"users","id":"73",
+				"attributes":{"firstName":"Test","country":"GB"}}}"#,
+			)
+		})
+		.await;
+		let mut session = Session::new(
+			SessionOptions {
+				access_token: Some("test".into()),
+				credentials: Some(test_credentials()),
+				..Default::default()
+			},
+			None,
+		)
+		.with_test_endpoints(server.base_url.clone(), server.base_url.clone());
+		assert!(session.current_user_profile().await.is_err());
+		session.user_id = Some(72);
+		assert!(session.current_user_profile().await.is_err());
+		session.user_id = Some(73);
+		let profile = session
+			.current_user_profile()
+			.await
+			.expect("matching account");
+		assert_eq!(profile.user_id, 73);
+		assert_eq!(profile.first_name.as_deref(), Some("Test"));
+		assert_eq!(profile.country_code.as_deref(), Some("GB"));
+	}
+
+	#[tokio::test]
+	async fn openapi_writes_use_json_api_and_never_replay_transient_failures() {
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let count = Arc::clone(&attempts);
+		let server = MockServer::start(move |request| {
+			count.fetch_add(1, Ordering::SeqCst);
+			async move {
+				for header in ["accept", "content-type"] {
+					assert_eq!(
+						request.headers.get(header).map(String::as_str),
+						Some("application/vnd.api+json")
+					);
+				}
+				assert_eq!(request.body, r#"{"data":[]}"#);
+				match request.method.as_str() {
+					"POST" => MockResponse::json(503, "{}"),
+					"PATCH" => MockResponse::json(429, "{}").with_header("Retry-After", "7"),
+					"DELETE" => MockResponse::json(204, ""),
+					_ => MockResponse::json(405, "{}"),
+				}
+			}
+		})
+		.await;
+		let session = Session::new(
+			SessionOptions {
+				access_token: Some("test".into()),
+				credentials: Some(test_credentials()),
+				max_http_retries: Some(2),
+				..Default::default()
+			},
+			None,
+		)
+		.with_test_endpoints(server.base_url.clone(), server.base_url.clone())
+		.with_test_retry_backoff(Duration::from_millis(1));
+		let body = serde_json::json!({"data":[]});
+		let send = |method| {
+			session.request_json::<Option<String>, _>(
+				method,
+				"/playlists/x/relationships/items",
+				None,
+				&body,
+				ApiVersion::OpenApi,
+			)
+		};
+		assert!(matches!(
+			send(Method::POST).await,
+			Err(TidalError::ApiError(503, _))
+		));
+		assert!(matches!(
+			send(Method::PATCH).await,
+			Err(TidalError::RateLimitAfter(7))
+		));
+		assert!(matches!(send(Method::DELETE).await, Ok(None)));
+		assert_eq!(attempts.load(Ordering::SeqCst), 3);
 	}
 
 	#[test]

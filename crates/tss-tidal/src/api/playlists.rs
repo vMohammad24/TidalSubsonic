@@ -1,18 +1,18 @@
-use super::{
-	TidalApi, best_artwork_url_owned, collect_pages, encode_path_segment, playlist_public,
-};
-use crate::config::OPENAPI_V2_URL;
+use super::openapi::{Document, Index, Link, Replacement, Resource, TRACK_INCLUDE, prefixed};
+use super::pagination::{Pager, page};
+use super::{TidalApi, best_artwork_url_owned, encode_path_segment, playlist_public};
 use crate::error::TidalError;
 use crate::models::{
 	MixEndpointResponse, MixIncluded, MixPlaylistInfo, MixPlaylistResource, Playlist,
 	PlaylistAttributesV2, PlaylistDetail, PlaylistDetailIncluded, PlaylistItemKind as ItemKind,
-	PlaylistItems as Items, PlaylistLinks as Links, SearchResultItems,
+	PlaylistItems as Items, PlaylistLinks as Links, SearchResultItems, Track,
 };
 use crate::session::ApiVersion;
 use crate::stack_buf::{IntBuf, StackStr};
-use reqwest::{Method, Url};
-use serde::Deserialize;
+use reqwest::Method;
+use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 const MAX_MIX_CONTINUATIONS: usize = 32;
 const MAX_PLAYLIST_CONTINUATIONS: usize = 512;
@@ -35,29 +35,117 @@ struct PlaylistRelationships {
 	items: Option<Items>,
 }
 
-impl Links {
-	fn cursor(self) -> Result<Option<String>, TidalError> {
-		if let Some(cursor) = self
-			.meta
-			.and_then(|m| m.next_cursor)
-			.filter(|s| !s.is_empty())
-		{
-			return Ok(Some(cursor));
-		}
-		let Some(next) = self.next.filter(|link| !link.is_empty()) else {
-			return Ok(None);
-		};
-		let cursor = Url::parse(OPENAPI_V2_URL)
-			.and_then(|base| base.join(&next))
-			.ok()
-			.and_then(|url| {
-				url.query_pairs()
-					.find(|(key, value)| key == "page[cursor]" && !value.is_empty())
-					.map(|(_, value)| value.into_owned())
-			})
-			.ok_or_else(|| TidalError::Unexpected("Missing Tidal playlist page cursor".into()))?;
-		Ok(Some(cursor))
+const MUTATION_BATCH: usize = 50;
+const ALL_TRACKS: Option<fn(&Track) -> bool> = None;
+const PLAYLIST_PARAMS: [(&str, &str); 2] = [("include", "coverArt"), ("includeLinkage", "owners")];
+static TRACKS_INCLUDE: LazyLock<String> = LazyLock::new(|| prefixed("items", TRACK_INCLUDE));
+
+fn track_params() -> [(&'static str, &'static str); 3] {
+	[
+		("include", TRACKS_INCLUDE.as_str()),
+		("replaceMedia", "items"),
+		("includeLinkage", "items.credits.artist"),
+	]
+}
+
+fn playlist_path(id: &str, items: bool) -> Result<StackStr<96>, TidalError> {
+	let mut path = StackStr::new();
+	path.push_str("/playlists/");
+	path.push_str(&encode_path_segment(id)?);
+	if items {
+		path.push_str("/relationships/items");
 	}
+	Ok(path)
+}
+
+fn decode_playlist(index: &Index<'_>, data: Resource) -> Result<Playlist, TidalError> {
+	index
+		.decode_playlist(data)
+		.ok_or_else(|| TidalError::Unexpected("Invalid Tidal playlist".into()))
+}
+
+fn playlist_track(index: &Index<'_>, id: &str) -> Result<Track, TidalError> {
+	index
+		.track(id)
+		.ok_or_else(|| TidalError::Unexpected("Missing Tidal playlist track".into()))
+}
+
+#[derive(Serialize)]
+struct Payload<T> {
+	data: T,
+}
+
+#[derive(Serialize)]
+struct PlaylistChange<'a> {
+	r#type: &'static str,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	id: Option<&'a str>,
+	attributes: PlaylistFields<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistFields<'a> {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	name: Option<&'a str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	description: Option<&'a str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	access_type: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct Occurrence {
+	r#type: &'static str,
+	id: String,
+	meta: OccurrenceMeta,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OccurrenceMeta {
+	item_id: String,
+}
+
+#[derive(Serialize)]
+struct AddPayload<T> {
+	data: T,
+	meta: AddOptions,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddOptions {
+	on_duplicates: &'static str,
+}
+
+struct AddTracks<'a, S>(&'a [S]);
+
+impl<S: AsRef<str>> Serialize for AddTracks<'_, S> {
+	fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
+		#[derive(Serialize)]
+		struct TrackId<'a> {
+			r#type: &'static str,
+			id: &'a str,
+		}
+
+		serializer.collect_seq(self.0.iter().map(|id| TrackId {
+			r#type: "tracks",
+			id: id.as_ref(),
+		}))
+	}
+}
+
+#[derive(Deserialize)]
+struct AddResult {
+	data: Vec<Link>,
+	meta: Option<AddMeta>,
+}
+
+#[derive(Deserialize)]
+struct AddMeta {
+	#[serde(default)]
+	skipped: Vec<IgnoredAny>,
 }
 
 impl TidalApi {
@@ -321,28 +409,26 @@ impl TidalApi {
 		&self,
 		user_id: i64,
 	) -> Result<SearchResultItems<Playlist>, TidalError> {
-		let mut path = StackStr::<64>::new();
-		path.push_str("/users/");
-		path.push_i64(user_id);
-		path.push_str("/playlists");
-		let path = path.as_str();
-		let items = collect_pages(|limit, offset| async move {
-			let mut limit_buf = IntBuf::new();
-			let mut offset_buf = IntBuf::new();
-			self.session
-				.request(
-					Method::GET,
-					path,
-					Some(&[
-						("limit", limit_buf.format_u32(limit)),
-						("offset", offset_buf.format_u32(offset)),
-					]),
-					None,
-					ApiVersion::V1,
-				)
-				.await
-		})
-		.await?;
+		let mut user = IntBuf::new();
+		let params = [
+			("filter[owners.id]", user.format_i64(user_id)),
+			("sort", "name"),
+			PLAYLIST_PARAMS[0],
+			PLAYLIST_PARAMS[1],
+		];
+		let mut items = Vec::new();
+		let mut pager = Pager::default();
+		loop {
+			let doc = page::<Vec<Resource>>(self, "/playlists", &params, pager.cursor()).await?;
+			let index = Index::new(&doc.included);
+			items.reserve(doc.data.len());
+			for resource in doc.data {
+				items.push(decode_playlist(&index, resource)?);
+			}
+			if !pager.advance(doc.links)? {
+				break;
+			}
+		}
 		let count = i32::try_from(items.len()).ok();
 		Ok(SearchResultItems {
 			items,
@@ -351,6 +437,392 @@ impl TidalApi {
 			total_number_of_items: count,
 		})
 	}
+
+	pub async fn get_playlist(&self, playlist_id: &str) -> Result<Playlist, TidalError> {
+		let path = playlist_path(playlist_id, false)?;
+		let doc = page::<Resource>(self, path.as_str(), &PLAYLIST_PARAMS, None).await?;
+		if doc.data.id != playlist_id.trim_matches(' ') {
+			return Err(TidalError::Unexpected("Mismatched Tidal playlist".into()));
+		}
+		decode_playlist(&Index::new(&doc.included), doc.data)
+	}
+
+	async fn walk_playlist_links(
+		&self,
+		path: &str,
+		params: &[(&str, &str)],
+		end: usize,
+		mut visit: impl FnMut(usize, Link, &Index<'_>) -> Result<(), TidalError>,
+	) -> Result<Option<i32>, TidalError> {
+		let mut pager = Pager::default();
+		let mut count = 0;
+		let mut received = 0;
+		let mut expected = None;
+		loop {
+			let doc = page::<Vec<Link>>(self, path, params, pager.cursor()).await?;
+			if let Some(total) = doc.meta.total {
+				let total = usize::try_from(total)
+					.map_err(|_| TidalError::Unexpected("Invalid Tidal playlist length".into()))?;
+				if expected.replace(total).is_some_and(|old| old != total) {
+					return Err(TidalError::Unexpected(
+						"Tidal playlist length changed".into(),
+					));
+				}
+			}
+			received += doc.data.len();
+			let index = Index::with_metadata(self, &doc.included);
+			for link in doc.data {
+				match link.kind.as_str() {
+					"videos" => continue,
+					"tracks" if !link.id.is_empty() => {}
+					_ => return Err(TidalError::Unexpected("Invalid Tidal playlist item".into())),
+				}
+				if count < end {
+					visit(count, link, &index)?;
+				}
+				count += 1;
+			}
+			if !pager.advance(doc.links)? {
+				if expected.is_some_and(|total| total != received) {
+					return Err(TidalError::Unexpected("Incomplete Tidal playlist".into()));
+				}
+				return Ok(i32::try_from(count).ok());
+			}
+			if count >= end {
+				return Ok(None);
+			}
+		}
+	}
+
+	pub async fn get_playlist_tracks(
+		&self,
+		playlist_id: &str,
+		limit: u32,
+		offset: u32,
+	) -> Result<SearchResultItems<Track>, TidalError> {
+		let path = playlist_path(playlist_id, true)?;
+		let mut items = Vec::with_capacity(limit.min(64) as usize);
+		let end = (offset as usize).saturating_add(limit as usize);
+		let total = if limit == 0 {
+			Some(self.get_playlist(playlist_id).await?.number_of_tracks)
+		} else {
+			self.walk_playlist_links(
+				path.as_str(),
+				&track_params(),
+				end,
+				|position, link, index| {
+					if position >= offset as usize {
+						items.push(playlist_track(index, &link.id)?);
+					}
+					Ok(())
+				},
+			)
+			.await?
+		};
+		Ok(SearchResultItems {
+			items,
+			offset: i32::try_from(offset).ok(),
+			limit: i32::try_from(limit).ok(),
+			total_number_of_items: total,
+		})
+	}
+
+	pub(super) async fn fetch_playlist_tracks(
+		&self,
+		playlist_id: &str,
+	) -> Result<Vec<Arc<Track>>, TidalError> {
+		let path = playlist_path(playlist_id, true)?;
+		let mut tracks = Vec::new();
+		self.walk_playlist_links(
+			path.as_str(),
+			&track_params(),
+			usize::MAX,
+			|_, link, index| {
+				let mut track = playlist_track(index, &link.id)?;
+				track.shrink_for_cache();
+				tracks.push(Arc::new(track));
+				Ok(())
+			},
+		)
+		.await?;
+		Ok(tracks)
+	}
+
+	pub async fn get_all_playlist_tracks(
+		&self,
+		playlist_id: &str,
+	) -> Result<Vec<Track>, TidalError> {
+		Ok(self
+			.get_playlist_tracks(playlist_id, u32::MAX, 0)
+			.await?
+			.items)
+	}
+
+	pub async fn create_playlist(
+		&self,
+		title: &str,
+		description: Option<&str>,
+	) -> Result<Playlist, TidalError> {
+		let body = Payload {
+			data: PlaylistChange {
+				r#type: "playlists",
+				id: None,
+				attributes: PlaylistFields {
+					name: Some(title),
+					description,
+					access_type: Some("UNLISTED"),
+				},
+			},
+		};
+		let doc: Document<Resource> = self
+			.session
+			.request_json(Method::POST, "/playlists", None, &body, ApiVersion::OpenApi)
+			.await?;
+		decode_playlist(&Index::new(&doc.included), doc.data)
+	}
+
+	pub async fn delete_playlist(&self, playlist_id: &str) -> Result<(), TidalError> {
+		let path = playlist_path(playlist_id, false)?;
+		self.session
+			.request::<IgnoredAny>(
+				Method::DELETE,
+				path.as_str(),
+				None,
+				None,
+				ApiVersion::OpenApi,
+			)
+			.await?;
+		self.forget_playlist_tracks(playlist_id).await;
+		Ok(())
+	}
+
+	pub async fn update_playlist(
+		&self,
+		playlist_id: &str,
+		title: Option<&str>,
+		description: Option<&str>,
+	) -> Result<(), TidalError> {
+		let path = playlist_path(playlist_id, false)?;
+		if title.is_none() && description.is_none() {
+			return Ok(());
+		}
+		let body = Payload {
+			data: PlaylistChange {
+				r#type: "playlists",
+				id: Some(playlist_id.trim_matches(' ')),
+				attributes: PlaylistFields {
+					name: title,
+					description,
+					access_type: None,
+				},
+			},
+		};
+		self.session
+			.request_json::<IgnoredAny, _>(
+				Method::PATCH,
+				path.as_str(),
+				None,
+				&body,
+				ApiVersion::OpenApi,
+			)
+			.await?;
+		Ok(())
+	}
+
+	async fn append_tracks<S: AsRef<str>>(&self, path: &str, ids: &[S]) -> Result<(), TidalError> {
+		if ids.iter().any(|id| id.as_ref().trim().is_empty()) {
+			return Err(TidalError::Unexpected(
+				"Empty Tidal playlist track id".into(),
+			));
+		}
+		for batch in ids.chunks(MUTATION_BATCH) {
+			let body = AddPayload {
+				data: AddTracks(batch),
+				meta: AddOptions {
+					on_duplicates: "ADD",
+				},
+			};
+			let result: AddResult = self
+				.session
+				.request_json(Method::POST, path, None, &body, ApiVersion::OpenApi)
+				.await?;
+			if result.meta.is_some_and(|meta| !meta.skipped.is_empty())
+				|| result.data.len() != batch.len()
+				|| result
+					.data
+					.iter()
+					.zip(batch)
+					.any(|(entry, id)| entry.kind != "tracks" || entry.id != id.as_ref())
+			{
+				return Err(TidalError::Unexpected(
+					"Incomplete Tidal playlist addition".into(),
+				));
+			}
+		}
+		Ok(())
+	}
+
+	pub async fn add_tracks_to_playlist<S: AsRef<str>>(
+		&self,
+		playlist_id: &str,
+		track_ids: &[S],
+	) -> Result<(), TidalError> {
+		let path = playlist_path(playlist_id, true)?;
+		let result = self.append_tracks(path.as_str(), track_ids).await;
+		if !track_ids.is_empty() {
+			self.forget_playlist_tracks(playlist_id).await;
+		}
+		result
+	}
+
+	async fn playlist_occurrences(
+		&self,
+		path: &str,
+		allows: Option<impl Fn(&Track) -> bool>,
+	) -> Result<Vec<Occurrence>, TidalError> {
+		let mut occurrences = Vec::new();
+		let mut hidden = Vec::new();
+		let params = allows.as_ref().map(|_| track_params());
+		self.walk_playlist_links(
+			path,
+			params.as_slice().as_flattened(),
+			usize::MAX,
+			|_, link, index| {
+				let item_id = link
+					.meta
+					.item_id
+					.filter(|id| !id.is_empty() && id.len() <= 36)
+					.ok_or_else(|| {
+						TidalError::Unexpected("Missing Tidal playlist occurrence".into())
+					})?;
+				if let Some(allows) = &allows
+					&& !allows(&playlist_track(index, &link.id)?)
+				{
+					hidden.push(item_id);
+					return Ok(());
+				}
+				let id = match link.meta.replacement {
+					Some(Replacement::Replaced { original }) => {
+						if original.kind != "tracks" || original.id.is_empty() {
+							return Err(TidalError::Unexpected(
+								"Invalid original playlist track".into(),
+							));
+						}
+						original.id
+					}
+					_ => link.id,
+				};
+				occurrences.push(Occurrence {
+					r#type: "tracks",
+					id,
+					meta: OccurrenceMeta { item_id },
+				});
+				Ok(())
+			},
+		)
+		.await?;
+		let mut seen = HashSet::with_capacity(occurrences.len() + hidden.len());
+		if occurrences
+			.iter()
+			.map(|entry| &entry.meta.item_id)
+			.chain(&hidden)
+			.any(|item_id| !seen.insert(item_id))
+		{
+			return Err(TidalError::Unexpected(
+				"Repeated Tidal playlist occurrence".into(),
+			));
+		}
+		Ok(occurrences)
+	}
+
+	async fn delete_occurrences(
+		&self,
+		path: &str,
+		entries: &[Occurrence],
+	) -> Result<(), TidalError> {
+		for data in entries.chunks(MUTATION_BATCH) {
+			self.session
+				.request_json::<IgnoredAny, _>(
+					Method::DELETE,
+					path,
+					None,
+					&Payload { data },
+					ApiVersion::OpenApi,
+				)
+				.await?;
+		}
+		Ok(())
+	}
+
+	pub async fn remove_tracks_from_playlist(
+		&self,
+		playlist_id: &str,
+		index: u32,
+	) -> Result<(), TidalError> {
+		self.remove_playlist_tracks(playlist_id, &[index]).await
+	}
+
+	pub async fn remove_playlist_tracks(
+		&self,
+		playlist_id: &str,
+		indices: &[u32],
+	) -> Result<(), TidalError> {
+		self.remove_playlist_indices(playlist_id, indices, ALL_TRACKS)
+			.await
+	}
+
+	pub async fn remove_visible_playlist_tracks(
+		&self,
+		playlist_id: &str,
+		indices: &[u32],
+		allows: impl Fn(&Track) -> bool,
+	) -> Result<(), TidalError> {
+		self.remove_playlist_indices(playlist_id, indices, Some(allows))
+			.await
+	}
+
+	async fn remove_playlist_indices(
+		&self,
+		playlist_id: &str,
+		indices: &[u32],
+		allows: Option<impl Fn(&Track) -> bool>,
+	) -> Result<(), TidalError> {
+		let path = playlist_path(playlist_id, true)?;
+		if indices.is_empty() {
+			return Ok(());
+		}
+		let mut entries = self.playlist_occurrences(path.as_str(), allows).await?;
+		let positions: HashSet<_> = indices.iter().map(|&i| i as usize).collect();
+		if positions.iter().any(|&i| i >= entries.len()) {
+			return Err(TidalError::Unexpected(
+				"Invalid Tidal playlist track index".into(),
+			));
+		}
+		let mut index = 0;
+		entries.retain(|_| {
+			let selected = positions.contains(&index);
+			index += 1;
+			selected
+		});
+		let result = self.delete_occurrences(path.as_str(), &entries).await;
+		self.forget_playlist_tracks(playlist_id).await;
+		result
+	}
+
+	pub async fn replace_playlist_tracks<S: AsRef<str>>(
+		&self,
+		playlist_id: &str,
+		track_ids: &[S],
+	) -> Result<(), TidalError> {
+		let path = playlist_path(playlist_id, true)?;
+		let entries = self.playlist_occurrences(path.as_str(), ALL_TRACKS).await?;
+		let result = match self.append_tracks(path.as_str(), track_ids).await {
+			Ok(()) => self.delete_occurrences(path.as_str(), &entries).await,
+			Err(error) => Err(error),
+		};
+		self.forget_playlist_tracks(playlist_id).await;
+		result
+	}
 }
 
 #[cfg(test)]
@@ -358,6 +830,7 @@ mod tests {
 	use super::super::tests::browsing_api;
 	use super::*;
 	use crate::session::test_http::{MockRequest, MockResponse, MockServer};
+	use serde_json::{Value, json};
 	use std::sync::{
 		Arc,
 		atomic::{AtomicUsize, Ordering},
@@ -556,15 +1029,38 @@ mod tests {
 		assert!(matches!(result, Err(TidalError::ResourceNotFound(..))));
 	}
 
+	fn assert_openapi(req: &MockRequest) {
+		assert_eq!(req.headers["authorization"], "Bearer tok");
+		assert_eq!(req.headers["accept"], "application/vnd.api+json");
+		assert!(req.path.contains("countryCode=US"));
+		if !req.body.is_empty() {
+			assert_eq!(req.headers["content-type"], "application/vnd.api+json");
+		}
+	}
+
 	#[tokio::test]
-	async fn user_playlists_follow_upstream_page_limit() {
+	async fn user_playlists_preserve_identity_visibility_and_cover_across_cursors() {
 		let server = MockServer::start(|req: MockRequest| async move {
-			assert!(req.path.starts_with("/users/77/playlists?"));
-			let body = if req.path.contains("offset=0") {
-				r#"{"items":[{"uuid":"a"}],"limit":1,"offset":0,"totalNumberOfItems":2}"#
+			assert_openapi(&req);
+			assert_eq!(req.method, "GET");
+			assert!(req.path.starts_with("/playlists?"));
+			assert!(req.path.contains("filter%5Bowners.id%5D=77"));
+			assert!(req.path.contains("sort=name"));
+			assert!(req.path.contains("include=coverArt"));
+			assert!(req.path.contains("includeLinkage=owners"));
+			let body = if req.path.contains("page%5Bcursor%5D=a%2B1") {
+				r#"{"data":[{"type":"playlists","id":"b","attributes":{
+					"name":"B","numberOfItems":3,"numberOfVideoItems":1,"accessType":"PUBLIC"}}]}"#
 			} else {
-				assert!(req.path.contains("offset=1"));
-				r#"{"items":[{"uuid":"b"}],"limit":1,"offset":1,"totalNumberOfItems":2}"#
+				r#"{"data":[{"type":"playlists","id":"a","attributes":{
+					"name":"A","playlistType":"USER","numberOfItems":5,"numberOfTrackItems":3,
+					"duration":"PT2M7S","accessType":"UNLISTED","description":"Saved",
+					"createdAt":"2025-01-01","lastModifiedAt":"2025-01-02"},
+					"relationships":{"owners":{"data":[{"id":"77","type":"users"}]},
+						"coverArt":{"data":[{"type":"artworks","id":"art"}]}}}],
+					"included":[{"type":"artworks","id":"art","attributes":{
+						"files":[{"href":"https://example.org/art"}]}}],
+					"links":{"meta":{"nextCursor":"a+1"}}}"#
 			};
 			MockResponse::json(200, body)
 		})
@@ -573,12 +1069,414 @@ mod tests {
 		let page = api
 			.get_user_playlists(77)
 			.await
-			.expect("complete playlist list");
-		assert_eq!(page.items.len(), 2);
-		assert_eq!(page.items[0].uuid, "a");
-		assert_eq!(page.items[1].uuid, "b");
+			.expect("complete playlists");
 		assert_eq!(page.offset, Some(0));
 		assert_eq!(page.total_number_of_items, Some(2));
+		let first = &page.items[0];
+		assert_eq!(first.uuid, "a");
+		assert_eq!(first.creator.as_ref().map(|owner| owner.id), Some(77));
+		assert_eq!(first.playlist_type.as_deref(), Some("USER"));
+		assert_eq!(first.number_of_tracks, 3);
+		assert_eq!(first.duration, 127);
+		assert_eq!(first.public_playlist, Some(false));
+		assert_eq!(first.created.as_deref(), Some("2025-01-01"));
+		assert_eq!(first.last_updated.as_deref(), Some("2025-01-02"));
+		assert_eq!(first.description.as_deref(), Some("Saved"));
+		assert_eq!(
+			first.custom_image_url.as_deref(),
+			Some("https://example.org/art")
+		);
+		assert_eq!(page.items[1].uuid, "b");
+		assert_eq!(page.items[1].number_of_tracks, 2);
+		assert_eq!(page.items[1].public_playlist, Some(true));
+	}
+
+	#[tokio::test]
+	async fn playlist_metadata_uses_exact_json_api_payloads_and_preserves_visibility() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				assert_openapi(&req);
+				let path = req.path.split('?').next().expect("playlist path");
+				let resource = r#"{"data":{"type":"playlists","id":"p+1",
+					"attributes":{"name":"Test","numberOfTrackItems":4,"accessType":"UNLISTED"}}}"#;
+				match (call, req.method.as_str(), path) {
+					(0, "POST", "/playlists") => {
+						let body: Value = serde_json::from_str(&req.body).expect("create");
+						assert_eq!(
+							body,
+							json!({"data":{"type":"playlists",
+							"attributes":{"name":"Test","accessType":"UNLISTED"}}})
+						);
+						MockResponse::json(201, resource)
+					}
+					(1, "GET", "/playlists/p%2B1") => {
+						assert!(req.path.contains("includeLinkage=owners"));
+						MockResponse::json(200, resource)
+					}
+					(2 | 3, "PATCH", "/playlists/p%2B1") => {
+						let body: Value = serde_json::from_str(&req.body).expect("patch");
+						let attrs = if call == 2 {
+							json!({"name":"Test & Play"})
+						} else {
+							json!({"description":""})
+						};
+						assert_eq!(
+							body,
+							json!({"data":{"type":"playlists",
+							"id":"p+1","attributes":attrs}})
+						);
+						MockResponse::json(200, resource)
+					}
+					(4, "DELETE", "/playlists/p%2B1") => {
+						assert!(req.body.is_empty());
+						MockResponse::json(200, r#"{"links":{"self":"/playlists/p+1"}}"#)
+					}
+					_ => panic!("unexpected request"),
+				}
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let pl = api.create_playlist("Test", None).await.expect("created");
+		assert_eq!(pl.public_playlist, Some(false));
+		let tracks = api
+			.get_playlist_tracks(&pl.uuid, 0, 0)
+			.await
+			.expect("totals");
+		assert_eq!(tracks.total_number_of_items, Some(4));
+		api.update_playlist(&pl.uuid, Some("Test & Play"), None)
+			.await
+			.expect("title");
+		api.update_playlist(&pl.uuid, None, Some(""))
+			.await
+			.expect("clear description");
+		api.delete_playlist(&pl.uuid).await.expect("deleted");
+		assert!(api.delete_playlist("../bad").await.is_err());
+		assert_eq!(calls.load(Ordering::SeqCst), 5);
+	}
+
+	fn playlist_page(last: bool) -> String {
+		let id = if last { "2" } else { "1" };
+		let data = if last {
+			json!([{"id":"2","type":"tracks"}])
+		} else {
+			json!([{"id":"2","type":"tracks"},{"id":"9","type":"videos"},
+				{"id":"1","type":"tracks"}])
+		};
+		let links = if last {
+			json!({})
+		} else {
+			json!({"meta":{"nextCursor":"next"}})
+		};
+		let track = |id| {
+			json!({"id":id,"type":"tracks","attributes":{
+			"title":"Track","duration":"PT1M","explicit":false,"availability":[]},"relationships":{
+				"artists":{"data":[{"id":"7","type":"artists"}]},
+				"albums":{"data":[{"id":"8","type":"albums",
+					"meta":{"trackNumber":3,"volumeNumber":1}}]}}})
+		};
+		let mut included = vec![
+			track(id),
+			json!({"id":"7","type":"artists","attributes":{"name":"Artist"}}),
+			json!({"id":"8","type":"albums","attributes":{"title":"Record"},"relationships":{
+				"artists":{"data":[{"id":"7","type":"artists"}]}}}),
+		];
+		if !last {
+			included.push(track("2"));
+		}
+		json!({"data":data,"links":links,"included":included}).to_string()
+	}
+
+	#[tokio::test]
+	async fn playlist_track_windows_follow_link_order_skip_videos_and_preserve_duplicates() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			assert_openapi(&req);
+			assert!(req.path.starts_with("/playlists/p/relationships/items?"));
+			assert!(req.path.contains("include=items%2Citems.artists"));
+			assert!(req.path.contains("items.albums.coverArt"));
+			assert!(req.path.contains("replaceMedia=items"));
+			MockResponse::json(
+				200,
+				playlist_page(req.path.contains("page%5Bcursor%5D=next")),
+			)
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let tracks = api.get_all_playlist_tracks("p").await.expect("all tracks");
+		assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 1, 2]);
+		assert_eq!(tracks[0].album.title, "Record");
+		assert_eq!(tracks[0].track_number, 3);
+		let page = api.get_playlist_tracks("p", 2, 1).await.expect("window");
+		assert_eq!(page.items, tracks[1..]);
+		assert_eq!(page.total_number_of_items, Some(3));
+		assert_eq!(page.offset, Some(1));
+		assert_eq!(page.limit, Some(2));
+	}
+
+	#[tokio::test]
+	async fn playlist_readers_share_one_revision_and_reload_after_edits() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let count = Arc::clone(&observed);
+			async move {
+				if req.method == "POST" {
+					return MockResponse::json(200, r#"{"data":[{"id":"7","type":"tracks"}]}"#);
+				}
+				count.fetch_add(1, Ordering::Relaxed);
+				MockResponse::json(
+					200,
+					playlist_page(req.path.contains("page%5Bcursor%5D=next")),
+				)
+			}
+		})
+		.await;
+		let mut api = browsing_api(&server, "GB");
+		Arc::get_mut(&mut api.session)
+			.expect("unique session")
+			.user_id = Some(8123501);
+		let mut playlist = Playlist {
+			uuid: "fbcdf135-d7d3-41f0-a9b3-27415e7b39ea".into(),
+			last_updated: Some("2026-12-27T20:00:00Z".into()),
+			number_of_tracks: 3,
+			..Default::default()
+		};
+		let (a, b) = tokio::try_join!(
+			api.playlist_tracks_arc(&playlist),
+			api.playlist_tracks_arc(&playlist),
+		)
+		.expect("coalesced");
+		assert!(Arc::ptr_eq(&a, &b));
+		assert!(a.iter().map(|t| t.id).eq([2, 1, 2]));
+		playlist.last_updated = Some("2026-12-27T20:00:00.004Z".into());
+		let revised = api
+			.playlist_tracks_arc(&playlist)
+			.await
+			.expect("new timestamp");
+		assert!(!Arc::ptr_eq(&a, &revised));
+		api.add_tracks_to_playlist(&playlist.uuid, &["7"])
+			.await
+			.expect("edit");
+		let edited = api.playlist_tracks_arc(&playlist).await.expect("reloaded");
+		assert!(!Arc::ptr_eq(&edited, &revised));
+		assert_eq!(calls.load(Ordering::Relaxed), 6);
+	}
+
+	#[tokio::test]
+	async fn unavailable_tracks_keep_missing_artist_ids_and_playlist_positions() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			assert!(req.path.contains("replaceMedia=items"));
+			let mut page: Value = serde_json::from_str(&playlist_page(false)).expect("playlist");
+			page["links"] = json!({});
+			page["data"][0]["meta"] = json!({"replacement":{"status":"NOT_REPLACED"}});
+			page["included"][3]["relationships"]["artists"]["data"][0]["id"] = json!("98712367");
+			MockResponse::json(200, page.to_string())
+		})
+		.await;
+		let tracks = browsing_api(&server, "US")
+			.get_all_playlist_tracks("p")
+			.await
+			.expect("tracks");
+		assert_eq!(tracks.len(), 2);
+		assert_eq!(tracks[0].artist.id, 98712367);
+		assert_eq!(tracks[0].artist.name, "Unknown Artist");
+		assert_eq!(tracks[1].id, 1);
+	}
+
+	#[tokio::test]
+	async fn unresolved_playlist_tracks_error_instead_of_shifting_positions() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.contains("page%5Bcursor%5D=next") {
+				return MockResponse::json(
+					200,
+					r#"{"data":[
+					{"id":"5","type":"tracks","meta":{"itemId":"unavailable"}}]}"#,
+				);
+			}
+			MockResponse::json(200, playlist_page(false))
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		assert!(matches!(
+			api.get_all_playlist_tracks("p").await,
+			Err(TidalError::Unexpected(_))
+		));
+	}
+
+	#[tokio::test]
+	async fn playlist_replacement_preserves_duplicates_and_only_deletes_original_occurrences() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let n = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				assert_openapi(&req);
+				assert!(req.path.starts_with("/playlists/p/relationships/items?"));
+				assert!(!req.path.contains("include="));
+				match (n, req.method.as_str()) {
+					(0, "GET") => MockResponse::json(
+						200,
+						r#"{"data":[
+						{"id":"2","type":"tracks","meta":{"itemId":"a"}},
+						{"id":"9","type":"videos","meta":{"itemId":"video"}}],
+						"links":{"meta":{"nextCursor":"next"}}}"#,
+					),
+					(1, "GET") => {
+						assert!(req.path.contains("page%5Bcursor%5D=next"));
+						MockResponse::json(
+							200,
+							r#"{"data":[
+							{"id":"2","type":"tracks","meta":{"itemId":"b"}}]}"#,
+						)
+					}
+					(2 | 3, "POST") => {
+						let body: Value = serde_json::from_str(&req.body).expect("added");
+						let count = if n == 2 { 50 } else { 1 };
+						let data = vec![json!({"type":"tracks","id":"2"}); count];
+						assert_eq!(body, json!({"data":data,"meta":{"onDuplicates":"ADD"}}));
+						MockResponse::json(200, json!({"data":data}).to_string())
+					}
+					(4, "DELETE") => {
+						let body: Value = serde_json::from_str(&req.body).expect("removed");
+						assert_eq!(
+							body,
+							json!({"data":[
+							{"type":"tracks","id":"2","meta":{"itemId":"a"}},
+							{"type":"tracks","id":"2","meta":{"itemId":"b"}}]})
+						);
+						MockResponse::json(200, r#"{"links":{"self":"/playlists/p"}}"#)
+					}
+					_ => panic!("unexpected request"),
+				}
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		api.replace_playlist_tracks("p", &["2"; 51])
+			.await
+			.expect("replacement");
+		assert_eq!(calls.load(Ordering::SeqCst), 5);
+	}
+
+	#[tokio::test]
+	async fn removal_targets_the_requested_duplicate_without_counting_videos() {
+		let writes = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&writes);
+		let server = MockServer::start(move |req: MockRequest| {
+			let observed = Arc::clone(&observed);
+			async move {
+				if req.method == "GET" {
+					return MockResponse::json(
+						200,
+						r#"{"data":[
+						{"type":"tracks","id":"1","meta":{"itemId":"first"}},
+						{"type":"videos","id":"7","meta":{"itemId":"video"}},
+						{"type":"tracks","id":"1","meta":{"itemId":"second"}}]}"#,
+					);
+				}
+				observed.fetch_add(1, Ordering::SeqCst);
+				assert_eq!(req.method, "DELETE");
+				let data: Value = serde_json::from_str(&req.body).expect("occurrence");
+				assert_eq!(
+					data,
+					json!({"data":[{"type":"tracks","id":"1",
+					"meta":{"itemId":"second"}}]})
+				);
+				MockResponse::json(204, "")
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		api.remove_playlist_tracks("p", &[1, 1])
+			.await
+			.expect("removed one copy");
+		assert!(api.remove_playlist_tracks("p", &[0, 2]).await.is_err());
+		assert_eq!(writes.load(Ordering::SeqCst), 1);
+	}
+
+	#[tokio::test]
+	async fn visible_removal_skips_blocked_tracks_and_videos_in_one_snapshot() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				assert_openapi(&req);
+				assert!(req.path.starts_with("/playlists/p/relationships/items?"));
+				if call == 0 {
+					assert_eq!(req.method, "GET");
+					assert!(req.path.contains("include=items%2Citems.artists"));
+					assert!(req.path.contains("replaceMedia=items"));
+					let mut page: Value =
+						serde_json::from_str(&playlist_page(false)).expect("page");
+					page["links"] = json!({});
+					for (i, id) in ["blocked", "video", "visible"].iter().enumerate() {
+						page["data"][i]["meta"] = json!({"itemId":id});
+					}
+					page["data"][2]["meta"]["replacement"] = json!({
+						"status":"REPLACED", "original":{"type":"tracks","id":"42"}
+					});
+					return MockResponse::json(200, page.to_string());
+				}
+				assert_eq!(req.method, "DELETE");
+				let body: Value = serde_json::from_str(&req.body).expect("selected occurrence");
+				assert_eq!(
+					body,
+					json!({"data":[{"type":"tracks","id":"42",
+					"meta":{"itemId":"visible"}}]})
+				);
+				MockResponse::json(200, r#"{"links":{}}"#)
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		api.remove_visible_playlist_tracks("p", &[0], |track| track.id != 2)
+			.await
+			.expect("visible index");
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
+	async fn invalid_snapshots_and_partial_additions_leave_original_entries_intact() {
+		let writes = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&writes);
+		let server = MockServer::start(move |req: MockRequest| {
+			let observed = Arc::clone(&observed);
+			async move {
+				if req.method == "GET" {
+					let body = if req.path.starts_with("/playlists/missing/") {
+						r#"{"data":[{"type":"tracks","id":"1"}]}"#
+					} else if req.path.starts_with("/playlists/repeated/") {
+						r#"{"data":[{"type":"tracks","id":"1","meta":{"itemId":"a"}},
+							{"type":"tracks","id":"1","meta":{"itemId":"a"}}]}"#
+					} else if req.path.starts_with("/playlists/partial/") {
+						r#"{"data":[],"meta":{"total":2}}"#
+					} else {
+						r#"{"data":[{"type":"tracks","id":"1","meta":{"itemId":"a"}}]}"#
+					};
+					return MockResponse::json(200, body);
+				}
+				observed.fetch_add(1, Ordering::SeqCst);
+				assert_eq!(req.method, "POST");
+				if req.path.starts_with("/playlists/error/") {
+					return MockResponse::json(503, "{}");
+				}
+				MockResponse::json(
+					200,
+					r#"{"data":[{"type":"tracks","id":"1"}],
+					"meta":{"skipped":[{"id":"2","type":"tracks","reason":"NOT_FOUND"}]}}"#,
+				)
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		for id in ["missing", "repeated", "partial", "skipped", "error"] {
+			assert!(api.replace_playlist_tracks(id, &["1", "2"]).await.is_err());
+		}
+		assert_eq!(writes.load(Ordering::SeqCst), 2);
 	}
 
 	#[tokio::test]

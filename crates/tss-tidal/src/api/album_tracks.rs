@@ -1,24 +1,43 @@
 use super::{ConfigurableTtlExpiry, TRACK_CACHE, TidalApi, clamp_weight};
 use crate::error::TidalError;
-use crate::models::{Track, share_cached_arc};
+use crate::models::{Playlist, Track, share_cached_arc};
 use moka::future::Cache;
 use std::sync::{Arc, LazyLock};
+use uuid::Uuid;
 
-const PAGE_SIZE: u32 = 500;
-const MAX_PAGES: usize = 20;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-type AlbumTracks = Arc<[Arc<Track>]>;
-type CacheKey = (i64, Arc<str>, i64);
+type Tracks = Arc<[Arc<Track>]>;
+type CacheKey = (i64, Arc<str>, Listing);
 
-static ALBUM_TRACKS: LazyLock<Cache<CacheKey, AlbumTracks>> = LazyLock::new(|| {
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum Listing {
+	Album(i64),
+	Playlist(Uuid),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Revision {
+	modified: i64,
+	count: i32,
+}
+
+#[derive(Clone)]
+struct Snapshot {
+	revision: Option<Revision>,
+	tracks: Tracks,
+}
+
+static LISTS: LazyLock<Cache<CacheKey, Snapshot>> = LazyLock::new(|| {
 	Cache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
-		.weigher(|key: &CacheKey, tracks: &AlbumTracks| {
+		.weigher(|key: &CacheKey, page: &Snapshot| {
 			let bytes = size_of::<CacheKey>()
+				+ size_of::<Snapshot>()
 				+ key.1.len()
-				+ size_of_val(tracks.as_ref())
-				+ tracks
+				+ size_of_val(page.tracks.as_ref())
+				+ page
+					.tracks
 					.iter()
 					.map(|track| track.estimated_bytes())
 					.sum::<usize>();
@@ -29,75 +48,90 @@ static ALBUM_TRACKS: LazyLock<Cache<CacheKey, AlbumTracks>> = LazyLock::new(|| {
 });
 
 impl TidalApi {
-	pub async fn album_tracks_arc(
+	async fn ordered_tracks<F, Fut>(
 		&self,
-		album_id: i64,
-	) -> Result<Arc<[Arc<Track>]>, Arc<TidalError>> {
-		let Some(user_id) = self.user_id().filter(|&id| id > 0) else {
-			return Ok(self.fetch_album_tracks(album_id).await?.into());
+		listing: Listing,
+		revision: Option<Revision>,
+		fetch: F,
+	) -> Result<Tracks, Arc<TidalError>>
+	where
+		F: Fn() -> Fut,
+		Fut: Future<Output = Result<Vec<Arc<Track>>, TidalError>>,
+	{
+		let Some(account) = self.user_id().filter(|&id| id > 0) else {
+			return Ok(fetch().await?.into());
 		};
-		let key = (user_id, self.session.country_code_arc(), album_id);
-		if let Some(tracks) = ALBUM_TRACKS.get(&key).await {
-			self.session
-				.observe_cache_access("album_tracks", "hit", ALBUM_TRACKS.entry_count());
-			return Ok(tracks);
+		let key = (account, self.session.country_code_arc(), listing);
+		let name = match listing {
+			Listing::Album(_) => "album_tracks",
+			Listing::Playlist(_) => "playlist_tracks",
+		};
+		if let Some(page) = LISTS.get(&key).await {
+			if page.revision == revision {
+				self.session
+					.observe_cache_access(name, "hit", LISTS.entry_count());
+				return Ok(page.tracks);
+			}
+			LISTS.invalidate(&key).await;
 		}
 		self.session
-			.observe_cache_access("album_tracks", "miss", ALBUM_TRACKS.entry_count());
-		ALBUM_TRACKS
+			.observe_cache_access(name, "miss", LISTS.entry_count());
+		let page = LISTS
 			.try_get_with(key, async {
-				let tracks = self.fetch_album_tracks(album_id).await?;
-				Ok(tracks
-					.into_iter()
-					.map(|track| share_cached_arc(&TRACK_CACHE, track.id, track))
-					.collect())
+				let tracks = fetch().await?;
+				Ok(Snapshot {
+					revision,
+					tracks: tracks
+						.into_iter()
+						.map(|track| share_cached_arc(&TRACK_CACHE, track.id, track))
+						.collect(),
+				})
 			})
+			.await?;
+		if page.revision != revision {
+			return Ok(fetch().await?.into());
+		}
+		Ok(page.tracks)
+	}
+
+	pub async fn album_tracks_arc(&self, album_id: i64) -> Result<Tracks, Arc<TidalError>> {
+		self.ordered_tracks(Listing::Album(album_id), None, || {
+			self.fetch_album_tracks(album_id)
+		})
+		.await
+	}
+
+	pub async fn playlist_tracks_arc(
+		&self,
+		playlist: &Playlist,
+	) -> Result<Tracks, Arc<TidalError>> {
+		let fetch = || self.fetch_playlist_tracks(&playlist.uuid);
+		let modified = playlist
+			.last_updated
+			.as_deref()
+			.and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+			.and_then(|stamp| stamp.timestamp_nanos_opt());
+		let (Ok(id), Some(modified)) = (Uuid::try_parse(&playlist.uuid), modified) else {
+			return Ok(fetch().await?.into());
+		};
+		let revision = Revision {
+			modified,
+			count: playlist.number_of_tracks,
+		};
+		self.ordered_tracks(Listing::Playlist(id), Some(revision), fetch)
 			.await
 	}
 
-	async fn fetch_album_tracks(&self, album_id: i64) -> Result<Vec<Arc<Track>>, TidalError> {
-		let mut tracks = Vec::new();
-		let mut total = None;
-		for _ in 0..MAX_PAGES {
-			let offset = tracks.len();
-			let page = self
-				.get_album_tracks(album_id, PAGE_SIZE, offset as u32)
-				.await?;
-			let received = page.items.len();
-			if page.offset.is_some_and(|n| n != offset as i32)
-				|| received > PAGE_SIZE as usize
-				|| page.items.iter().any(|track| track.id <= 0)
-			{
-				return Err(TidalError::Unexpected("Invalid album track page".into()));
-			}
-			if let Some(count) = page.total_number_of_items {
-				let count = usize::try_from(count)
-					.map_err(|_| TidalError::Unexpected("Invalid album track total".into()))?;
-				if total.is_some_and(|n| n != count) || count > PAGE_SIZE as usize * MAX_PAGES {
-					return Err(TidalError::Unexpected("Invalid album track total".into()));
-				}
-				total = Some(count);
-			}
-			let next = offset + received;
-			if total.is_some_and(|count| next > count || (received == 0 && next < count)) {
-				return Err(TidalError::Unexpected("Incomplete album track list".into()));
-			}
-			if let Some(count) = total {
-				tracks.reserve(count - offset);
-			}
-			tracks.extend(page.items.into_iter().map(|mut track| {
-				track.shrink_for_cache();
-				Arc::new(track)
-			}));
-			let limit = page
-				.limit
-				.filter(|&n| n > 0)
-				.map_or(PAGE_SIZE, |n| n as u32);
-			if total.map_or(received < limit as usize, |n| n == next) {
-				return Ok(tracks);
-			}
+	pub(super) async fn forget_playlist_tracks(&self, playlist_id: &str) {
+		if let (Some(account), Ok(id)) = (self.user_id(), Uuid::try_parse(playlist_id)) {
+			LISTS
+				.invalidate(&(
+					account,
+					self.session.country_code_arc(),
+					Listing::Playlist(id),
+				))
+				.await;
 		}
-		Err(TidalError::Unexpected("Too many album track pages".into()))
 	}
 }
 
@@ -105,7 +139,10 @@ impl TidalApi {
 mod tests {
 	use super::super::tests::browsing_api;
 	use super::*;
+	use crate::api::openapi::{Document, Index, Link};
+	use crate::api::relations::fixtures::tracks as track_page;
 	use crate::session::test_http::{MockRequest, MockResponse, MockServer};
+	use serde_json::json;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	fn album_api(server: &MockServer, country: &str, user: i64) -> TidalApi {
@@ -123,22 +160,20 @@ mod tests {
 		let server = MockServer::start(move |req: MockRequest| {
 			observed.fetch_add(1, Ordering::SeqCst);
 			async move {
-				assert!(req.path.starts_with("/albums/971010/tracks?"));
-				assert!(req.path.contains("limit=500"));
-				if req.path.contains("offset=0") {
-					MockResponse::json(
-						200,
-						r#"{"limit":2,"offset":0,"totalNumberOfItems":3,
-						"items":[{"id":971014},{"id":971012}]}"#,
-					)
+				assert!(req.path.starts_with("/albums/971010/relationships/items?"));
+				assert!(req.path.contains("items.credits"));
+				let mut page = if req.path.contains("page%5Bcursor%5D=disc2") {
+					let mut page = track_page(971010, &[971013]);
+					page["data"][0]["meta"]["volumeNumber"] = json!(2);
+					page
 				} else {
-					assert!(req.path.contains("offset=2"));
-					MockResponse::json(
-						200,
-						r#"{"limit":2,"offset":2,"totalNumberOfItems":3,
-						"items":[{"id":971013}]}"#,
-					)
-				}
+					assert!(!req.path.contains("cursor"));
+					let mut page = track_page(971010, &[971014, 971012]);
+					page["links"] = json!({"meta":{"nextCursor":"disc2"}});
+					page
+				};
+				page["meta"] = json!({"total":3});
+				MockResponse::json(200, page.to_string())
 			}
 		})
 		.await;
@@ -149,6 +184,17 @@ mod tests {
 		assert!(Arc::ptr_eq(&a, &b));
 		assert!(Arc::ptr_eq(&a, &cached));
 		assert!(a.iter().map(|track| track.id).eq([971014, 971012, 971013]));
+		assert_eq!(
+			(a[2].track_number, a[2].volume_number, a[2].disc_number),
+			(1, 2, Some(2))
+		);
+		assert_eq!(
+			a[0].contributors
+				.as_deref()
+				.and_then(|all| all.first())
+				.map(|c| c.role.as_str()),
+			Some("Composer")
+		);
 		assert!(Arc::ptr_eq(
 			&a[0],
 			&TRACK_CACHE.get(&971014).expect("shared track")
@@ -163,17 +209,17 @@ mod tests {
 		let server = MockServer::start(move |req: MockRequest| {
 			let call = observed.fetch_add(1, Ordering::SeqCst);
 			async move {
-				if req.path.contains("offset=0") {
-					return MockResponse::json(
-						200,
-						r#"{"totalNumberOfItems":2,"items":[{"id":971021}]}"#,
-					);
+				if !req.path.contains("cursor") {
+					let mut page = track_page(971020, &[971021]);
+					page["links"] = json!({"meta":{"nextCursor":"retry"}});
+					page["meta"] = json!({"total":2});
+					return MockResponse::json(200, page.to_string());
 				}
-				assert!(req.path.contains("offset=1"));
+				assert!(req.path.contains("page%5Bcursor%5D=retry"));
 				match call {
-					1 => MockResponse::json(200, r#"{"items":[]}"#),
+					1 => MockResponse::json(200, r#"{"data":[]}"#),
 					3 => MockResponse::json(404, "{}"),
-					_ => MockResponse::json(200, r#"{"items":[{"id":971022}]}"#),
+					_ => MockResponse::json(200, track_page(971020, &[971022]).to_string()),
 				}
 			}
 		})
@@ -197,8 +243,8 @@ mod tests {
 			async move {
 				let body = match call {
 					0 => "{}",
-					1 => r#"{"items":[{}]}"#,
-					_ => r#"{"items":[],"totalNumberOfItems":0}"#,
+					1 => r#"{"data":[{}]}"#,
+					_ => r#"{"data":[],"meta":{"total":0}}"#,
 				};
 				MockResponse::json(200, body)
 			}
@@ -229,11 +275,14 @@ mod tests {
 		let server = MockServer::start(move |req: MockRequest| {
 			let call = observed.fetch_add(1, Ordering::SeqCst);
 			async move {
-				if req.path.contains("offset=0") {
-					return MockResponse::json(200, r#"{"limit":1,"items":[{"id":971051}]}"#);
+				if !req.path.contains("cursor") {
+					let mut page = track_page(971050, &[971051]);
+					page["links"] =
+						json!({"next":"/albums/971050/relationships/items?page[cursor]=tail"});
+					return MockResponse::json(200, page.to_string());
 				}
-				assert!(req.path.contains("offset=1"));
-				let body = if call == 1 { "{}" } else { r#"{"items":[]}"# };
+				assert!(req.path.contains("page%5Bcursor%5D=tail"));
+				let body = if call == 1 { "{}" } else { r#"{"data":[]}"# };
 				MockResponse::json(200, body)
 			}
 		})
@@ -254,7 +303,7 @@ mod tests {
 		let observed = Arc::clone(&calls);
 		let server = MockServer::start(move |_: MockRequest| {
 			observed.fetch_add(1, Ordering::SeqCst);
-			async move { MockResponse::json(200, r#"{"items":[{"id":971061}]}"#) }
+			async move { MockResponse::json(200, track_page(971060, &[971061]).to_string()) }
 		})
 		.await;
 		for _ in 0..2 {
@@ -268,20 +317,24 @@ mod tests {
 
 	#[tokio::test]
 	async fn album_shares_only_tracks_with_identical_metadata() {
-		let server = MockServer::start(move |_: MockRequest| async move {
-			MockResponse::json(
-				200,
-				r#"{"items":[{"id":971071},{"id":971072,"album":{"id":971070}},
-				{"id":971073,"mediaMetadata":{"tags":["HIRES_LOSSLESS"]}}]}"#,
-			)
+		let page = track_page(971070, &[971071, 971072, 971073]);
+		let body = page.to_string();
+		let server = MockServer::start(move |_: MockRequest| {
+			let body = body.clone();
+			async move { MockResponse::json(200, body) }
 		})
 		.await;
-		let loose = [971071, 971072, 971073].map(|id| {
-			Track {
-				id,
-				..Track::default()
+		let document: Document<Vec<Link>> = serde_json::from_value(page).expect("album fixture");
+		let index = Index::new(&document.included);
+		let loose = ["971071", "971072", "971073"].map(|id| {
+			let mut track = index.track(id).expect("track");
+			if id == "971072" {
+				track.album.id = 0;
 			}
-			.into_cached_arc()
+			if id == "971073" {
+				track.media_metadata = None;
+			}
+			track.into_cached_arc()
 		});
 		let api = album_api(&server, "TRACKS_MATCH", 1);
 		let tracks = api.album_tracks_arc(971070).await.expect("album");
@@ -303,10 +356,9 @@ mod tests {
 		let server = MockServer::start(move |_: MockRequest| {
 			let call = observed.fetch_add(1, Ordering::SeqCst);
 			async move {
-				MockResponse::json(
-					200,
-					format!(r#"{{"items":[{{"id":971031,"title":"{call}"}}]}}"#),
-				)
+				let mut page = track_page(971030, &[971031]);
+				page["included"][0]["attributes"]["title"] = json!(call.to_string());
+				MockResponse::json(200, page.to_string())
 			}
 		})
 		.await;

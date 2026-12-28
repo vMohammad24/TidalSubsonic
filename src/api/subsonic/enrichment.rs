@@ -15,6 +15,10 @@ pub(super) use read_ahead::remember_albums;
 use std::collections::HashMap;
 use visit::Visit;
 
+pub(super) fn tidal_api(session: std::sync::Arc<crate::tidal::session::Session>) -> TidalApi {
+	TidalApi::with_track_metadata(session, true, Some(catalog::remember_track))
+}
+
 pub(super) fn prime_album_list(
 	ctx: &SubsonicContext,
 	ids: &[i64],

@@ -3,7 +3,7 @@ mod batch;
 use super::{Fields, Ids, ItemKind, KINDS, Key};
 use crate::tidal::api::{
 	TidalApi, cache_ttl,
-	catalog::{BATCH_SIZE, Kind},
+	catalog::{BATCH_SIZE, Kind, Metadata},
 };
 use futures_util::{StreamExt, stream};
 use moka::sync::Cache;
@@ -28,6 +28,18 @@ struct Scope {
 }
 
 type CatalogCache = Cache<(Scope, i64), Fields>;
+
+pub(super) fn remember_track(api: &TidalApi, id: i64, read: &dyn Fn() -> Option<Metadata>) {
+	let Some(account) = api.user_id() else { return };
+	let scope = Scope {
+		account,
+		country: api.catalog_country(),
+		kind: ItemKind::Song,
+	};
+	CATALOG.optionally_get_with((scope, id), || {
+		read().map(|metadata| Fields::new(ItemKind::Song, metadata))
+	});
+}
 
 static CATALOG: LazyLock<CatalogCache> = LazyLock::new(|| {
 	Cache::builder()
@@ -178,18 +190,9 @@ pub(super) async fn prime_album(api: &TidalApi, album_id: i64) {
 		kind: ItemKind::Album,
 	};
 	let key = (scope.clone(), album_id);
-	let album = match CATALOG.get(&key) {
-		Some(album) => album,
-		None if ABSENT.contains_key(&key) => return,
-		None => {
-			request(api, &scope, &[album_id]).await;
-			let Some(album) = CATALOG.get(&key) else {
-				return;
-			};
-			album
-		}
-	};
-	prime_songs(api, album.track_ids().iter().copied()).await;
+	if !CATALOG.contains_key(&key) && !ABSENT.contains_key(&key) {
+		request(api, &scope, &[album_id]).await;
+	}
 }
 
 pub(super) async fn prime_songs(api: &TidalApi, ids: impl Iterator<Item = i64>) {
@@ -296,6 +299,25 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids, album_list: bool) -> HashMap
 mod tests {
 	use super::*;
 	use crate::tidal::session::{Session, SessionOptions};
+
+	#[tokio::test]
+	async fn embedded_track_fields_fill_only_the_requesting_account_once() {
+		let mut session = Session::new(SessionOptions::default(), None);
+		session.user_id = Some(973121);
+		let api = TidalApi::new(Arc::new(session), false);
+		let mut scope = Scope {
+			account: 973121,
+			country: api.catalog_country(),
+			kind: ItemKind::Song,
+		};
+		remember_track(&api, 42, &|| None);
+		assert!(!CATALOG.contains_key(&(scope.clone(), 42)));
+		remember_track(&api, 42, &|| Some(Metadata::default()));
+		remember_track(&api, 42, &|| panic!("duplicate conversion"));
+		assert!(CATALOG.contains_key(&(scope.clone(), 42)));
+		scope.account += 1;
+		assert!(!CATALOG.contains_key(&(scope, 42)));
+	}
 
 	#[tokio::test]
 	async fn oversized_lists_skip_priming_and_pick_up_concurrent_fills_beyond_the_cap() {

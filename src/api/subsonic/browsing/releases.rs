@@ -169,15 +169,14 @@ async fn resolve(
 		&row.album
 	};
 	let query = format!("{title} {}", row.artist);
-	let search = api.search_shared(&query, 1, 0).await.ok()?;
 	if !row.album.is_empty() {
-		return search.albums.as_ref()?.items.first().map(Arc::clone);
+		return api.search_first_album(&query).await.ok()?;
 	}
-	let track = search.tracks.as_ref()?.items.first()?;
-	if !ctx.visibility.allows_track(track)
+	let track = api.search_first_track(&query).await.ok()??;
+	if !ctx.visibility.allows_track(&track)
 		|| track.album.id <= 0
 		|| Name(&track.title) != Name(title)
-		|| !matches_song(row, track)
+		|| !matches_song(row, &track)
 	{
 		return None;
 	}

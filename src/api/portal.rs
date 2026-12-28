@@ -481,7 +481,10 @@ async fn dashboard(
 		if search_query.is_empty() {
 			None
 		} else {
-			Some(api.search_shared(search_query, 12, 0).await)
+			Some(
+				api.search_music(search_query, 12, 0, true, true, true)
+					.await,
+			)
 		}
 	};
 	let db_fut = async {

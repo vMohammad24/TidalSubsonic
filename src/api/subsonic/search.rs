@@ -18,7 +18,7 @@ use crate::util::http_client::QsQuery;
 use actix_web::Responder;
 use serde::Deserialize;
 
-const MIN_SEARCH_PAGE_SIZE: usize = 50;
+const MIN_SEARCH_PAGE_SIZE: usize = 20;
 const MAX_SEARCH_PAGE_SIZE: usize = 500;
 const MAX_SEARCH_PAGES: usize = 5;
 
@@ -237,7 +237,17 @@ async fn fetch_visible_search_results(
 		visibility,
 		targets,
 		MAX_SEARCH_PAGES,
-		|limit, offset| async move { api.search_shared(query, limit, offset).await },
+		|limit, offset| async move {
+			api.search_music(
+				query,
+				limit,
+				offset,
+				targets.songs != 0,
+				targets.albums != 0,
+				targets.artists != 0,
+			)
+			.await
+		},
 	)
 	.await
 }

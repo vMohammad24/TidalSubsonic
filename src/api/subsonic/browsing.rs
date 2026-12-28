@@ -258,7 +258,7 @@ pub async fn get_top_songs(
 		};
 		Some(id)
 	} else if let Some(name) = name.filter(|_| count > 0) {
-		let results = match api.search_shared(name, 1, 0).await {
+		let results = match api.search_music(name, 1, 0, false, false, true).await {
 			Ok(results) => results,
 			Err(error) => {
 				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));

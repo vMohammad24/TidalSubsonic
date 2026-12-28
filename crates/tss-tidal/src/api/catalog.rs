@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 pub const BATCH_SIZE: usize = 20;
 
+pub type TrackMetadataSink = fn(&TidalApi, i64, &dyn Fn() -> Option<Metadata>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
 	Track,
@@ -253,7 +255,7 @@ impl Document {
 	}
 }
 
-fn catalog_filter(ids: &[i64]) -> Result<StackStr<{ BATCH_SIZE * 20 }>, TidalError> {
+pub(super) fn catalog_filter(ids: &[i64]) -> Result<StackStr<{ BATCH_SIZE * 20 }>, TidalError> {
 	if ids.len() > BATCH_SIZE || ids.iter().any(|id| *id <= 0) {
 		return Err(TidalError::Unexpected("Invalid catalog ID batch".into()));
 	}

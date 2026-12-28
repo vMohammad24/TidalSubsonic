@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use actix_web::web;
@@ -13,8 +13,7 @@ use uuid::Uuid;
 
 use crate::api::subsonic::interaction::ordered_songs;
 use crate::api::subsonic::mapping::{
-	map_local_playlist_into_subsonic, map_tidal_playlist_into_subsonic, map_tidal_tracks_batch,
-	map_tidal_tracks_ref_batch,
+	map_local_playlist_into_subsonic, map_tidal_playlist_into_subsonic, map_tidal_tracks_ref_batch,
 };
 use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{
@@ -27,8 +26,6 @@ use crate::tidal::error::TidalError;
 use crate::tidal::models::entities::{MixPlaylistInfo, Playlist as TidalPlaylist};
 use crate::util::http_client::QsQuery;
 
-const PLAYLIST_TRACKS_PAGE_SIZE: u32 = 500;
-const MAX_PLAYLIST_TRACK_PAGES: usize = 20;
 const EPOCH_CREATED_UTC: &str = "1970-01-01T00:00:00Z";
 
 static TRACK_LENGTHS: LazyLock<Cache<i64, i64>> = LazyLock::new(|| {
@@ -50,72 +47,6 @@ fn validate_optional_playlist_name(raw: Option<&str>) -> Result<Option<&str>, &'
 		}
 		None => Ok(None),
 	}
-}
-
-async fn fetch_all_playlist_tracks(
-	api: &crate::tidal::api::TidalApi,
-	playlist_id: &str,
-) -> Result<Vec<crate::tidal::models::entities::Track>, TidalError> {
-	fetch_all_playlist_tracks_with(
-		PLAYLIST_TRACKS_PAGE_SIZE,
-		MAX_PLAYLIST_TRACK_PAGES,
-		|limit, offset| async move { api.get_playlist_tracks(playlist_id, limit, offset).await },
-	)
-	.await
-}
-
-async fn fetch_all_playlist_tracks_with<F, Fut>(
-	page_size: u32,
-	max_pages: usize,
-	mut fetch_page: F,
-) -> Result<Vec<crate::tidal::models::entities::Track>, TidalError>
-where
-	F: FnMut(u32, u32) -> Fut,
-	Fut: std::future::Future<
-			Output = Result<
-				crate::tidal::models::SearchResultItems<crate::tidal::models::entities::Track>,
-				TidalError,
-			>,
-		>,
-{
-	let mut all_tracks = Vec::new();
-	let mut offset = 0u32;
-
-	for _ in 0..max_pages {
-		let page = fetch_page(page_size, offset).await?;
-		let received = page.items.len();
-		let total = page
-			.total_number_of_items
-			.and_then(|n| usize::try_from(n).ok());
-
-		if all_tracks.is_empty() {
-			all_tracks = page.items;
-		} else {
-			all_tracks.extend(page.items);
-		}
-
-		if received == 0 {
-			break;
-		}
-		if let Some(total) = total {
-			if all_tracks.len() >= total {
-				break;
-			}
-			let max_expected = total.min((page_size as usize).saturating_mul(max_pages));
-			if max_expected > all_tracks.capacity() {
-				all_tracks.reserve(max_expected - all_tracks.len());
-			}
-		} else if received < page_size as usize {
-			break;
-		}
-
-		let Some(next_offset) = offset.checked_add(received as u32) else {
-			break;
-		};
-		offset = next_offset;
-	}
-
-	Ok(all_tracks)
 }
 
 fn deserialize_u32_list<'de, D>(deserializer: D) -> Result<Option<Vec<u32>>, D::Error>
@@ -193,11 +124,6 @@ where
 	}
 
 	deserializer.deserialize_any(U32ListVisitor)
-}
-
-fn sort_dedup_indices_desc_in_place(indices: &mut Vec<u32>) {
-	indices.sort_unstable_by(|a, b| b.cmp(a));
-	indices.dedup();
 }
 
 fn map_tidal_playlist_error(err: &TidalError) -> SubsonicResponseWrapper {
@@ -343,42 +269,17 @@ pub async fn create_playlist(
 		}
 
 		let replace_tracks = query.song_ids.is_some() || (updated_name.is_none() && desc.is_none());
-		if replace_tracks {
-			let existing_tracks = match fetch_all_playlist_tracks(api, playlist_id).await {
-				Ok(tracks) => tracks,
-				Err(e) => {
-					tracing::error!(
-						playlist_id = %playlist_id,
-						error = %e,
-						"Failed to load Tidal playlist tracks for replacement"
-					);
-					return SubsonicResponder(map_tidal_playlist_error(&e));
-				}
-			};
-
-			for index in (0..existing_tracks.len() as u32).rev() {
-				if let Err(e) = api.remove_tracks_from_playlist(playlist_id, index).await {
-					tracing::error!(
-						playlist_id = %playlist_id,
-						index,
-						error = %e,
-						"Failed to remove existing Tidal playlist track during replacement"
-					);
-					return SubsonicResponder(map_tidal_playlist_error(&e));
-				}
-			}
-
-			if let Some(ids) = query.song_ids.as_deref()
-				&& !ids.is_empty()
-				&& let Err(e) = api.add_tracks_to_playlist(playlist_id, ids).await
-			{
-				tracing::error!(
-					playlist_id = %playlist_id,
-					error = %e,
-					"Failed to add tracks to Tidal playlist during replacement"
-				);
-				return SubsonicResponder(map_tidal_playlist_error(&e));
-			}
+		if replace_tracks
+			&& let Err(e) = api
+				.replace_playlist_tracks(playlist_id, query.song_ids.as_deref().unwrap_or_default())
+				.await
+		{
+			tracing::error!(
+				playlist_id = %playlist_id,
+				error = %e,
+				"Failed to replace Tidal playlist tracks"
+			);
+			return SubsonicResponder(map_tidal_playlist_error(&e));
 		}
 
 		let updated_playlist = api
@@ -551,7 +452,7 @@ pub async fn update_playlist(
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 	db: web::Data<DbManager>,
 ) -> SubsonicResponder {
-	let mut query = query.into_inner();
+	let query = query.into_inner();
 	let api = &subsonic_ctx.tidal_api;
 	let desc = query.description.as_deref().or(query.comment.as_deref());
 	let updated_name = match validate_optional_playlist_name(query.name.as_deref()) {
@@ -678,21 +579,24 @@ pub async fn update_playlist(
 			return SubsonicResponder(map_tidal_playlist_error(&e));
 		}
 
-		if let Some(ref mut indices) = query.song_index_to_remove {
-			sort_dedup_indices_desc_in_place(indices);
-			for &index in indices.iter() {
-				if let Err(e) = api
-					.remove_tracks_from_playlist(&query.playlist_id, index)
+		if let Some(indices) = query.song_index_to_remove.as_deref() {
+			let visibility = &subsonic_ctx.visibility;
+			let result = if visibility.is_empty() {
+				api.remove_playlist_tracks(&query.playlist_id, indices)
 					.await
-				{
-					tracing::error!(
-						playlist_id = %query.playlist_id,
-						index,
-						error = %e,
-						"Failed to remove track from Tidal playlist"
-					);
-					return SubsonicResponder(map_tidal_playlist_error(&e));
-				}
+			} else {
+				api.remove_visible_playlist_tracks(&query.playlist_id, indices, |track| {
+					visibility.allows_track(track)
+				})
+				.await
+			};
+			if let Err(e) = result {
+				tracing::error!(
+					playlist_id = %query.playlist_id,
+					error = %e,
+					"Failed to remove tracks from Tidal playlist"
+				);
+				return SubsonicResponder(map_tidal_playlist_error(&e));
 			}
 		}
 
@@ -912,18 +816,18 @@ async fn tidal_playlist(
 	ctx: &SubsonicContext,
 ) -> SubsonicResponseWrapper {
 	let api = &ctx.tidal_api;
-	let playlist = map_tidal_playlist_into_subsonic(playlist, &ctx.user, api.user_id());
 	if matches!(submitted, Some([])) {
+		let playlist = map_tidal_playlist_into_subsonic(playlist, &ctx.user, api.user_id());
 		return with_entries(playlist, Vec::new(), ctx).await;
 	}
-	let songs = match fetch_all_playlist_tracks(api, &playlist.id).await {
-		Ok(tracks) => map_tidal_tracks_batch(
+	let songs = match api.playlist_tracks_arc(&playlist).await {
+		Ok(tracks) => map_tidal_tracks_ref_batch(
 			tracks
-				.into_iter()
+				.iter()
+				.map(Arc::as_ref)
 				.filter(|track| ctx.visibility.allows_track(track)),
 			ctx,
 			None,
-			true,
 		),
 		Err(error) => {
 			let Some(ids) = submitted else {
@@ -936,6 +840,7 @@ async fn tidal_playlist(
 			map_tidal_tracks_ref_batch(cached, ctx, None)
 		}
 	};
+	let playlist = map_tidal_playlist_into_subsonic(playlist, &ctx.user, api.user_id());
 	with_entries(playlist, songs, ctx).await
 }
 
@@ -1018,17 +923,6 @@ mod tests {
 	}
 
 	#[test]
-	fn sort_dedup_indices_desc_prevents_shift_bugs() {
-		let mut vals = vec![0, 3, 1, 3, 0];
-		sort_dedup_indices_desc_in_place(&mut vals);
-		assert_eq!(vals, vec![3, 1, 0]);
-
-		let mut empty = Vec::new();
-		sort_dedup_indices_desc_in_place(&mut empty);
-		assert!(empty.is_empty());
-	}
-
-	#[test]
 	fn create_playlist_query_allows_optional_name_when_playlist_id_is_set() {
 		let update: CreatePlaylistQuery = serde_qs::from_str("playlistId=pl-1&songId=10&songId=20")
 			.expect("parse createPlaylist update");
@@ -1068,41 +962,5 @@ mod tests {
 		);
 		assert!(validate_optional_playlist_name(Some("")).is_err());
 		assert!(validate_optional_playlist_name(Some("   ")).is_err());
-	}
-
-	#[tokio::test]
-	async fn fetch_all_playlist_tracks_paginates_across_pages() {
-		use crate::tidal::models::SearchResultItems;
-		use crate::tidal::models::entities::Track;
-
-		let offsets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let offsets_clone = offsets.clone();
-
-		let tracks = fetch_all_playlist_tracks_with(500, 10, move |_limit, offset| {
-			let offsets = offsets_clone.clone();
-			async move {
-				offsets.lock().unwrap().push(offset);
-				let total = 240usize;
-				let start = offset as usize;
-				let end = (start + 100).min(total);
-				let items = (start..end)
-					.map(|i| Track {
-						id: i as i64 + 1,
-						..Default::default()
-					})
-					.collect();
-				Ok(SearchResultItems {
-					items,
-					limit: Some(100),
-					offset: Some(offset as i32),
-					total_number_of_items: Some(total as i32),
-				})
-			}
-		})
-		.await
-		.expect("pagination should succeed");
-
-		assert_eq!(tracks.len(), 240);
-		assert_eq!(*offsets.lock().unwrap(), vec![0, 100, 200]);
 	}
 }

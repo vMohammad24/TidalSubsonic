@@ -1,25 +1,10 @@
-use super::{
-	Album, SearchResultItems, SubsonicContext, TidalAlbum, TidalArtist, TidalError, mapping,
-};
+use super::{Album, SubsonicContext, TidalAlbum, TidalArtist, TidalError, mapping};
 use crate::tidal::api::{ARTIST_ALBUM_COUNT_CACHE, cache_ttl};
 use moka::future::Cache;
-use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
-fn merge_artist_discography(
-	artist_id: i64,
-	albums_res: Releases,
-	singles_res: Releases,
-) -> Vec<TidalAlbum> {
-	let albums = albums_res.unwrap_or_else(|error| {
-		tracing::warn!(artist_id, %error, "Failed to fetch artist albums");
-		Vec::new()
-	});
-	let singles = singles_res.unwrap_or_else(|error| {
-		tracing::warn!(artist_id, %error, "Failed to fetch artist singles");
-		Vec::new()
-	});
-	let mut releases = mapping::dedupe_albums(albums.into_iter().chain(singles));
+fn ordered_releases(albums: Vec<TidalAlbum>) -> Vec<TidalAlbum> {
+	let mut releases = mapping::dedupe_albums(albums);
 	releases.sort_unstable_by(|a, b| {
 		b.release_date
 			.cmp(&a.release_date)
@@ -39,8 +24,6 @@ struct DiscographyKey {
 	artist: i64,
 }
 
-struct PartialDiscography(Discography);
-
 static DISCOGRAPHIES: LazyLock<Cache<DiscographyKey, Discography>> = LazyLock::new(|| {
 	Cache::builder()
 		.max_capacity(16 * 1024 * 1024)
@@ -58,101 +41,32 @@ static DISCOGRAPHIES: LazyLock<Cache<DiscographyKey, Discography>> = LazyLock::n
 		.build()
 });
 
-async fn fetch_release_pages<F, Fut>(mut fetch: F) -> Releases
-where
-	F: FnMut(u32, u32) -> Fut,
-	Fut: Future<Output = Result<SearchResultItems<TidalAlbum>, TidalError>>,
-{
-	const LIMIT: u32 = 500;
-	const MAX_PAGES: usize = 512;
-	let mut releases = Vec::<TidalAlbum>::new();
-	let mut seen = None;
-	let mut total = None;
-	for _ in 0..MAX_PAGES {
-		let offset = releases.len();
-		let page = fetch(LIMIT, offset as u32).await?;
-		let received = page.items.len();
-		if page.offset.is_some_and(|start| start != offset as i32)
-			|| received > LIMIT as usize
-			|| page.items.iter().any(|album| album.id <= 0)
-		{
-			return Err(TidalError::Unexpected("Invalid artist release page".into()));
-		}
-		if let Some(declared) = page.total_number_of_items {
-			let count = usize::try_from(declared)
-				.map_err(|_| TidalError::Unexpected("Invalid artist release count".into()))?;
-			if total.is_some_and(|n| n != count) || count > LIMIT as usize * MAX_PAGES {
-				return Err(TidalError::Unexpected(
-					"Invalid artist release count".into(),
-				));
-			}
-			total = Some(count);
-		}
-		let next = offset + received;
-		if total.is_some_and(|count| next > count || (received == 0 && next < count)) {
-			return Err(TidalError::Unexpected(
-				"Incomplete artist release list".into(),
-			));
-		}
-		if offset == 0 {
-			releases = page.items;
-			if let Some(count) = total {
-				releases.reserve(count.min(10_000).saturating_sub(received));
-			}
-		} else {
-			let ids = seen.get_or_insert_with(|| {
-				releases
-					.iter()
-					.map(|album| album.id)
-					.collect::<HashSet<_>>()
-			});
-			if page.items.iter().any(|album| !ids.insert(album.id)) {
-				return Err(TidalError::Unexpected(
-					"Overlapping artist release pages".into(),
-				));
-			}
-			releases.extend(page.items);
-		}
-		let limit = page.limit.filter(|&n| n > 0).map_or(LIMIT, |n| n as u32);
-		if total.map_or(received < limit as usize, |n| next == n) {
-			return Ok(releases);
-		}
-	}
-	Err(TidalError::Unexpected(
-		"Too many artist release pages".into(),
-	))
-}
-
 async fn cached_discography(
 	key: DiscographyKey,
-	load: impl Future<Output = (Releases, Releases)>,
+	load: impl Future<Output = Releases>,
 ) -> Discography {
 	let artist_id = key.artist;
-	if key.account <= 0 || artist_id <= 0 {
-		let (albums, singles) = load.await;
-		return merge_artist_discography(artist_id, albums, singles)
+	let cacheable = key.account > 0 && artist_id > 0;
+	let fetch = async {
+		let albums = ordered_releases(load.await?);
+		if !cacheable {
+			return Ok::<Discography, TidalError>(albums.into_iter().map(Arc::new).collect());
+		}
+		ARTIST_ALBUM_COUNT_CACHE.insert(artist_id, albums.len() as i32);
+		Ok(albums
 			.into_iter()
-			.map(Arc::new)
-			.collect();
-	}
-	DISCOGRAPHIES
-		.try_get_with(key, async {
-			let (albums, singles) = load.await;
-			let complete = albums.is_ok() && singles.is_ok();
-			let releases = merge_artist_discography(artist_id, albums, singles);
-			if !complete {
-				return Err(PartialDiscography(
-					releases.into_iter().map(Arc::new).collect(),
-				));
-			}
-			ARTIST_ALBUM_COUNT_CACHE.insert(artist_id, releases.len() as i32);
-			Ok(releases
-				.into_iter()
-				.map(TidalAlbum::into_cached_arc)
-				.collect())
-		})
-		.await
-		.unwrap_or_else(|partial| Arc::clone(&partial.0))
+			.map(TidalAlbum::into_cached_arc)
+			.collect())
+	};
+	let result = if cacheable {
+		DISCOGRAPHIES.try_get_with(key, fetch).await
+	} else {
+		fetch.await.map_err(Arc::new)
+	};
+	result.unwrap_or_else(|error| {
+		tracing::warn!(artist_id, %error, "Failed to fetch artist releases");
+		Arc::default()
+	})
 }
 
 pub(super) async fn releases(ctx: &SubsonicContext, artist: i64) -> Discography {
@@ -162,13 +76,7 @@ pub(super) async fn releases(ctx: &SubsonicContext, artist: i64) -> Discography 
 		country: api.catalog_country(),
 		artist,
 	};
-	cached_discography(key, async {
-		tokio::join!(
-			fetch_release_pages(|limit, offset| api.get_artist_albums(artist, limit, offset)),
-			fetch_release_pages(|limit, offset| api.get_artist_singles(artist, limit, offset)),
-		)
-	})
-	.await
+	cached_discography(key, api.get_all_artist_releases(artist)).await
 }
 
 pub(super) fn map_releases(
@@ -211,7 +119,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn discography_coalesces_both_feeds_and_shares_ordered_albums() {
+	async fn discography_coalesces_listings_and_shares_ordered_albums() {
 		let calls = std::cell::Cell::new(0);
 		let load = || async {
 			calls.set(calls.get() + 1);
@@ -221,10 +129,12 @@ mod tests {
 			lp.audio_quality = Some("HIGH".into());
 			let mut hifi = release(981004, "New", "2025-01-01");
 			hifi.audio_quality = Some("LOSSLESS".into());
-			(
-				Ok(vec![older, lp]),
-				Ok(vec![hifi, release(981005, "Extra", "2025-01-01")]),
-			)
+			Ok(vec![
+				older,
+				lp,
+				hifi,
+				release(981005, "Extra", "2025-01-01"),
+			])
 		};
 		let get = || cached_discography(scope(1, "US", 981001), load());
 		let (first, concurrent) = tokio::join!(get(), get());
@@ -247,21 +157,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn discography_retries_incomplete_feeds_and_skips_anonymous_sessions() {
-		let partial = cached_discography(scope(1, "US", 981010), async {
-			(
-				Ok(vec![release(981011, "Partial", "2020")]),
-				Err(TidalError::RateLimit),
-			)
-		})
-		.await;
-		assert_eq!(partial.len(), 1);
-		assert!(!ALBUM_CACHE.contains_key(&981011));
-		assert!(!ARTIST_ALBUM_COUNT_CACHE.contains_key(&981010));
-		let failed = cached_discography(scope(1, "US", 981010), async {
-			(Err(TidalError::RateLimit), Err(TidalError::RateLimit))
-		})
-		.await;
+		let failed =
+			cached_discography(scope(1, "US", 981010), async { Err(TidalError::RateLimit) }).await;
 		assert!(failed.is_empty());
+		assert!(!ARTIST_ALBUM_COUNT_CACHE.contains_key(&981010));
 		for (account, country, artist, title) in [
 			(1, "US", 981010, "Recovered"),
 			(1, "GB", 981010, "UK"),
@@ -272,58 +171,12 @@ mod tests {
 		] {
 			let id = if account > 0 { 981013 } else { 981014 };
 			let result = cached_discography(scope(account, country, artist), async {
-				(Ok(vec![release(id, title, "2025")]), Ok(vec![]))
+				Ok(vec![release(id, title, "2025")])
 			})
 			.await;
 			assert_eq!(result[0].title, title);
 		}
 		assert!(!ALBUM_CACHE.contains_key(&981014));
-	}
-
-	#[tokio::test]
-	async fn discography_rejects_missing_or_inconsistent_pages() {
-		for (second, missing) in [
-			(Some(4), false),
-			(Some(1), false),
-			(Some(2), true),
-			(None, true),
-		] {
-			let result = fetch_release_pages(|_, offset| async move {
-				Ok(SearchResultItems {
-					offset: Some(offset as i32),
-					limit: Some(1),
-					total_number_of_items: if offset == 0 { Some(2) } else { second },
-					items: if offset > 0 && missing {
-						vec![]
-					} else {
-						vec![release(1 + offset as i64, "LP", "2025")]
-					},
-				})
-			})
-			.await;
-			assert!(result.is_err(), "{second:?} missing={missing}");
-		}
-		let repeated = fetch_release_pages(|_, _| async {
-			Ok(SearchResultItems {
-				items: vec![release(1, "Repeated", "2018")],
-				total_number_of_items: Some(2),
-				limit: Some(1),
-				offset: None,
-			})
-		})
-		.await;
-		assert!(repeated.is_err());
-		let releases = fetch_release_pages(|_, offset| async move {
-			Ok(SearchResultItems {
-				offset: Some(offset as i32),
-				limit: Some(1),
-				total_number_of_items: (offset == 0).then_some(2),
-				items: vec![release(1 + offset as i64, "Example", "2021")],
-			})
-		})
-		.await
-		.expect("complete listing");
-		assert_eq!(releases.len(), 2);
 	}
 
 	#[test]
@@ -365,35 +218,5 @@ mod tests {
 		let full = map(VisibilityPolicy::default());
 		assert_eq!(full.len(), 2);
 		assert_eq!(full[0].id, "981051");
-	}
-
-	#[test]
-	fn test_merge_artist_discography_keeps_successful_side() {
-		let album = TidalAlbum {
-			id: 10,
-			title: "LP".to_string(),
-			..Default::default()
-		};
-		let single = TidalAlbum {
-			id: 20,
-			title: "Single".to_string(),
-			..Default::default()
-		};
-
-		let only_albums = merge_artist_discography(
-			1,
-			Ok(vec![album]),
-			Err(TidalError::Unexpected("singles unavailable".to_string())),
-		);
-		assert_eq!(only_albums.len(), 1);
-		assert_eq!(only_albums[0].id, 10);
-
-		let only_singles = merge_artist_discography(
-			1,
-			Err(TidalError::Unexpected("albums unavailable".to_string())),
-			Ok(vec![single]),
-		);
-		assert_eq!(only_singles.len(), 1);
-		assert_eq!(only_singles[0].id, 20);
 	}
 }

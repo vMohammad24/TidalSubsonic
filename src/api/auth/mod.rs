@@ -300,20 +300,17 @@ async fn check_auth_status(
 					);
 				}
 
-				let profile_res = temp_session
-					.request::<crate::tidal::models::UserProfile>(
-						reqwest::Method::GET,
-						&format!("/users/{}", user_id),
-						None,
-						None,
-						crate::tidal::session::ApiVersion::V1,
-					)
-					.await;
-
-				let display_name_owned = match profile_res {
-					Ok(profile) => profile.username.or(profile.email).or(profile.first_name),
-					Err(_) => None,
-				};
+				let display_name_owned =
+					temp_session
+						.current_user_profile()
+						.await
+						.ok()
+						.and_then(|profile| {
+							[profile.username, profile.email, profile.first_name]
+								.into_iter()
+								.flatten()
+								.find(|name| !name.trim().is_empty())
+						});
 				let display_name = display_name_owned.as_deref().unwrap_or(&user_id_str);
 
 				if let Err(e) = manager.db.delete_expired_web_sessions().await {

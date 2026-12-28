@@ -11,7 +11,7 @@ use crate::api::subsonic::middleware::SubsonicContext;
 use crate::api::subsonic::models::{Starred, SubsonicResponseWrapper};
 use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::DbManager;
-use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, TRACK_CACHE, collect_pages};
+use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, TRACK_CACHE, catalog::Kind};
 use crate::tidal::error::TidalError;
 use crate::tidal::models::FavoriteItem;
 use crate::util::http_client::QsQuery;
@@ -175,11 +175,11 @@ pub async fn get_starred(
 		return SubsonicResponder(resp);
 	}
 
-	if let Some(user_id) = api.user_id() {
+	if api.user_id().is_some() {
 		let (tracks, albums, artists) = tokio::join!(
-			collect_pages(|limit, offset| api.get_favorite_tracks(user_id, limit, offset)),
-			collect_pages(|limit, offset| api.get_favorite_albums(user_id, limit, offset)),
-			collect_pages(|limit, offset| api.get_favorite_artists(user_id, limit, offset)),
+			api.get_all_favorite_tracks(),
+			api.get_all_favorite_albums(),
+			api.get_all_favorite_artists(),
 		);
 
 		let tracks = visible_favorites(tracks, "tracks", |t| {
@@ -310,6 +310,34 @@ fn parse_star_ids_owned(raw: Option<Vec<String>>) -> Vec<(String, i64)> {
 	out
 }
 
+async fn change_remote_favorites(
+	ctx: &SubsonicContext,
+	tracks: &[(String, i64)],
+	albums: &[(String, i64)],
+	artists: &[(String, i64)],
+	add: bool,
+) {
+	for (kind, ids) in [
+		(Kind::Track, tracks),
+		(Kind::Album, albums),
+		(Kind::Artist, artists),
+	] {
+		if ids.is_empty() {
+			continue;
+		}
+		if let Err(error) = ctx
+			.tidal_api
+			.change_favorites(kind, ids.iter().map(|&(_, id)| id), add)
+			.await
+		{
+			tracing::warn!(
+				user = %ctx.user, ?kind, add, count = ids.len(), %error,
+				"Failed to update Tidal favorites"
+			);
+		}
+	}
+}
+
 pub async fn star(
 	query: QsQuery<StarQuery>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
@@ -378,40 +406,7 @@ pub async fn star(
 			&now,
 		);
 	} else {
-		let api = &subsonic_ctx.tidal_api;
-
-		for &(_, id) in &track_ids {
-			if let Err(error) = api.add_favorite_track(id).await {
-				tracing::warn!(
-					user = %subsonic_ctx.user,
-					track_id = id,
-					error = %error,
-					"Failed to add Tidal favorite track"
-				);
-			}
-		}
-
-		for &(_, album_id) in &album_ids {
-			if let Err(error) = api.add_favorite_album(album_id).await {
-				tracing::warn!(
-					user = %subsonic_ctx.user,
-					album_id,
-					error = %error,
-					"Failed to add Tidal favorite album"
-				);
-			}
-		}
-
-		for &(_, artist_id) in &artist_ids {
-			if let Err(error) = api.add_favorite_artist(artist_id).await {
-				tracing::warn!(
-					user = %subsonic_ctx.user,
-					artist_id,
-					error = %error,
-					"Failed to add Tidal favorite artist"
-				);
-			}
-		}
+		change_remote_favorites(&subsonic_ctx, &track_ids, &album_ids, &artist_ids, true).await;
 	}
 
 	SubsonicResponder(SubsonicResponseWrapper::ok())
@@ -480,40 +475,7 @@ pub async fn unstar(
 		}
 		crate::tidal::favorites::remove_local_favorites(&subsonic_ctx.user, &unstarred_numeric_ids);
 	} else {
-		let api = &subsonic_ctx.tidal_api;
-
-		for &(_, id) in &track_ids {
-			if let Err(error) = api.remove_favorite_track(id).await {
-				tracing::warn!(
-					user = %subsonic_ctx.user,
-					track_id = id,
-					error = %error,
-					"Failed to remove Tidal favorite track"
-				);
-			}
-		}
-
-		for &(_, album_id) in &album_ids {
-			if let Err(error) = api.remove_favorite_album(album_id).await {
-				tracing::warn!(
-					user = %subsonic_ctx.user,
-					album_id,
-					error = %error,
-					"Failed to remove Tidal favorite album"
-				);
-			}
-		}
-
-		for &(_, artist_id) in &artist_ids {
-			if let Err(error) = api.remove_favorite_artist(artist_id).await {
-				tracing::warn!(
-					user = %subsonic_ctx.user,
-					artist_id,
-					error = %error,
-					"Failed to remove Tidal favorite artist"
-				);
-			}
-		}
+		change_remote_favorites(&subsonic_ctx, &track_ids, &album_ids, &artist_ids, false).await;
 	}
 
 	SubsonicResponder(SubsonicResponseWrapper::ok())
@@ -549,9 +511,9 @@ mod tests {
 	}
 
 	#[test]
-	fn test_star_query_multi_value_parsing() {
+	fn test_star_query_multi_value_parsing() -> Result<(), serde_qs::Error> {
 		let qs = "u=alice&v=1.16.1&id=101&id=202&id=101&albumId=301&albumId=302&artistId=401,402";
-		let query: StarQuery = serde_qs::from_str(qs).unwrap();
+		let query: StarQuery = serde_qs::from_str(qs)?;
 		assert_eq!(
 			parse_star_ids_owned(query.id),
 			vec![("101".to_string(), 101), ("202".to_string(), 202)]
@@ -565,8 +527,7 @@ mod tests {
 			vec![("401".to_string(), 401), ("402".to_string(), 402)]
 		);
 
-		let single: StarQuery =
-			serde_qs::from_str("id=555&albumId=not_a_number&artistId=777").unwrap();
+		let single: StarQuery = serde_qs::from_str("id=555&albumId=not_a_number&artistId=777")?;
 		assert_eq!(
 			parse_star_ids_owned(single.id),
 			vec![("555".to_string(), 555)]
@@ -577,9 +538,10 @@ mod tests {
 			vec![("777".to_string(), 777)]
 		);
 
-		let empty: StarQuery = serde_qs::from_str("u=alice&v=1.16.1").unwrap();
+		let empty: StarQuery = serde_qs::from_str("u=alice&v=1.16.1")?;
 		assert!(parse_star_ids_owned(empty.id).is_empty());
 		assert!(parse_star_ids_owned(empty.album_id).is_empty());
 		assert!(parse_star_ids_owned(empty.artist_id).is_empty());
+		Ok(())
 	}
 }
