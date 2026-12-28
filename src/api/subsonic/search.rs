@@ -101,8 +101,12 @@ async fn handle_search(
 			albums: target(album_offset, album_limit),
 			artists: target(artist_offset, artist_limit),
 		};
-		let primary = fetch_visible_search_results(api, q, &subsonic_ctx.visibility, targets);
-		tokio::pin!(primary);
+		let mut primary = Box::pin(fetch_visible_search_results(
+			api,
+			q,
+			&subsonic_ctx.visibility,
+			targets,
+		));
 		let result = tokio::select! {
 			biased;
 			result = &mut primary => result,

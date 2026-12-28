@@ -521,7 +521,7 @@ pub struct ArtistRef {
 	pub name: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Contributor {
 	#[serde(rename = "@role")]
 	pub role: String,

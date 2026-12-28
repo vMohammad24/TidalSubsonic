@@ -716,10 +716,12 @@ fn map_track(
 	};
 	song.album = title;
 	song.cover_art = cover.unwrap_or_else(|| song.album_id.clone());
-	if let Some(contributors) = contributors {
+	if let Some(contributors) = contributors.filter(|list| !list.is_empty()) {
+		song.contributors = Some(Arc::new(Vec::with_capacity(contributors.len())));
 		for credit in contributors.iter() {
 			add_contributor(&mut song, &credit.name, &credit.role, None);
 		}
+		song.contributors = song.contributors.filter(|credits| !credits.is_empty());
 	}
 	song
 }

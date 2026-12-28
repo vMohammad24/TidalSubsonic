@@ -13,6 +13,7 @@ use crate::tidal::api::{OPENAPI_PAGE_SIZE, TidalApi};
 pub(super) use catalog::{MAX_IDS_PER_KIND, SearchPreview};
 use fields::Fields;
 pub(super) use read_ahead::remember_albums;
+use std::borrow::BorrowMut;
 use std::collections::HashMap;
 use visit::Visit;
 
@@ -146,11 +147,26 @@ impl Ids {
 					matches!(item, Item::Song(_) | Item::Album(_) | Item::Artist(_));
 			}
 		});
-		for group in &mut ids.history {
+		ids.normalized()
+	}
+
+	fn normalized(mut self) -> Self {
+		for group in &mut self.history {
+			group.retain(|id| *id > 0);
 			group.sort_unstable();
 			group.dedup();
 		}
-		ids
+		self
+	}
+
+	fn catalog_items(history: [Vec<i64>; 3]) -> Self {
+		let present = history.each_ref().map(|group| !group.is_empty());
+		Self {
+			history,
+			needs_catalog: present,
+			needs_starred: present,
+		}
+		.normalized()
 	}
 
 	fn catalog(&self, kind: ItemKind) -> &[i64] {
@@ -173,12 +189,10 @@ impl SubsonicResponseWrapper {
 		ctx: &SubsonicContext,
 		preview: Option<&SearchPreview<'_>>,
 	) {
-		let Some(db) = &ctx.db else { return };
-		let ids = Ids::collect(self);
-		if ids.history.iter().all(Vec::is_empty) {
+		if ctx.db.is_none() {
 			return;
 		}
-		let [songs, albums, artists] = &ids.history;
+		let ids = Ids::collect(self);
 		let request = if let Some(preview) = preview {
 			catalog::Request::Search(preview)
 		} else if self.response.album_list.is_some() || self.response.album_list2.is_some() {
@@ -191,64 +205,94 @@ impl SubsonicResponseWrapper {
 		} else {
 			catalog::Request::Detail
 		};
-		let pending = ctx.favorites_were_pending() && ids.needs_starred.contains(&true);
-		let reads = pending
-			.then(|| ctx.tidal_api.pending_favorite_reads())
-			.flatten();
-		let dates = async {
-			let reads = reads.as_ref()?;
-			let [tracks, albums, artists] = KINDS.map(|kind| {
-				let i = kind as usize;
-				if ids.needs_starred[i] {
-					ids.history[i].as_slice()
-				} else {
-					&[]
-				}
-			});
-			Some(
-				reads
-					.pending_dates(
-						tracks,
-						albums,
-						artists,
-						std::time::Duration::from_millis(750),
-					)
-					.await,
-			)
-		};
-		let (state, catalog, dates) = tokio::join!(
-			db.item_state(&ctx.user, songs, albums, artists),
-			catalog::load(ctx, &ids, request),
-			dates,
-		);
-		let states = match state {
-			Ok(rows) => rows
-				.into_iter()
-				.map(|row| ((row.kind, row.id), row))
-				.collect::<HashMap<_, _>>(),
-			Err(error) => {
-				tracing::warn!(%error, "Could not load library history");
-				HashMap::new()
-			}
-		};
-		let lookup = pending.then(|| ctx.starred_lookup());
-		let ready = lookup.as_ref().map(|lookup| lookup.read());
-		let dates = dates.filter(|_| reads.as_ref().is_some_and(|reads| reads.is_current()));
-		self.response.visit(&mut |mut item| {
-			if let Some(key) = item.key() {
-				if pending
-					&& item.starred().is_none()
-					&& let Some(date) = dates
-						.as_ref()
-						.and_then(|dates| dates[key.0 as usize].get(&key.1).copied())
-						.or_else(|| ready.as_ref()?.get(key.1))
-				{
-					*item.starred() = Some(format_date(Some(date)));
-				}
-				item.apply(&ctx.tidal_api, key.1, states.get(&key), catalog.get(&key));
+		enrich_items(ctx, ids, request, || self).await;
+	}
+}
+
+pub(super) async fn detail(
+	ctx: &SubsonicContext,
+	history: [Vec<i64>; 3],
+	render: impl FnOnce() -> SubsonicResponseWrapper,
+) -> SubsonicResponseWrapper {
+	enrich_items(
+		ctx,
+		Ids::catalog_items(history),
+		catalog::Request::Detail,
+		render,
+	)
+	.await
+}
+
+async fn enrich_items<R: BorrowMut<SubsonicResponseWrapper>>(
+	ctx: &SubsonicContext,
+	ids: Ids,
+	request: catalog::Request<'_, '_>,
+	render: impl FnOnce() -> R,
+) -> R {
+	let Some(db) = &ctx.db else { return render() };
+	if ids.history.iter().all(Vec::is_empty) {
+		return render();
+	}
+	let [songs, albums, artists] = &ids.history;
+	let pending = ctx.favorites_were_pending() && ids.needs_starred.contains(&true);
+	let reads = pending
+		.then(|| ctx.tidal_api.pending_favorite_reads())
+		.flatten();
+	let dates = async {
+		let reads = reads.as_ref()?;
+		let [tracks, albums, artists] = KINDS.map(|kind| {
+			let i = kind as usize;
+			if ids.needs_starred[i] {
+				ids.history[i].as_slice()
+			} else {
+				&[]
 			}
 		});
-	}
+		Some(
+			reads
+				.pending_dates(
+					tracks,
+					albums,
+					artists,
+					std::time::Duration::from_millis(750),
+				)
+				.await,
+		)
+	};
+	let (state, catalog, dates) = tokio::join!(
+		db.item_state(&ctx.user, songs, albums, artists),
+		catalog::load(ctx, &ids, request),
+		dates,
+	);
+	let states = match state {
+		Ok(rows) => rows
+			.into_iter()
+			.map(|row| ((row.kind, row.id), row))
+			.collect::<HashMap<_, _>>(),
+		Err(error) => {
+			tracing::warn!(%error, "Could not load library history");
+			HashMap::new()
+		}
+	};
+	let mut result = render();
+	let lookup = pending.then(|| ctx.starred_lookup());
+	let ready = lookup.as_ref().map(|lookup| lookup.read());
+	let dates = dates.filter(|_| reads.as_ref().is_some_and(|reads| reads.is_current()));
+	result.borrow_mut().response.visit(&mut |mut item| {
+		if let Some(key) = item.key() {
+			if pending
+				&& item.starred().is_none()
+				&& let Some(date) = dates
+					.as_ref()
+					.and_then(|dates| dates[key.0 as usize].get(&key.1).copied())
+					.or_else(|| ready.as_ref()?.get(key.1))
+			{
+				*item.starred() = Some(format_date(Some(date)));
+			}
+			item.apply(&ctx.tidal_api, key.1, states.get(&key), catalog.get(&key));
+		}
+	});
+	result
 }
 
 #[cfg(test)]
@@ -261,6 +305,14 @@ mod tests {
 	use crate::tidal::session::{Session, SessionOptions};
 	use actix_web::web;
 	use std::sync::Arc;
+
+	#[test]
+	fn detail_lookups_keep_positive_unique_ids_by_kind() {
+		let ids = Ids::catalog_items([vec![9, 1, 0, 9, -1], vec![1], vec![]]);
+		assert_eq!(ids.catalog(ItemKind::Song), [1, 9]);
+		assert_eq!(ids.catalog(ItemKind::Album), [1]);
+		assert!(ids.catalog(ItemKind::Artist).is_empty());
+	}
 
 	#[test]
 	fn directory_artists_need_history_but_only_album_children_need_catalog_data() {

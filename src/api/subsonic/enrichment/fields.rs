@@ -278,6 +278,9 @@ impl Fields {
 							credit.artist.id.as_deref(),
 						);
 					}
+					if song.contributors.as_ref() == Some(credits) {
+						song.contributors = Some(Arc::clone(credits));
+					}
 				}
 				_ => {}
 			}
@@ -408,6 +411,28 @@ mod tests {
 		assert!(xml.contains(r#"displayComposer="Band""#));
 		assert!(xml.contains(r#"<genres name="Fusion"/>"#));
 		Ok(())
+	}
+
+	#[test]
+	fn matching_credits_share_storage_after_merging_identifiers() {
+		let fields = Fields::new(
+			ItemKind::Song,
+			Metadata {
+				credits: vec![credit("Pen", "Writer", Some("9"))],
+				..Default::default()
+			},
+		);
+		let mut reference = Song::default();
+		fields.song(&mut reference);
+		let expected = reference.contributors.as_ref().expect("reference");
+		for id in [None, Some("9"), Some("8")] {
+			let mut song = Song::default();
+			add_contributor(&mut song, "Pen", "Writer", id);
+			fields.song(&mut song);
+			let credits = song.contributors.as_ref().expect("credits");
+			assert_eq!(credits[0].artist.id.as_deref(), id.or(Some("9")));
+			assert_eq!(Arc::ptr_eq(expected, credits), id != Some("8"));
+		}
 	}
 
 	#[test]

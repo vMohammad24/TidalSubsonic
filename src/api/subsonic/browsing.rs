@@ -260,7 +260,7 @@ pub async fn get_top_songs(
 		};
 		Some(id)
 	} else if let Some(name) = name.filter(|_| count > 0) {
-		let results = match api.search_music(name, 1, 0, false, false, true).await {
+		let results = match Box::pin(api.search_music(name, 1, 0, false, false, true)).await {
 			Ok(results) => results,
 			Err(error) => {
 				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
@@ -1971,21 +1971,33 @@ async fn album_response(
 	ctx: &SubsonicContext,
 	album_id: i64,
 ) -> Result<SubsonicResponseWrapper, AppError> {
-	let AlbumTracks { album, tracks } = album_tracks(ctx, album_id, || {})
+	let AlbumTracks { album, tracks } = Box::pin(album_tracks(ctx, album_id, || {}))
 		.await?
 		.ok_or_else(|| AppError::NotFound("Album not found".into()))?;
 	let tracks = tracks?;
 
-	let songs = visible_songs(ctx, Some(&album), &tracks);
-	let mut result =
-		mapping::map_tidal_album_ref_with_starred(&album, &ctx.starred_lookup().read(), None);
-	result.song_count = songs.len() as i32;
-	result.duration = songs.iter().map(|song| song.duration).sum();
-	result.song = Some(songs);
-	let mut resp = SubsonicResponseWrapper::ok();
-	resp.response.album = Some(result);
-	resp.enrich(ctx).await;
-	Ok(resp)
+	let songs = tracks
+		.iter()
+		.filter(|t| ctx.visibility.allows_track(t))
+		.map(|t| t.id)
+		.collect();
+	Ok(
+		super::enrichment::detail(ctx, [songs, vec![album.id], Vec::new()], || {
+			let songs = visible_songs(ctx, Some(&album), &tracks);
+			let mut result = mapping::map_tidal_album_ref_with_starred(
+				&album,
+				&ctx.starred_lookup().read(),
+				None,
+			);
+			result.song_count = songs.len() as i32;
+			result.duration = songs.iter().map(|song| song.duration).sum();
+			result.song = Some(songs);
+			let mut resp = SubsonicResponseWrapper::ok();
+			resp.response.album = Some(result);
+			resp
+		})
+		.await,
+	)
 }
 
 pub async fn get_album(query: QsQuery<IdQuery>, ctx: web::ReqData<SubsonicContext>) -> ApiResult {
@@ -2031,7 +2043,7 @@ pub async fn get_artist(
 			if !subsonic_ctx.visibility.allows_artist_id(artist_id) {
 				return Err(AppError::NotFound("Artist not found".into()));
 			}
-			let (tidal_artist, releases, _prefetch) = artist_with_releases(
+			let (tidal_artist, releases, _prefetch) = Box::pin(artist_with_releases(
 				api.get_artist_arc(artist_id),
 				discography::releases(&subsonic_ctx, artist_id),
 				|albums| {
@@ -2040,7 +2052,7 @@ pub async fn get_artist(
 						albums.iter().map(|album| album.id),
 					)
 				},
-			)
+			))
 			.await?;
 			if !subsonic_ctx.visibility.allows_artist(&tidal_artist) {
 				return Err(AppError::NotFound("Artist not found".into()));
@@ -2084,15 +2096,23 @@ pub async fn get_song(
 				return Err(AppError::NotFound("Song not found".into()));
 			}
 
-			let starred_lookup = subsonic_ctx.starred_lookup();
-			let starred = starred_lookup.read();
-			let song = mapping::map_tidal_track_ref_with_starred(&track, &starred, None, None);
-			drop(starred);
-
-			let mut resp = SubsonicResponseWrapper::ok();
-			resp.response.song = Some(song);
-			resp.enrich(&subsonic_ctx).await;
-			Ok::<_, AppError>(resp)
+			Ok::<_, AppError>(
+				super::enrichment::detail(
+					&subsonic_ctx,
+					[vec![track.id], Vec::new(), Vec::new()],
+					|| {
+						let mut resp = SubsonicResponseWrapper::ok();
+						resp.response.song = Some(mapping::map_tidal_track_ref_with_starred(
+							&track,
+							&subsonic_ctx.starred_lookup().read(),
+							None,
+							None,
+						));
+						resp
+					},
+				)
+				.await,
+			)
 		}
 		.await,
 	)
