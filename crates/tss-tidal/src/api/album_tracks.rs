@@ -46,6 +46,7 @@ struct Snapshot {
 	revision: Option<Revision>,
 	summary: Option<Arc<(Instant, Playlist)>>,
 	tracks: Tracks,
+	resolved: bool,
 }
 
 impl Snapshot {
@@ -227,6 +228,7 @@ impl TidalApi {
 		&self,
 		listing: Listing,
 		playlist: Option<(Revision, &Playlist)>,
+		resolve_replacements: bool,
 		fetch: F,
 	) -> Result<Tracks, Arc<TidalError>>
 	where
@@ -238,12 +240,14 @@ impl TidalApi {
 		};
 		let key = (account, self.session.country_code_arc(), listing);
 		let revision = playlist.map(|(revision, _)| revision);
+		let usable =
+			|page: &Snapshot| page.revision == revision && (!resolve_replacements || page.resolved);
 		let name = match listing {
 			Listing::Album(_) => "album_tracks",
 			Listing::Playlist(_) => "playlist_tracks",
 		};
 		if let Some(page) = LISTS.get(&key).await {
-			if page.revision == revision {
+			if usable(&page) {
 				self.session
 					.observe_cache_access(name, "hit", LISTS.entry_count());
 				return Ok(page.tracks);
@@ -258,19 +262,21 @@ impl TidalApi {
 				let tracks = fetch().await?;
 				Ok(Snapshot {
 					revision,
+					resolved: resolve_replacements
+						|| revision.is_some_and(|r| r.count <= super::OPENAPI_PAGE_SIZE as i32),
 					summary: playlist.map(|(_, playlist)| Arc::new((started, playlist.clone()))),
 					tracks: Snapshot::shared(tracks),
 				})
 			})
 			.await?;
-		if page.revision != revision {
+		if !usable(&page) {
 			return Ok(fetch().await?.into());
 		}
 		Ok(page.tracks)
 	}
 
 	pub async fn album_tracks_arc(&self, album_id: i64) -> Result<Tracks, Arc<TidalError>> {
-		self.ordered_tracks(Listing::Album(album_id), None, || {
+		self.ordered_tracks(Listing::Album(album_id), None, false, || {
 			self.fetch_album_tracks(album_id)
 		})
 		.await
@@ -280,8 +286,24 @@ impl TidalApi {
 		&self,
 		playlist: &Playlist,
 	) -> Result<Tracks, Arc<TidalError>> {
+		self.playlist_tracks(playlist, false).await
+	}
+
+	pub async fn resolved_playlist_tracks_arc(
+		&self,
+		playlist: &Playlist,
+	) -> Result<Tracks, Arc<TidalError>> {
+		self.playlist_tracks(playlist, true).await
+	}
+
+	async fn playlist_tracks(
+		&self,
+		playlist: &Playlist,
+		resolve_replacements: bool,
+	) -> Result<Tracks, Arc<TidalError>> {
 		let fetch = || async {
-			if playlist.number_of_tracks > super::OPENAPI_PAGE_SIZE as i32 {
+			if !resolve_replacements && playlist.number_of_tracks > super::OPENAPI_PAGE_SIZE as i32
+			{
 				self.fetch_large_playlist_tracks(playlist).await
 			} else {
 				self.fetch_playlist_tracks(&playlist.uuid).await
@@ -291,8 +313,13 @@ impl TidalApi {
 		else {
 			return Ok(fetch().await?.into());
 		};
-		self.ordered_tracks(Listing::Playlist(id), Some((revision, playlist)), fetch)
-			.await
+		self.ordered_tracks(
+			Listing::Playlist(id),
+			Some((revision, playlist)),
+			resolve_replacements,
+			fetch,
+		)
+		.await
 	}
 
 	fn playlist_key(&self, id: &str) -> Option<CacheKey> {
@@ -323,6 +350,7 @@ impl TidalApi {
 				let matching = cached.filter(|v| v.revision == Some(revision));
 				Op::Put(Snapshot {
 					revision: matching.as_ref().map(|_| revision),
+					resolved: matching.as_ref().is_some_and(|v| v.resolved),
 					summary: Some(Arc::new((checked, playlist.clone()))),
 					tracks: matching.map(|v| v.tracks).unwrap_or_default(),
 				})
@@ -344,6 +372,7 @@ impl TidalApi {
 		};
 		Ok(Snapshot {
 			revision,
+			resolved: false,
 			summary: Some(Arc::new((checked, playlist))),
 			tracks,
 		})
@@ -471,6 +500,51 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn resolved_tracks_replace_the_bulk_snapshot_before_filtered_edits() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let n = observed.fetch_add(1, Ordering::Relaxed);
+			async move {
+				let mut ids = (501..=521).collect::<Vec<_>>();
+				let page = if n == 0 {
+					assert!(req.path.contains("/tracks?"));
+					v1_tracks(42, 0, 1000, 21, &ids)
+				} else {
+					assert!(req.path.contains("replaceMedia=items"));
+					ids[1] = 777;
+					track_page(42, &ids)
+				};
+				MockResponse::json(200, page.to_string())
+			}
+		})
+		.await;
+		let api = album_api(&server, "US", 877896);
+		let playlist = Playlist {
+			uuid: Uuid::new_v4().to_string(),
+			number_of_tracks: 21,
+			last_updated: Some("2026-12-27T10:00:00Z".into()),
+			..Default::default()
+		};
+		let bulk = api.playlist_tracks_arc(&playlist).await.expect("bulk");
+		assert_eq!(bulk[1].id, 502);
+		let linked = api
+			.resolved_playlist_tracks_arc(&playlist)
+			.await
+			.expect("linked");
+		assert_eq!(linked[1].id, 777);
+		api.remember_playlist(&playlist, Instant::now()).await;
+		let cached = api.playlist_tracks_arc(&playlist).await.expect("shared");
+		assert!(Arc::ptr_eq(&linked, &cached));
+		let filtered = api
+			.resolved_playlist_tracks_arc(&playlist)
+			.await
+			.expect("filtered");
+		assert!(Arc::ptr_eq(&linked, &filtered));
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
+	}
+
+	#[tokio::test]
 	async fn playlist_headers_are_scoped_expire_and_bypass_the_edit_path() {
 		let server = MockServer::start(|req: MockRequest| async move {
 			if req.method == "PATCH" {
@@ -493,6 +567,7 @@ mod tests {
 		);
 		let put = |when| Snapshot {
 			revision: None,
+			resolved: false,
 			summary: Some(Arc::new((when, playlist.clone()))),
 			tracks: Arc::default(),
 		};

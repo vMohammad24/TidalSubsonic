@@ -757,7 +757,12 @@ pub async fn get_playlist(
 			Err(error) => map_tidal_playlist_error(&error),
 		}
 	} else {
-		match api.playlist_for_read(id).await {
+		let header = if subsonic_ctx.visibility.is_empty() {
+			api.playlist_for_read(id).await
+		} else {
+			api.get_playlist(id).await
+		};
+		match header {
 			Ok(playlist) => tidal_playlist(playlist, None, &subsonic_ctx).await,
 			Err(error) => map_tidal_playlist_error(&error),
 		}
@@ -820,7 +825,12 @@ async fn tidal_playlist(
 		let playlist = map_tidal_playlist_into_subsonic(playlist, &ctx.user, api.user_id());
 		return with_entries(playlist, Vec::new(), ctx).await;
 	}
-	let songs = match api.playlist_tracks_arc(&playlist).await {
+	let tracks = if ctx.visibility.is_empty() {
+		api.playlist_tracks_arc(&playlist).await
+	} else {
+		api.resolved_playlist_tracks_arc(&playlist).await
+	};
+	let songs = match tracks {
 		Ok(tracks) => map_tidal_tracks_ref_batch(
 			tracks
 				.iter()
