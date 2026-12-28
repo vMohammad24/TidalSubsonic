@@ -294,12 +294,16 @@ pub(super) fn prime_items(
 	})
 }
 
-async fn fetch(ctx: &SubsonicContext, scope: &Scope, page: &[i64]) {
-	let kind = match scope.kind {
+fn catalog_kind(kind: ItemKind) -> Kind {
+	match kind {
 		ItemKind::Song => Kind::Track,
 		ItemKind::Album => Kind::Album,
 		ItemKind::Artist => Kind::Artist,
-	};
+	}
+}
+
+async fn fetch(ctx: &SubsonicContext, scope: &Scope, page: &[i64]) {
+	let kind = catalog_kind(scope.kind);
 	match ctx.tidal_api.catalog_metadata(kind, page).await {
 		Ok(mut items) => {
 			items.retain(|(id, _)| page.binary_search(id).is_ok());
