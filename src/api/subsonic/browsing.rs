@@ -17,7 +17,7 @@ use crate::api::subsonic::models::{
 use crate::api::subsonic::response::{ApiResult, SubsonicResponder};
 use crate::api::subsonic::visibility::VisibilityPolicy;
 use crate::api::subsonic::{mapping, middleware::SubsonicContext};
-use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, GenrePage, TRACK_CACHE};
+use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, GenrePage, OPENAPI_PAGE_SIZE, TRACK_CACHE};
 use crate::tidal::error::TidalError;
 use crate::tidal::manager::TidalClientManager;
 use crate::tidal::models::entities::{
@@ -274,21 +274,16 @@ pub async fn get_top_songs(
 
 	let mut resp = SubsonicResponseWrapper::ok();
 	let song = if let Some(artist_id) = artist_id.filter(|_| count > 0) {
-		let top_tracks = match api.artist_top_tracks_arc(artist_id, count).await {
+		let top_tracks = match api
+			.artist_top_tracks_arc(artist_id, count.max(OPENAPI_PAGE_SIZE))
+			.await
+		{
 			Ok(page) => page,
 			Err(error) => {
 				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
 			}
 		};
-		mapping::map_tidal_tracks_ref_batch(
-			top_tracks
-				.iter()
-				.map(Arc::as_ref)
-				.filter(|track| subsonic_ctx.visibility.allows_track(track))
-				.take(count as usize),
-			&subsonic_ctx,
-			None,
-		)
+		ranked_songs(&subsonic_ctx, &top_tracks, count)
 	} else {
 		Vec::new()
 	};
@@ -360,27 +355,20 @@ pub async fn get_similar_songs(
 	let song = if limit == 0 {
 		Vec::new()
 	} else {
-		let recommendations = match recommendations(&subsonic_ctx, track_id, limit).await {
-			Ok(page) => page,
-			Err(TidalError::ResourceNotFound(..)) => {
-				return SubsonicResponder(SubsonicResponseWrapper::error(
-					70,
-					"Song not found or recommendations not available",
-				));
-			}
-			Err(error) => {
-				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
-			}
-		};
-		mapping::map_tidal_tracks_ref_batch(
-			recommendations
-				.iter()
-				.map(Arc::as_ref)
-				.filter(|track| subsonic_ctx.visibility.allows_track(track))
-				.take(limit as usize),
-			&subsonic_ctx,
-			None,
-		)
+		let recommendations =
+			match recommendations(&subsonic_ctx, track_id, limit.max(OPENAPI_PAGE_SIZE)).await {
+				Ok(page) => page,
+				Err(TidalError::ResourceNotFound(..)) => {
+					return SubsonicResponder(SubsonicResponseWrapper::error(
+						70,
+						"Song not found or recommendations not available",
+					));
+				}
+				Err(error) => {
+					return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
+				}
+			};
+		ranked_songs(&subsonic_ctx, &recommendations, limit)
 	};
 
 	let mut resp = SubsonicResponseWrapper::ok();
@@ -1784,19 +1772,27 @@ async fn album_list_response(
 	response
 }
 
-fn album_songs(
+fn ranked_songs(
 	ctx: &SubsonicContext,
-	album: &TidalAlbum,
+	tracks: &[Arc<Track>],
+	limit: u32,
+) -> Vec<super::models::Song> {
+	visible_songs(ctx, None, &tracks[..tracks.len().min(limit as usize)])
+}
+
+fn visible_songs(
+	ctx: &SubsonicContext,
+	album: Option<&TidalAlbum>,
 	tracks: &[Arc<Track>],
 ) -> Vec<super::models::Song> {
 	let tracks = tracks.iter().map(Arc::as_ref);
 	if ctx.visibility.is_empty() {
-		return mapping::map_tidal_tracks_ref_batch(tracks, ctx, Some(album));
+		return mapping::map_tidal_tracks_ref_batch(tracks, ctx, album);
 	}
 	mapping::map_tidal_tracks_ref_batch(
 		tracks.filter(|track| ctx.visibility.allows_track(track)),
 		ctx,
-		Some(album),
+		album,
 	)
 }
 
@@ -1815,7 +1811,7 @@ async fn album_response(
 		(album, api.album_tracks_arc(album_id).await?)
 	};
 
-	let songs = album_songs(ctx, &album, &tracks);
+	let songs = visible_songs(ctx, Some(&album), &tracks);
 	let mut result =
 		mapping::map_tidal_album_ref_with_starred(&album, &ctx.starred_lookup().read(), None);
 	result.song_count = songs.len() as i32;
@@ -1980,7 +1976,7 @@ pub async fn get_music_directory(
 					return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
 				}
 			};
-			let songs = album_songs(&subsonic_ctx, &tidal_album, &tracks);
+			let songs = visible_songs(&subsonic_ctx, Some(&tidal_album), &tracks);
 			let children: Vec<_> = songs
 				.into_iter()
 				.map(|song| Child::from_song(song, &folder_id))
@@ -2262,14 +2258,32 @@ mod tests {
 		let a = track(914102);
 		let tracks = [Arc::clone(&a), track(914101), a];
 		let restricted = context_with_visibility(VisibilityPolicy::new([], [], [914102]));
-		let visible = album_songs(&restricted, &album, &tracks);
+		let visible = visible_songs(&restricted, Some(&album), &tracks);
 		assert_eq!(visible.len(), 1);
 		assert_eq!(visible[0].id, "914101");
-		let full = album_songs(&test_context(), &album, &tracks);
+		let full = visible_songs(&test_context(), Some(&album), &tracks);
 		assert_eq!(
 			full.iter().map(|song| song.id.as_str()).collect::<Vec<_>>(),
 			["914102", "914101", "914102"]
 		);
+	}
+
+	#[tokio::test]
+	async fn shared_rankings_respect_requested_prefix_before_visibility_filtering() {
+		let tracks = [914110, 914111, 914112].map(|id| {
+			Arc::new(Track {
+				id,
+				..Default::default()
+			})
+		});
+		let restricted = context_with_visibility(VisibilityPolicy::new([], [], [914110]));
+		let songs = ranked_songs(&restricted, &tracks, 2);
+		assert_eq!(songs.len(), 1);
+		assert_eq!(songs[0].id, "914111");
+		let full = test_context();
+		assert!(ranked_songs(&full, &tracks, 0).is_empty());
+		assert_eq!(ranked_songs(&full, &tracks, 1)[0].id, "914110");
+		assert_eq!(ranked_songs(&full, &tracks, 20).len(), 3);
 	}
 
 	#[tokio::test]
