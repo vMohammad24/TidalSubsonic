@@ -296,6 +296,17 @@ fn is_form_urlencoded(req: &ServiceRequest) -> bool {
 			})
 }
 
+fn compact_headers(headers: &mut header::HeaderMap) {
+	let keys = headers.len_keys();
+	if headers.capacity() > 3 * keys.max(1) {
+		let mut compact = header::HeaderMap::with_capacity(keys);
+		for (key, value) in std::mem::take(headers) {
+			compact.append(key, value);
+		}
+		*headers = compact;
+	}
+}
+
 async fn read_form_body(req: &mut ServiceRequest) -> Result<String, &'static str> {
 	let content_len = req
 		.headers()
@@ -729,6 +740,7 @@ where
 
 	fn call(&self, mut req: ServiceRequest) -> Self::Future {
 		let service = Arc::clone(&self.service);
+		compact_headers(req.headers_mut());
 
 		Box::pin(async move {
 			let path = req.path().strip_suffix(".view").unwrap_or(req.path());
@@ -1031,6 +1043,32 @@ mod tests {
 	use actix_web::{App, HttpResponse, test, web};
 	use serde::Deserialize;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+	#[actix_web::test]
+	async fn compact_headers_keeps_repeated_values_in_order() {
+		let mut headers = header::HeaderMap::with_capacity(16);
+		headers.append(
+			header::ACCEPT,
+			header::HeaderValue::from_static("application/json"),
+		);
+		headers.append(
+			header::ACCEPT,
+			header::HeaderValue::from_static("application/xml"),
+		);
+		let capacity = headers.capacity();
+		compact_headers(&mut headers);
+		assert!(headers.capacity() < capacity);
+		let mut values = headers.get_all(header::ACCEPT);
+		assert_eq!(
+			values.next().and_then(|v| v.to_str().ok()),
+			Some("application/json")
+		);
+		assert_eq!(
+			values.next().and_then(|v| v.to_str().ok()),
+			Some("application/xml")
+		);
+		assert!(values.next().is_none());
+	}
 
 	async fn dummy_handler() -> HttpResponse {
 		HttpResponse::Ok().body("OK")
