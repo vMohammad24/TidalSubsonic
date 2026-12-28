@@ -15,7 +15,6 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
 
 const MIX_CONCURRENCY: usize = 4;
 const MAX_MIX_CONTINUATIONS: usize = 32;
@@ -406,7 +405,28 @@ impl TidalApi {
 		&self,
 		user_id: i64,
 	) -> Result<SearchResultItems<Playlist>, TidalError> {
-		let checked = Instant::now();
+		let items = if self.user_id() == Some(user_id) && user_id > 0 {
+			self.owned_playlists(user_id)
+				.await?
+				.into_iter()
+				.map(|header| Arc::unwrap_or_clone(header).1)
+				.collect()
+		} else {
+			self.fetch_user_playlists(user_id).await?
+		};
+		let count = i32::try_from(items.len()).ok();
+		Ok(SearchResultItems {
+			items,
+			limit: count,
+			offset: Some(0),
+			total_number_of_items: count,
+		})
+	}
+
+	pub(super) async fn fetch_user_playlists(
+		&self,
+		user_id: i64,
+	) -> Result<Vec<Playlist>, TidalError> {
 		let mut user = IntBuf::new();
 		let params = [
 			("filter[owners.id]", user.format_i64(user_id)),
@@ -427,18 +447,7 @@ impl TidalApi {
 				break;
 			}
 		}
-		if self.user_id() == Some(user_id) {
-			for playlist in &items {
-				self.remember_playlist(playlist, checked).await;
-			}
-		}
-		let count = i32::try_from(items.len()).ok();
-		Ok(SearchResultItems {
-			items,
-			limit: count,
-			offset: Some(0),
-			total_number_of_items: count,
-		})
+		Ok(items)
 	}
 
 	pub async fn get_playlist(&self, playlist_id: &str) -> Result<Playlist, TidalError> {
@@ -628,6 +637,7 @@ impl TidalApi {
 			.session
 			.request_json(Method::POST, "/playlists", None, &body, ApiVersion::OpenApi)
 			.await?;
+		self.forget_playlist_order();
 		decode_playlist(&Index::new(&doc.included), doc.data)
 	}
 

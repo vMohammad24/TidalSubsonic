@@ -6,7 +6,7 @@ use crate::stack_buf::{IntBuf, StackStr};
 use moka::future::Cache;
 use moka::ops::compute::Op;
 use reqwest::Method;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -17,6 +17,17 @@ const PLAYLIST_RECHECK: Duration = Duration::from_secs(5);
 
 type Tracks = Arc<[Arc<Track>]>;
 type CacheKey = (i64, Arc<str>, Listing);
+pub(super) type Header = (Instant, Playlist);
+type PlaylistOrder = Arc<tokio::sync::Mutex<Option<Box<[Weak<Header>]>>>>;
+type OwnerIndex = moka::sync::Cache<(i64, Arc<str>), PlaylistOrder>;
+
+const MAX_INDEXED_PLAYLISTS: usize = 256;
+static OWNER_INDEX: LazyLock<OwnerIndex> = LazyLock::new(|| {
+	moka::sync::Cache::builder()
+		.max_capacity(128)
+		.time_to_live(PLAYLIST_RECHECK.min(cache_ttl()))
+		.build()
+});
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 enum Listing {
@@ -46,7 +57,7 @@ impl Revision {
 #[derive(Clone)]
 struct Snapshot {
 	revision: Option<Revision>,
-	summary: Option<Arc<(Instant, Playlist)>>,
+	summary: Option<Arc<Header>>,
 	tracks: Tracks,
 	resolved: bool,
 }
@@ -250,12 +261,16 @@ impl TidalApi {
 			Listing::Top(..) => "top_tracks",
 			Listing::Recommendations(..) => "recommendations",
 		};
+		let mut header = None;
 		if let Some(page) = LISTS.get(&key).await {
 			if usable(&page) {
 				self.session
 					.observe_cache_access(name, "hit", LISTS.entry_count());
 				return Ok(page.tracks);
 			}
+			header = page
+				.summary
+				.filter(|h| h.0.elapsed() < PLAYLIST_RECHECK && Revision::of(&h.1) == revision);
 			LISTS.invalidate(&key).await;
 		}
 		self.session
@@ -268,7 +283,8 @@ impl TidalApi {
 					revision,
 					resolved: resolve_replacements
 						|| revision.is_some_and(|r| r.count <= super::OPENAPI_PAGE_SIZE as i32),
-					summary: playlist.map(|(_, playlist)| Arc::new((started, playlist.clone()))),
+					summary: header
+						.or_else(|| playlist.map(|(_, p)| Arc::new((started, p.clone())))),
 					tracks: Snapshot::shared(tracks),
 				})
 			})
@@ -382,7 +398,41 @@ impl TidalApi {
 		))
 	}
 
-	pub(super) async fn remember_playlist(&self, playlist: &Playlist, checked: Instant) {
+	pub(super) async fn owned_playlists(&self, user: i64) -> Result<Vec<Arc<Header>>, TidalError> {
+		let slot = OWNER_INDEX.get_with(
+			(user, self.session.country_code_arc()),
+			PlaylistOrder::default,
+		);
+		let mut order = slot.lock().await;
+		if let Some(refs) = order.as_deref()
+			&& let Some(headers) = refs.iter().map(Weak::upgrade).collect::<Option<Vec<_>>>()
+			&& headers.iter().all(|h| h.0.elapsed() < PLAYLIST_RECHECK)
+		{
+			return Ok(headers);
+		}
+		let checked = Instant::now();
+		let headers: Vec<_> = self
+			.fetch_user_playlists(user)
+			.await?
+			.into_iter()
+			.map(|p| Arc::new((checked, p)))
+			.collect();
+		for header in &headers {
+			self.remember_header(Arc::clone(header)).await;
+		}
+		*order = (headers.len() <= MAX_INDEXED_PLAYLISTS)
+			.then(|| headers.iter().map(Arc::downgrade).collect());
+		Ok(headers)
+	}
+
+	pub(super) fn forget_playlist_order(&self) {
+		if let Some(user) = self.user_id() {
+			OWNER_INDEX.invalidate(&(user, self.session.country_code_arc()));
+		}
+	}
+
+	async fn remember_header(&self, header: Arc<Header>) {
+		let (checked, playlist) = (header.0, &header.1);
 		let (Some(key), Some(revision)) =
 			(self.playlist_key(&playlist.uuid), Revision::of(playlist))
 		else {
@@ -403,7 +453,7 @@ impl TidalApi {
 				Op::Put(Snapshot {
 					revision: matching.as_ref().map(|_| revision),
 					resolved: matching.as_ref().is_some_and(|v| v.resolved),
-					summary: Some(Arc::new((checked, playlist.clone()))),
+					summary: Some(header),
 					tracks: matching.map(|v| v.tracks).unwrap_or_default(),
 				})
 			})
@@ -448,11 +498,13 @@ impl TidalApi {
 		}
 		let checked = Instant::now();
 		let playlist = self.get_playlist(playlist_id).await?;
-		self.remember_playlist(&playlist, checked).await;
+		self.remember_header(Arc::new((checked, playlist.clone())))
+			.await;
 		Ok(playlist)
 	}
 
 	pub(super) async fn forget_playlist_tracks(&self, playlist_id: &str) {
+		self.forget_playlist_order();
 		if let Some(key) = self.playlist_key(playlist_id) {
 			LISTS.invalidate(&key).await;
 		}
@@ -548,7 +600,60 @@ mod tests {
 		let tracks = read().await;
 		assert!(tracks.iter().map(|t| t.id).eq([3017, 3016]));
 		assert!(Arc::ptr_eq(&tracks, &read().await));
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
+		api.forget_playlist_order();
+		assert!(Arc::ptr_eq(&tracks, &read().await));
 		assert_eq!(calls.load(Ordering::Relaxed), 3);
+	}
+
+	#[tokio::test]
+	async fn listing_stays_available_while_tracks_are_loading_until_invalidated() {
+		let id = Uuid::new_v4();
+		let calls = Arc::new(AtomicUsize::new(0));
+		let waiting = Arc::new(tokio::sync::Notify::new());
+		let resume = Arc::new(tokio::sync::Notify::new());
+		let observed = Arc::clone(&calls);
+		let started = Arc::clone(&waiting);
+		let release = Arc::clone(&resume);
+		let server = MockServer::start(move |req: MockRequest| {
+			let (calls, waiting, resume) = (observed.clone(), started.clone(), release.clone());
+			async move {
+				let doc = if req.path.starts_with("/playlists?") {
+					calls.fetch_add(1, Ordering::Relaxed);
+					json!({"data":[{"type":"playlists","id":id.to_string(),"attributes":{
+						"name":"List","lastModifiedAt":"2026-12-27T10:00:00Z","numberOfTrackItems":2
+					}}]})
+				} else {
+					waiting.notify_one();
+					resume.notified().await;
+					track_page(8217, &[3017, 3016])
+				};
+				MockResponse::json(200, doc.to_string())
+			}
+		})
+		.await;
+		let api = album_api(&server, "US", 877946);
+		let listed = api.get_user_playlists(877946).await.expect("listing");
+		let playlist = &listed.items[0];
+		let verify = async {
+			waiting.notified().await;
+			let next = api
+				.get_user_playlists(877946)
+				.await
+				.expect("concurrent listing");
+			resume.notify_one();
+			assert_eq!(next.items[0].uuid, playlist.uuid);
+		};
+		let (tracks, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+			tokio::join!(api.playlist_tracks_arc(playlist), verify)
+		})
+		.await
+		.expect("concurrent requests");
+		assert_eq!(tracks.expect("tracks").len(), 2);
+		assert_eq!(calls.load(Ordering::Relaxed), 1);
+		api.forget_playlist_tracks(&playlist.uuid).await;
+		api.get_user_playlists(877946).await.expect("fresh listing");
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
 	}
 
 	#[tokio::test]
@@ -585,7 +690,8 @@ mod tests {
 			.await
 			.expect("linked");
 		assert_eq!(linked[1].id, 777);
-		api.remember_playlist(&playlist, Instant::now()).await;
+		api.remember_header(Arc::new((Instant::now(), playlist.clone())))
+			.await;
 		let cached = api.playlist_tracks_arc(&playlist).await.expect("shared");
 		assert!(Arc::ptr_eq(&linked, &cached));
 		let filtered = api

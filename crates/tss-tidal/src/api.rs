@@ -499,10 +499,11 @@ impl TidalApi {
 
 				set_favorites_compact_map(user_id, favorites);
 
-				match api.get_user_playlists(user_id).await {
+				match api.owned_playlists(user_id).await {
 					Ok(list) => {
-						for playlist in list.items {
-							if let Err(error) = api.playlist_tracks_arc(&playlist).await {
+						for header in list {
+							let playlist = &header.1;
+							if let Err(error) = api.playlist_tracks_arc(playlist).await {
 								tracing::warn!(
 									%error,
 									playlist_id = %playlist.uuid,
