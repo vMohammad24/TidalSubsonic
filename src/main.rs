@@ -138,7 +138,6 @@ async fn main() -> std::io::Result<()> {
 
 	let bind_addr = format!("{}:{}", app_config.host, app_config.port);
 	let http_workers = app_config.http_workers;
-	let connections_per_worker = app_config.http_connections_per_worker;
 	let prometheus_enabled = app_config.prometheus_enabled;
 	let prometheus_port = app_config.prometheus_port;
 	info!(workers = http_workers, "Starting server on {}", bind_addr);
@@ -187,7 +186,6 @@ async fn main() -> std::io::Result<()> {
 		.tcp_nodelay(true)
 		.workers(http_workers)
 		.backlog(4096)
-		.max_connections(connections_per_worker)
 		.shutdown_timeout(30)
 		.bind(bind_addr)?
 		.run()
@@ -211,7 +209,6 @@ async fn main() -> std::io::Result<()> {
 		.tcp_nodelay(true)
 		.workers(http_workers)
 		.backlog(4096)
-		.max_connections(connections_per_worker)
 		.shutdown_timeout(30)
 		.bind(bind_addr)?
 		.run()
