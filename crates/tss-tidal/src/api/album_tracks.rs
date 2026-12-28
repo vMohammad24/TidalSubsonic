@@ -164,7 +164,7 @@ pub(super) enum TrackSource<'a> {
 	Playlist(&'a str),
 }
 
-fn valid_track(track: &Track) -> bool {
+pub(super) fn valid_track(track: &Track) -> bool {
 	track.id > 0
 		&& !track.title.trim().is_empty()
 		&& track.duration > 0

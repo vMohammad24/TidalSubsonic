@@ -797,7 +797,7 @@ impl Session {
 			.map(|(value, ..)| value)
 	}
 
-	async fn request_observed<T: for<'de> Deserialize<'de>, B: Serialize + ?Sized>(
+	pub(crate) async fn request_observed<T: for<'de> Deserialize<'de>, B: Serialize + ?Sized>(
 		&self,
 		method: Method,
 		path: &str,

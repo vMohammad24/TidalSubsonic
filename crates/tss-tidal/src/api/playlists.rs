@@ -1,4 +1,4 @@
-use super::album_tracks::{TrackSource, shared_track};
+use super::album_tracks::{TrackSource, shared_track, valid_track};
 use super::catalog::{BATCH_SIZE, catalog_filter};
 use super::miss_gate::MissKey;
 use super::openapi::{
@@ -18,12 +18,13 @@ use crate::models::{
 };
 use crate::session::{ApiVersion, PageKey};
 use crate::stack_buf::{IntBuf, StackStr};
+use bytes::Bytes;
 use futures_util::TryFutureExt;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use reqwest::Method;
 use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -119,6 +120,8 @@ enum MixSource {
 
 #[derive(Deserialize, Serialize)]
 struct BulkMix {
+	#[serde(skip)]
+	body: Bytes,
 	#[serde(default)]
 	gains_checked: bool,
 	items: Vec<MixEntry>,
@@ -354,13 +357,64 @@ fn mix_track_ready(id: i64) -> bool {
 	})
 }
 
-struct MixBatches {
+#[derive(Default)]
+struct MixRows {
+	body: OnceLock<Bytes>,
+	rows: OnceLock<HashMap<i64, Bytes>>,
+}
+
+impl MixRows {
+	fn track(&self, public: &Track) -> Option<(Track, &[u8])> {
+		#[derive(Deserialize)]
+		struct Page<'a> {
+			#[serde(borrow)]
+			items: Vec<Row<'a>>,
+		}
+
+		#[derive(Deserialize)]
+		struct Row<'a> {
+			#[serde(borrow)]
+			item: &'a serde_json::value::RawValue,
+		}
+
+		let body = self.body.get()?;
+		let rows = self.rows.get_or_init(|| {
+			let Ok(page) = serde_json::from_slice::<Page<'_>>(body) else {
+				return HashMap::new();
+			};
+			page.items
+				.into_iter()
+				.filter_map(|row| {
+					let data = row.item.get().as_bytes();
+					let item = serde_json::from_slice::<MixTrack>(data).ok()?;
+					Some((item.id, body.slice_ref(data)))
+				})
+				.collect()
+		});
+		let row = rows.get(&public.id)?;
+		let track: Track = serde_json::from_slice(row).ok()?;
+		(track.id == public.id
+			&& track.album.id == public.album.id
+			&& track.duration == public.duration
+			&& track.track_number == public.track_number
+			&& track.volume_number == public.volume_number
+			&& track
+				.audio_quality
+				.as_deref()
+				.is_some_and(|quality| !quality.is_empty())
+			&& valid_track(&track))
+		.then_some((track, row))
+	}
+}
+
+struct MixBatches<'a> {
+	rows: &'a MixRows,
 	order: Option<MixSource>,
 	sender: mpsc::Sender<Vec<i64>>,
 	seen: HashSet<i64>,
 }
 
-impl MixBatches {
+impl MixBatches<'_> {
 	async fn links(&mut self, links: &[PlaylistItem]) {
 		self.queue(
 			links
@@ -398,7 +452,7 @@ impl TidalApi {
 		first: Option<Items>,
 		max_continuations: usize,
 		lengths: Option<&HashMap<String, i64>>,
-		mut batches: Option<&mut MixBatches>,
+		mut batches: Option<&mut MixBatches<'_>>,
 		mut visit: impl FnMut(String, i64),
 	) -> Result<(), TidalError> {
 		let mut page = match first {
@@ -619,12 +673,13 @@ impl TidalApi {
 		path.push_str("/mixes/");
 		path.push_str(&encode_path_segment(id)?);
 		path.push_str("/items");
-		let page = match self
+		let (page, body, country) = match self
 			.session
-			.request::<CollectionPage<MixEntry>>(
+			.request_observed::<CollectionPage<MixEntry>, ()>(
 				Method::GET,
 				path.as_str(),
 				Some(&[("limit", "100"), ("offset", "0")]),
+				None,
 				None,
 				ApiVersion::V1,
 			)
@@ -645,6 +700,11 @@ impl TidalApi {
 		}
 		let totals = BulkMix::totals(&page.items);
 		Ok(totals.map(|(tracks, seconds)| BulkMix {
+			body: if country == self.session.country_code_arc() {
+				body
+			} else {
+				Bytes::new()
+			},
 			gains_checked: page.items.iter().all(|row| {
 				row.item.replay_gain.is_some() && row.item.peak.is_some_and(|peak| peak > 0.0)
 			}),
@@ -678,7 +738,7 @@ impl TidalApi {
 		self.bulk_mix(id).await.ok().flatten().map(MixSource::Live)
 	}
 
-	async fn prime_mix_tracks(&self, mut ids: Vec<i64>) -> Result<(), TidalError> {
+	async fn prime_mix_tracks(&self, mut ids: Vec<i64>, rows: &MixRows) -> Result<(), TidalError> {
 		let mut gates = Vec::with_capacity(ids.len());
 		let mut pending = Vec::new();
 		while !ids.is_empty() {
@@ -693,7 +753,7 @@ impl TidalApi {
 					false
 				}
 			});
-			self.fetch_mix_batch(&ids).await?;
+			self.fetch_mix_batch(&ids, rows).await?;
 			gates.clear();
 			ids.clear();
 			for (id, wait) in pending.drain(..) {
@@ -706,18 +766,26 @@ impl TidalApi {
 		Ok(())
 	}
 
-	async fn saved_track_fallback(&self, id: i64) -> Option<Track> {
-		let (store, account, country) = self.session.catalog_pages()?;
+	async fn mix_track_fallback(&self, public: &Track, rows: &MixRows) -> Option<Track> {
+		let id = public.id;
+		let row = rows.track(public);
+		let Some((store, account, country)) = self.session.catalog_pages() else {
+			return row.map(|(track, _)| track);
+		};
 		let mut path = StackStr::<32>::new();
 		path.push_str("/tracks/");
 		path.push_i64(id);
 		let key = PageKey::catalog(ApiVersion::V1, path.as_str(), &[])?;
+		if let Some((track, body)) = row {
+			store.save(account, &country, key, body).await;
+			return Some(track);
+		}
 		let body = store.load(account, &country, key).await?;
 		let track: Track = serde_json::from_slice(&body).ok()?;
 		(track.id == id && track.audio_quality.is_some()).then_some(track)
 	}
 
-	async fn fetch_mix_batch(&self, ids: &[i64]) -> Result<(), TidalError> {
+	async fn fetch_mix_batch(&self, ids: &[i64], rows: &MixRows) -> Result<(), TidalError> {
 		if ids.is_empty() {
 			return Ok(());
 		}
@@ -758,7 +826,7 @@ impl TidalApi {
 			{
 				decoded |= 1 << position;
 				if track.audio_quality.is_none() {
-					let Some(fallback) = self.saved_track_fallback(id).await else {
+					let Some(fallback) = self.mix_track_fallback(&track, rows).await else {
 						continue;
 					};
 					track = fallback;
@@ -785,11 +853,13 @@ impl TidalApi {
 		playlist_id: &str,
 		allows: impl Fn(i64) -> bool,
 	) -> Result<PlaylistDetail, TidalError> {
+		let rows = MixRows::default();
 		let (sender, receiver) = mpsc::channel::<Vec<i64>>(MIX_TRACK_BATCHES);
 		let detail = self
 			.playlist_detail(
 				playlist_id,
 				Some(MixBatches {
+					rows: &rows,
 					order: None,
 					sender,
 					seen: HashSet::new(),
@@ -801,7 +871,7 @@ impl TidalApi {
 		})
 		.try_for_each_concurrent(MIX_TRACK_BATCHES, |mut ids| {
 			ids.retain(|&id| allows(id));
-			self.prime_mix_tracks(ids)
+			self.prime_mix_tracks(ids, &rows)
 		});
 		let ((mut detail, order, ready), ()) = tokio::try_join!(detail, tracks)?;
 		let (stored, order) = match order {
@@ -847,7 +917,7 @@ impl TidalApi {
 		&self,
 		id: &str,
 		path: &str,
-		batches: Option<&mut MixBatches>,
+		batches: Option<&mut MixBatches<'_>>,
 		gains: &mut MixGains,
 	) -> Result<PlaylistDocument, TidalError> {
 		let header = self
@@ -908,9 +978,10 @@ impl TidalApi {
 				Some(MixSource::Live(page)) => Some(page),
 				None => None,
 			};
-			if let Some(page) = live
+			if let Some(mut page) = live
 				&& page.complete(first, attrs, gains)?
 			{
+				let _ = batches.rows.body.set(std::mem::take(&mut page.body));
 				batches
 					.queue(page.items.iter().map(|row| row.item.id))
 					.await;
@@ -923,7 +994,7 @@ impl TidalApi {
 	async fn playlist_detail(
 		&self,
 		playlist_id: &str,
-		mut batches: Option<MixBatches>,
+		mut batches: Option<MixBatches<'_>>,
 	) -> Result<(PlaylistDetail, Option<MixSource>), TidalError> {
 		let mut path = playlist_path(playlist_id, false)?;
 		let mut track_gains = MixGains::new();
@@ -1939,6 +2010,102 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn a_mix_recovers_missing_quality_from_the_same_verified_track() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let seen = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			seen.fetch_add(1, Ordering::Relaxed);
+			async move {
+				let page = if req.path.starts_with("/playlists/m-quality?") {
+					json!({"data":{"id":"m-quality","attributes":{
+						"name":"Mix","numberOfItems":2,"duration":"PT2M"},
+						"relationships":{"items":{"data":[{"type":"tracks","id":"98853301"}],
+						"links":{"meta":{"nextCursor":"next"}}}}}})
+				} else if req.path.starts_with("/mixes/m-quality/items?") {
+					let mut row = crate::api::relations::fixtures::v1_tracks(
+						98847900,
+						0,
+						100,
+						1,
+						&[98853302],
+					)["items"][0]
+						.take();
+					row["duration"] = json!(60);
+					row["trackNumber"] = json!(1);
+					row["audioQuality"] = json!("HIGH");
+					row["replayGain"] = json!(-7.5);
+					row["peak"] = json!(0.8);
+					json!({"offset":0,"limit":100,"totalNumberOfItems":2,"items":[
+						{"type":"track","item":{"id":98853301,"duration":60}},
+						{"type":"track","item":row}]})
+				} else {
+					assert!(req.path.starts_with("/tracks?"));
+					if req.path.contains("98853301") {
+						mix_track_document(&[98853301])
+					} else {
+						let mut page = mix_track_document(&[98853302]);
+						page["data"][0]["attributes"]["mediaTags"] = json!([]);
+						page
+					}
+				};
+				MockResponse::json(200, page.to_string())
+			}
+		})
+		.await;
+		let mut api = browsing_api(&server, "US");
+		Arc::get_mut(&mut api.session)
+			.expect("exclusive session")
+			.user_id = Some(98853300);
+		let detail = api.mix_for_read("m-quality", |_| true).await.expect("mix");
+		assert_eq!(detail.track_ids, ["98853301", "98853302"]);
+		assert_eq!(
+			detail.track_gains.get(&98853302),
+			Some(&(Some(-7.5), Some(0.8)))
+		);
+		let track = api.get_track_arc(98853302).await.expect("existing track");
+		assert_eq!(track.audio_quality.as_deref(), Some("HIGH"));
+		assert_eq!(track.replay_gain, Some(-7.5));
+		assert_eq!(calls.load(Ordering::Relaxed), 4);
+	}
+
+	#[test]
+	fn a_mix_rejects_incomplete_and_mismatched_track_rows() {
+		let mut source = crate::api::relations::fixtures::v1_tracks(74, 0, 1, 1, &[111]);
+		let mut row = source["items"][0].take();
+		let public: Track = serde_json::from_value(row.clone()).expect("fixture");
+		row["audioQuality"] = json!("LOSSLESS");
+		let rows_for = |row| {
+			let rows = MixRows::default();
+			let data = json!({"items":[{"type":"track","item":row}]}).to_string();
+			rows.body.set(Bytes::from(data)).expect("first page");
+			rows
+		};
+		let rows = rows_for(row.clone());
+		let (track, body) = rows.track(&public).expect("matching track");
+		assert_eq!(track.audio_quality.as_deref(), Some("LOSSLESS"));
+		assert!(
+			rows.body
+				.get()
+				.expect("raw page")
+				.as_ptr_range()
+				.contains(&body.as_ptr())
+		);
+		for (field, value) in [
+			("id", json!(112)),
+			("duration", json!(87)),
+			("album", json!({"id":75,"title":"Other"})),
+			("audioQuality", json!("")),
+			("trackNumber", json!(2)),
+			("volumeNumber", json!(2)),
+			("title", json!("")),
+		] {
+			let mut invalid = row.clone();
+			invalid[field] = value;
+			assert!(rows_for(invalid).track(&public).is_none(), "{field}");
+		}
+	}
+
+	#[tokio::test]
 	async fn mix_reads_overlap_pagination_and_preserve_order_and_metadata() {
 		static READS: AtomicUsize = AtomicUsize::new(0);
 		fn receive(_: &TidalApi, _: i64, read: &dyn Fn() -> Option<crate::api::catalog::Metadata>) {
@@ -2064,14 +2231,15 @@ mod tests {
 			};
 			owner
 		});
-		let refresh = api.prime_mix_tracks(ids.to_vec());
+		let rows = MixRows::default();
+		let refresh = api.prime_mix_tracks(ids.to_vec(), &rows);
 		tokio::pin!(refresh);
 		tokio::select! {
 			biased;
 			_ = &mut refresh => panic!("read used a sparse cache entry"),
 			_ = tokio::task::yield_now() => {}
 		}
-		api.fetch_mix_batch(&ids[..1])
+		api.fetch_mix_batch(&ids[..1], &rows)
 			.await
 			.expect("shared upgrade");
 		drop(owners);
