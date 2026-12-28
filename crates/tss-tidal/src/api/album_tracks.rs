@@ -105,7 +105,13 @@ impl TidalApi {
 		&self,
 		playlist: &Playlist,
 	) -> Result<Tracks, Arc<TidalError>> {
-		let fetch = || self.fetch_playlist_tracks(&playlist.uuid);
+		let fetch = || async {
+			if playlist.number_of_tracks > super::OPENAPI_PAGE_SIZE as i32 {
+				self.fetch_large_playlist_tracks(playlist).await
+			} else {
+				self.fetch_playlist_tracks(&playlist.uuid).await
+			}
+		};
 		let modified = playlist
 			.last_updated
 			.as_deref()

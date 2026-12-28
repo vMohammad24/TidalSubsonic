@@ -12,6 +12,8 @@ mod search;
 
 pub use genres::GenrePage;
 
+pub const OPENAPI_PAGE_SIZE: u32 = 20;
+
 use self::miss_gate::MissKey;
 use self::search::SearchScope;
 use crate::stack_buf::{IntBuf, StackStr};
@@ -1160,18 +1162,7 @@ mod tests {
 	}
 
 	fn search_response(id: usize) -> serde_json::Value {
-		use serde_json::json;
-		let artist = json!({"type":"artists","id":id.to_string()});
-		json!({
-			"data":[{"id":"query","type":"searchResults","relationships":{
-				"artists":{"data":[artist]},
-				"albums":{"data":[]},
-				"tracks":{"data":[]},
-				"videos":{"data":[]},
-				"playlists":{"data":[]}
-			}}],
-			"included":[{"id":id.to_string(),"type":"artists","attributes":{"name":"Artist"}}]
-		})
+		serde_json::json!({"artists":{"items":[{"id":id,"name":"Artist"}]}})
 	}
 
 	pub(super) fn hydrated_search() -> serde_json::Value {
@@ -1226,7 +1217,21 @@ mod tests {
 		let observed = Arc::clone(&calls);
 		let server = MockServer::start(move |_| {
 			observed.fetch_add(1, Ordering::SeqCst);
-			async { MockResponse::json(200, hydrated_search().to_string()) }
+			async {
+				MockResponse::json(
+					200,
+					r#"{
+					"artists":{"items":[{"id":72601,"name":"Artist"}]},
+					"albums":{"items":[{"id":72602,"title":"Album"}]},
+					"tracks":{"limit":4,"offset":5,"totalNumberOfItems":13,"items":[
+						{"id":72603,"title":"First"},{"id":72604,"title":"Second"},
+						{"id":72603,"title":"First"}
+					]},
+					"playlists":{"items":[{"uuid":"test-list","title":"List"}]},
+					"videos":{"items":[{"id":72605,"title":"Video"}]}
+				}"#,
+				)
+			}
 		})
 		.await;
 		let api = browsing_api(&server, "US");
@@ -1249,10 +1254,10 @@ mod tests {
 		let track = &page.tracks.as_ref().expect("tracks").items[0];
 		assert!(Arc::ptr_eq(
 			artist,
-			&ARTIST_CACHE.get(&71601).expect("artist")
+			&ARTIST_CACHE.get(&72601).expect("artist")
 		));
-		assert!(Arc::ptr_eq(album, &ALBUM_CACHE.get(&71602).expect("album")));
-		assert!(Arc::ptr_eq(track, &TRACK_CACHE.get(&71603).expect("track")));
+		assert!(Arc::ptr_eq(album, &ALBUM_CACHE.get(&72602).expect("album")));
+		assert!(Arc::ptr_eq(track, &TRACK_CACHE.get(&72603).expect("track")));
 		assert!(
 			page.estimated_bytes()
 				>= size_of::<SharedSearchResult>()
@@ -1263,23 +1268,23 @@ mod tests {
 		let tracks = owned.tracks.as_ref().expect("owned tracks");
 		assert_eq!(tracks.limit, Some(4));
 		assert_eq!(tracks.offset, Some(5));
-		assert_eq!(tracks.total_number_of_items, Some(8));
+		assert_eq!(tracks.total_number_of_items, Some(13));
 		assert_eq!(
 			tracks.items.iter().map(|t| t.id).collect::<Vec<_>>(),
-			[71603, 71604, 71603]
+			[72603, 72604, 72603]
 		);
 		assert_eq!(
 			owned.playlists.as_ref().expect("lists").items[0].uuid,
 			"test-list"
 		);
-		assert_eq!(owned.videos.as_ref().expect("videos").items[0].id, 71605);
+		assert_eq!(owned.videos.as_ref().expect("videos").items[0].id, 72605);
 		let weak = Arc::downgrade(&owned);
 		drop(owned);
 		assert!(weak.upgrade().is_none());
 		let mut other = browsing_api(&server, "US");
 		Arc::get_mut(&mut other.session)
 			.expect("unique session")
-			.user_id = Some(71606);
+			.user_id = Some(72606);
 		other.search_shared(&query, 4, 5).await.expect("other user");
 		assert_eq!(calls.load(Ordering::SeqCst), 2);
 	}
@@ -1542,20 +1547,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn artist_release_pages_require_items_and_only_count_merged_results() {
-		let calls = AtomicUsize::new(0);
-		let server = MockServer::start(move |req: MockRequest| {
-			let call = calls.fetch_add(1, Ordering::SeqCst);
-			async move {
-				assert!(
-					req.path
-						.starts_with("/artists/981041/relationships/albums?")
-				);
-				if call == 0 {
-					let page = relations::fixtures::releases(&["ALBUM"; 7]);
-					MockResponse::json(200, page.to_string())
-				} else {
-					MockResponse::json(200, r#"{"meta":{"total":4}}"#)
-				}
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.contains("filter=EPSANDSINGLES") {
+				MockResponse::json(200, r#"{"totalNumberOfItems":4}"#)
+			} else {
+				MockResponse::json(200, r#"{"totalNumberOfItems":7,"items":[{"id":981040}]}"#)
 			}
 		})
 		.await;
@@ -1727,16 +1723,8 @@ mod tests {
 			let calls = Arc::clone(&calls_srv);
 			async move {
 				calls.fetch_add(1, Ordering::SeqCst);
-				if req
-					.path
-					.starts_with("/artists/888101/relationships/biography?")
-				{
-					MockResponse::json(
-						200,
-						r#"{"data":{"type":"artistBiographies","id":"bio"},
-						"included":[{"type":"artistBiographies","id":"bio",
-						"attributes":{"text":"Bio body","source":"TiVo"}}]}"#,
-					)
+				if req.path.starts_with("/artists/888101/bio?") {
+					MockResponse::json(200, r#"{"text":"Bio body","source":"TiVo"}"#)
 				} else if req.path.starts_with("/tracks/888201/relationships/lyrics?") {
 					MockResponse::json(
 						200,
@@ -1745,15 +1733,10 @@ mod tests {
 						"technicalStatus":"OK","text":"Fixture","lrcText":"[00:01.00] Fixture",
 						"provider":{"source":"THIRD_PARTY","name":"Test","commonTrackId":"1","lyricsId":"2"}}}]}"#,
 					)
-				} else if req
-					.path
-					.starts_with("/tracks/888201/relationships/credits?")
-				{
+				} else if req.path.starts_with("/tracks/888201/contributors?") {
 					MockResponse::json(
 						200,
-						r#"{"data":[{"type":"credits","id":"a"}],
-						"included":[{"type":"credits","id":"a",
-						"attributes":{"name":"Producer A","role":"Producer"}}]}"#,
+						r#"{"items":[{"name":"Producer A","role":"Producer"}]}"#,
 					)
 				} else if req.path.starts_with("/userDailyMixes/me") {
 					MockResponse::json(

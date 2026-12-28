@@ -1,9 +1,19 @@
 use super::openapi::{ALBUM_INCLUDE, ARTIST_INCLUDE, Index, Link, TRACK_INCLUDE, prefixed};
 use super::pagination::{self, Pager};
-use super::{Album, Artist, SearchResultItems, StackStr, TidalApi, TidalError, Track};
+use super::{
+	Album, Artist, CollectionPage, SearchResultItems, StackStr, TidalApi, TidalError, Track,
+};
 use crate::models::RecommendationItem;
+use crate::session::ApiVersion;
+use crate::stack_buf::IntBuf;
+use reqwest::Method;
+use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
+
+const RELEASE_PAGE_SIZE: u32 = 500;
+const MAX_RELEASE_PAGES: usize = 512;
+const MAX_RELEASES: usize = RELEASE_PAGE_SIZE as usize * MAX_RELEASE_PAGES;
 
 static ITEMS: LazyLock<String> = LazyLock::new(|| prefixed("items", TRACK_INCLUDE));
 static RELEASES: LazyLock<String> = LazyLock::new(|| prefixed("albums", ALBUM_INCLUDE));
@@ -215,8 +225,153 @@ impl TidalApi {
 		Ok(page.items)
 	}
 
+	async fn v1_page<T: DeserializeOwned>(
+		&self,
+		relation: Relation,
+		id: i64,
+		limit: u32,
+		offset: u32,
+		item_id: impl Fn(&T) -> i64,
+	) -> Result<Option<SearchResultItems<T>>, TidalError> {
+		let (prefix, suffix) = match relation {
+			Relation::Releases(Some(_)) => ("/artists/", "/albums"),
+			Relation::Top => ("/artists/", "/toptracks"),
+			Relation::SimilarTracks => ("/tracks/", "/recommendations"),
+			_ => return Ok(None),
+		};
+		let mut path = StackStr::<64>::new();
+		path.push_str(prefix);
+		path.push_i64(id);
+		path.push_str(suffix);
+		let mut limit_buf = IntBuf::new();
+		let mut offset_buf = IntBuf::new();
+		let params = [
+			("limit", limit_buf.format_u32(limit)),
+			("offset", offset_buf.format_u32(offset)),
+			("filter", "EPSANDSINGLES"),
+		];
+		let count = if matches!(relation, Relation::Releases(Some(true))) {
+			3
+		} else {
+			2
+		};
+		let page = match self
+			.session
+			.request::<CollectionPage<T>>(
+				Method::GET,
+				path.as_str(),
+				Some(&params[..count]),
+				None,
+				ApiVersion::V1,
+			)
+			.await
+		{
+			Ok(page) => page,
+			Err(TidalError::ResourceNotFound(..) | TidalError::ApiError(405 | 410, _)) => {
+				return Ok(None);
+			}
+			Err(TidalError::ApiError(400 | 422, message))
+				if ["filter", "limit", "offset", "unsupported"]
+					.iter()
+					.any(|key| message.contains(key)) =>
+			{
+				return Ok(None);
+			}
+			Err(TidalError::Parse(error)) if error.is_data() => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		let received = page.items.len();
+		if page.offset.is_some_and(|n| u32::try_from(n) != Ok(offset))
+			|| page
+				.limit
+				.is_some_and(|n| n < 0 || received > n as usize || (n == 0 && limit > 0))
+			|| received > limit as usize
+			|| page.items.iter().any(|item| item_id(item) <= 0)
+			|| page.total_number_of_items.is_some_and(|total| {
+				total < 0
+					|| (limit > 0 && received == 0 && offset < total as u32)
+					|| (received > 0 && offset.saturating_add(received as u32) > total as u32)
+			}) {
+			return Err(incomplete());
+		}
+		Ok(Some(page.into()))
+	}
+
+	async fn v1_releases(
+		&self,
+		artist_id: i64,
+		singles: bool,
+	) -> Result<Option<Vec<Album>>, TidalError> {
+		let mut releases = Vec::new();
+		let mut total = None;
+		let mut seen = HashSet::new();
+		for _ in 0..MAX_RELEASE_PAGES {
+			let offset = releases.len();
+			let Some(page) = self
+				.v1_page(
+					Relation::Releases(Some(singles)),
+					artist_id,
+					RELEASE_PAGE_SIZE,
+					offset as u32,
+					|album: &Album| album.id,
+				)
+				.await?
+			else {
+				return if offset == 0 {
+					Ok(None)
+				} else {
+					Err(incomplete())
+				};
+			};
+			let received = page.items.len();
+			if let Some(count) = page.total_number_of_items {
+				let count = count as usize;
+				if count > MAX_RELEASES || total.is_some_and(|previous| previous != count) {
+					return Err(incomplete());
+				}
+				total = Some(count);
+			}
+			let next = offset + received;
+			if total.is_some_and(|n| next > n || (received == 0 && next < n)) {
+				return Err(incomplete());
+			}
+			let limit = page
+				.limit
+				.map_or(RELEASE_PAGE_SIZE as usize, |n| n as usize);
+			let finished = total.map_or(received < limit, |n| next == n);
+			if (!finished || offset > 0) && page.items.iter().any(|album| !seen.insert(album.id)) {
+				return Err(incomplete());
+			}
+			if offset == 0 {
+				releases = page.items;
+			} else {
+				releases.extend(page.items);
+			}
+			if finished {
+				return Ok(Some(releases));
+			}
+		}
+		Err(incomplete())
+	}
+
 	pub async fn get_all_artist_releases(&self, artist_id: i64) -> Result<Vec<Album>, TidalError> {
-		let page = self.artist_releases(artist_id, 256_000, 0, None).await?;
+		let (albums, singles) = tokio::try_join!(
+			self.v1_releases(artist_id, false),
+			self.v1_releases(artist_id, true),
+		)?;
+		if let (Some(mut albums), Some(singles)) = (albums, singles) {
+			if albums.len() + singles.len() > MAX_RELEASES {
+				return Err(incomplete());
+			}
+			if albums.is_empty() {
+				return Ok(singles);
+			}
+			albums.extend(singles);
+			return Ok(albums);
+		}
+		let page = self
+			.artist_releases(artist_id, MAX_RELEASES as u32, 0, None)
+			.await?;
 		if page.total_number_of_items != Some(page.items.len() as i32) {
 			return Err(incomplete());
 		}
@@ -250,6 +405,19 @@ impl TidalApi {
 		offset: u32,
 		singles: Option<bool>,
 	) -> Result<SearchResultItems<Album>, TidalError> {
+		if let Some(single) = singles
+			&& let Some(page) = self
+				.v1_page(
+					Relation::Releases(Some(single)),
+					artist_id,
+					limit,
+					offset,
+					|album: &Album| album.id,
+				)
+				.await?
+		{
+			return Ok(page);
+		}
 		self.relation(
 			Relation::Releases(singles),
 			artist_id,
@@ -271,6 +439,15 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<Track>, TidalError> {
+		if offset.saturating_add(limit) > super::OPENAPI_PAGE_SIZE
+			&& let Some(page) = self
+				.v1_page(Relation::Top, artist_id, limit, offset, |item: &Track| {
+					item.id
+				})
+				.await?
+		{
+			return Ok(page);
+		}
 		self.relation(
 			Relation::Top,
 			artist_id,
@@ -305,6 +482,19 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<RecommendationItem>, TidalError> {
+		if offset.saturating_add(limit) > super::OPENAPI_PAGE_SIZE
+			&& let Some(page) = self
+				.v1_page(
+					Relation::SimilarTracks,
+					track_id,
+					limit,
+					offset,
+					|item: &RecommendationItem| item.track.id,
+				)
+				.await?
+		{
+			return Ok(page);
+		}
 		self.relation(
 			Relation::SimilarTracks,
 			track_id,
@@ -420,7 +610,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn unavailable_editions_are_excluded_before_release_offsets() {
-		let server = MockServer::start(|_| async {
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/artists/123/albums?") {
+				return MockResponse::json(405, "{}");
+			}
 			let mut page = releases(&["ALBUM", "SINGLE", "ALBUM", "EP"]);
 			page["included"][1]["attributes"]["availability"] = json!([]);
 			page["included"][2]["attributes"]
@@ -444,6 +637,9 @@ mod tests {
 	async fn release_listing_rejects_overlaps_and_unfinished_pages() {
 		for mode in ["overlap", "missing", "inconsistent", "complete"] {
 			let server = MockServer::start(move |req: MockRequest| async move {
+				if req.path.starts_with("/artists/123/albums?") {
+					return MockResponse::json(405, "{}");
+				}
 				let last = req.path.contains("page%5Bcursor%5D=second");
 				let mut doc = releases(&["ALBUM"]);
 				doc["meta"] = json!({"total":2});
@@ -479,8 +675,14 @@ mod tests {
 		let calls = Arc::new(AtomicUsize::new(0));
 		let observed = Arc::clone(&calls);
 		let server = MockServer::start(move |req: MockRequest| {
-			observed.fetch_add(1, Ordering::SeqCst);
+			let legacy = req.path.starts_with("/artists/123/albums?");
+			if !legacy {
+				observed.fetch_add(1, Ordering::SeqCst);
+			}
 			async move {
+				if legacy {
+					return MockResponse::json(405, "{}");
+				}
 				assert!(req.path.starts_with("/artists/123/relationships/albums?"));
 				assert!(req.path.contains("albums.artists"));
 				MockResponse::json(
@@ -546,13 +748,183 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn v1_discography_fetches_both_feeds_in_parallel_and_uses_actual_offsets() {
+		let barrier = Arc::new(tokio::sync::Barrier::new(2));
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			let barrier = Arc::clone(&barrier);
+			async move {
+				assert!(req.path.starts_with("/artists/10/albums?"));
+				assert!(req.path.contains("limit=500"));
+				let first = req.path.contains("offset=0");
+				if first {
+					barrier.wait().await;
+				}
+				let page = if req.path.contains("filter=EPSANDSINGLES") {
+					assert!(first);
+					json!({"offset":0,"totalNumberOfItems":1,"items":[{"id":3}]})
+				} else if first {
+					json!({"offset":0,"limit":1,"totalNumberOfItems":2,"items":[{"id":1}]})
+				} else {
+					assert!(req.path.contains("offset=1"));
+					json!({"offset":1,"limit":1,"items":[{"id":2}]})
+				};
+				MockResponse::json(200, page.to_string())
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let albums = tokio::time::timeout(
+			std::time::Duration::from_secs(3),
+			api.get_all_artist_releases(10),
+		)
+		.await
+		.expect("parallel feeds")
+		.expect("all releases");
+		assert!(albums.iter().map(|album| album.id).eq([1, 2, 3]));
+		assert_eq!(calls.load(Ordering::SeqCst), 3);
+	}
+
+	#[tokio::test]
+	async fn incomplete_v1_continuations_never_return_partial_releases() {
+		for second in [
+			r#"{"items":[]}"#,
+			r#"{"items":[{"id":1}]}"#,
+			r#"{"offset":0,"items":[{"id":2}]}"#,
+			r#"{"totalNumberOfItems":3,"items":[{"id":2}]}"#,
+			r#"{"items":[{"id":0}]}"#,
+			r#"{"offset":1}"#,
+		] {
+			let server = MockServer::start(move |req: MockRequest| async move {
+				assert!(req.path.starts_with("/artists/10/albums?"));
+				let body = if req.path.contains("filter=EPSANDSINGLES") {
+					r#"{"items":[]}"#
+				} else if req.path.contains("offset=0") {
+					r#"{"items":[{"id":1}],"totalNumberOfItems":2}"#
+				} else {
+					second
+				};
+				MockResponse::json(200, body)
+			})
+			.await;
+			let api = browsing_api(&server, "US");
+			assert!(
+				matches!(
+					api.get_all_artist_releases(10).await,
+					Err(TidalError::Unexpected(_))
+				),
+				"{second}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn v1_pages_preserve_release_filters_and_large_track_windows() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			let page = if req.path.starts_with("/artists/10/albums?") {
+				assert!(req.path.contains("limit=1"));
+				assert!(req.path.contains("offset=3"));
+				let id = if req.path.contains("filter=EPSANDSINGLES") {
+					7
+				} else {
+					6
+				};
+				json!({"offset":3, "limit":1, "totalNumberOfItems":10, "items":[{"id":id}]})
+			} else if req.path.starts_with("/artists/10/toptracks?") {
+				assert!(req.path.contains("limit=21"));
+				json!({"items":[{"id":4}]})
+			} else {
+				assert!(req.path.starts_with("/tracks/11/recommendations?"));
+				assert!(req.path.contains("limit=2"));
+				assert!(req.path.contains("offset=19"));
+				json!({"items":[{"track":{"id":5}}]})
+			};
+			MockResponse::json(200, page.to_string())
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let albums = api.get_artist_albums(10, 1, 3).await.expect("albums");
+		assert_eq!(
+			(albums.items[0].id, albums.total_number_of_items),
+			(6, Some(10))
+		);
+		assert_eq!(
+			api.get_artist_singles(10, 1, 3).await.expect("EPs").items[0].id,
+			7
+		);
+		assert_eq!(
+			api.get_artist_top_tracks(10, 21, 0)
+				.await
+				.expect("tracks")
+				.items[0]
+				.id,
+			4
+		);
+		assert_eq!(
+			api.get_track_recommendations(11, 2, 19)
+				.await
+				.expect("suggestions")
+				.items[0]
+				.track
+				.id,
+			5
+		);
+	}
+
+	#[tokio::test]
+	async fn unsupported_v1_track_routes_fall_back_to_public_relationships() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				if req.path.starts_with("/artists/10/toptracks?") {
+					return MockResponse::json(404, "{}");
+				}
+				if req.path.starts_with("/tracks/11/recommendations?") {
+					return MockResponse::json(405, "{}");
+				}
+				assert!(
+					req.path.starts_with("/artists/10/relationships/tracks?")
+						|| req
+							.path
+							.starts_with("/tracks/11/relationships/similarTracks?")
+				);
+				MockResponse::json(200, tracks(13, &[4]).to_string())
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		assert_eq!(
+			api.get_artist_top_tracks(10, 21, 0)
+				.await
+				.expect("top")
+				.items[0]
+				.id,
+			4
+		);
+		assert_eq!(
+			api.get_track_recommendations(11, 21, 0)
+				.await
+				.expect("similar")
+				.items[0]
+				.track
+				.id,
+			4
+		);
+		assert_eq!(calls.load(Ordering::SeqCst), 4);
+	}
+
+	#[tokio::test]
 	async fn failed_relationships_never_retry_another_api() {
 		let calls = Arc::new(AtomicUsize::new(0));
 		let observed = Arc::clone(&calls);
 		let server = MockServer::start(move |req: MockRequest| {
 			let call = observed.fetch_add(1, Ordering::SeqCst);
 			async move {
-				assert!(req.path.starts_with("/artists/84/relationships/albums?"));
+				assert!(req.path.starts_with("/artists/84/albums?"));
 				match call {
 					0 => MockResponse::json(429, "{}").with_header("Retry-After", "77"),
 					1 => MockResponse::json(503, "{}"),

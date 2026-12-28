@@ -33,6 +33,27 @@ pub(super) enum SearchScope {
 }
 
 impl SearchScope {
+	fn types(self) -> &'static str {
+		let Self::Music {
+			tracks,
+			artists,
+			albums,
+		} = self
+		else {
+			return "";
+		};
+		match (tracks, artists, albums) {
+			(true, true, true) => "TRACKS,ARTISTS,ALBUMS",
+			(true, true, false) => "TRACKS,ARTISTS",
+			(true, false, true) => "TRACKS,ALBUMS",
+			(false, true, true) => "ARTISTS,ALBUMS",
+			(true, false, false) => "TRACKS",
+			(false, true, false) => "ARTISTS",
+			(false, false, true) => "ALBUMS",
+			(false, false, false) => "",
+		}
+	}
+
 	fn include(self) -> StackStr<160> {
 		let mut include = StackStr::new();
 		match self {
@@ -87,6 +108,38 @@ struct Section {
 	links: Continuation,
 	#[serde(default)]
 	meta: Meta,
+}
+
+fn rejected_types(body: &str) -> bool {
+	body.split([',', '\n']).any(|field| {
+		let words = field
+			.split(|c: char| !c.is_ascii_alphanumeric())
+			.filter(|w| !w.is_empty());
+		if !words.clone().any(|w| w.eq_ignore_ascii_case("types")) {
+			return false;
+		}
+		let mut negated = false;
+		for word in words {
+			if [
+				"unsupported",
+				"invalid",
+				"unknown",
+				"unrecognized",
+				"unexpected",
+				"rejected",
+			]
+			.iter()
+			.any(|reason| word.eq_ignore_ascii_case(reason))
+				|| (negated
+					&& (word.eq_ignore_ascii_case("supported")
+						|| word.eq_ignore_ascii_case("allowed")))
+			{
+				return true;
+			}
+			negated = word.eq_ignore_ascii_case("not");
+		}
+		false
+	})
 }
 
 fn incomplete() -> TidalError {
@@ -316,6 +369,16 @@ impl TidalApi {
 		offset: u32,
 		scope: SearchScope,
 	) -> Result<SearchResult, TidalError> {
+		let error = match self.search_by_offset(query, limit, offset, scope).await {
+			Ok(page) => return Ok(page),
+			Err(error @ TidalError::ApiError(405, _)) => error,
+			Err(TidalError::ApiError(status @ (400 | 422), body))
+				if scope != SearchScope::Mixed && rejected_types(&body) =>
+			{
+				TidalError::ApiError(status, body)
+			}
+			Err(error) => return Err(error),
+		};
 		let max = if scope == SearchScope::Mixed {
 			BATCH_SIZE
 		} else {
@@ -327,7 +390,7 @@ impl TidalApi {
 			|| query.trim().is_empty()
 			|| (query.len() > 256 && query.chars().take(257).count() > 256)
 		{
-			return self.search_by_offset(query, limit, offset).await;
+			return Err(error);
 		}
 		let country = self.session.country_code_arc();
 		let key = SearchCacheKeyRef {
@@ -386,21 +449,24 @@ impl TidalApi {
 		query: &str,
 		limit: u32,
 		offset: u32,
+		scope: SearchScope,
 	) -> Result<SearchResult, TidalError> {
 		let mut limit_buf = IntBuf::new();
 		let mut offset_buf = IntBuf::new();
+		let types = scope.types();
+		let params = [
+			("query", query),
+			("limit", limit_buf.format_u32(limit)),
+			("offset", offset_buf.format_u32(offset)),
+			("types", types),
+		];
+		let params = if types.is_empty() {
+			&params[..3]
+		} else {
+			&params[..]
+		};
 		self.session
-			.request(
-				Method::GET,
-				"/search",
-				Some(&[
-					("query", query),
-					("limit", limit_buf.format_u32(limit)),
-					("offset", offset_buf.format_u32(offset)),
-				]),
-				None,
-				ApiVersion::V1,
-			)
+			.request(Method::GET, "/search", Some(params), None, ApiVersion::V1)
 			.await
 	}
 }
@@ -415,6 +481,16 @@ mod tests {
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
+	#[test]
+	fn type_filter_rejection_requires_a_specific_error() {
+		assert!(rejected_types("Parameter 'types' is not supported"));
+		assert!(rejected_types(r#"{"message":"Invalid TYPES parameter"}"#));
+		assert!(!rejected_types(
+			r#"{"message":"Invalid query","path":"/search?types=TRACKS"}"#
+		));
+		assert!(!rejected_types("Invalid content typeset"));
+	}
+
 	#[tokio::test]
 	async fn music_search_follows_only_requested_cursors_and_refills_overlapping_pages() {
 		use serde_json::json;
@@ -426,11 +502,18 @@ mod tests {
 				observed.fetch_add(1, Ordering::SeqCst);
 			}
 			async move {
+				if r.path.starts_with("/search?") {
+					assert!(r.path.contains("types=ARTISTS"));
+					return MockResponse::json(422, r#"{"message":"Unsupported types filter"}"#);
+				}
 				assert!(r.path.contains("include=artists.profileArt"));
 				let (range, next) = if initial {
 					(1..=20, "A+B/")
 				} else {
-					assert!(r.path.starts_with("/searchResults/opaque/relationships/artists?"));
+					assert!(
+						r.path
+							.starts_with("/searchResults/opaque/relationships/artists?")
+					);
 					if r.path.contains("page%5Bcursor%5D=A%2BB%2F") {
 						(20..=39, "C")
 					} else if r.path.contains("page%5Bcursor%5D=C") {
@@ -440,16 +523,28 @@ mod tests {
 						(59..=60, "")
 					}
 				};
-				let links = range.clone().map(|id| json!({"id":id.to_string(),"type":"artists"})).collect::<Vec<_>>();
-				let entities = range.map(|id| json!({"id":id.to_string(),"type":"artists","attributes":{"name":"Artist"}})).collect::<Vec<_>>();
+				let links = range
+					.clone()
+					.map(|id| json!({"id":id.to_string(),"type":"artists"}))
+					.collect::<Vec<_>>();
+				let entities = range
+					.map(|id| {
+						json!({
+							"id":id.to_string(),"type":"artists","attributes":{"name":"Artist"}
+						})
+					})
+					.collect::<Vec<_>>();
 				let mut page = json!({"data":links,"links":{"meta":{"nextCursor":next}}});
 				if initial {
-					page = json!({"data":[{"type":"searchResults","id":"opaque","relationships":{"artists":page}}]});
+					page = json!({"data":[{
+						"type":"searchResults","id":"opaque","relationships":{"artists":page}
+					}]});
 				}
 				page["included"] = entities.into();
 				MockResponse::json(200, page.to_string())
 			}
-		}).await;
+		})
+		.await;
 		let api = browsing_api(&server, "SEARCH_PAGES");
 		let fetch = |offset| api.search_music("artist search", 20, offset, false, false, true);
 		let first = fetch(0).await.expect("initial page");
@@ -472,37 +567,40 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn music_search_uses_one_backend_per_page_size_across_offsets() {
-		let public = Arc::new(AtomicUsize::new(0));
-		let legacy = Arc::new(AtomicUsize::new(0));
-		let counts = (Arc::clone(&public), Arc::clone(&legacy));
+	async fn music_search_sends_only_requested_types_and_exact_windows_to_v1() {
+		let requests = [
+			(1, 0, true, false, false, "TRACKS"),
+			(5, 1, false, false, true, "ARTISTS"),
+			(10, 15, false, true, false, "ALBUMS"),
+			(20, 40, true, false, true, "TRACKS,ARTISTS"),
+			(60, 60, true, true, false, "TRACKS,ALBUMS"),
+			(61, 61, false, true, true, "ARTISTS,ALBUMS"),
+			(500, 1000, true, true, true, "TRACKS,ARTISTS,ALBUMS"),
+		];
+		let calls = Arc::new(AtomicUsize::new(0));
+		let seen = Arc::clone(&calls);
 		let server = MockServer::start(move |r: MockRequest| {
-			let open = r.path.starts_with("/searchResults?");
-			if open {
-				counts.0.fetch_add(1, Ordering::SeqCst);
-			} else {
-				assert!(r.path.starts_with("/search?"));
-				counts.1.fetch_add(1, Ordering::SeqCst);
-			}
+			let (limit, offset, _, _, _, types) = requests[seen.fetch_add(1, Ordering::SeqCst)];
 			async move {
-				if open {
-					MockResponse::json(200, hydrated_search().to_string())
-				} else {
-					MockResponse::json(200, r#"{"artists":{"items":[]}}"#)
-				}
+				assert!(r.path.starts_with("/search?"));
+				assert!(r.path.contains(&format!("limit={limit}&offset={offset}&")));
+				let url = reqwest::Url::parse(&format!("http://mock{}", r.path)).expect("url");
+				let (_, value) = url
+					.query_pairs()
+					.find(|(k, _)| k == "types")
+					.expect("types");
+				assert_eq!(value, types);
+				MockResponse::json(200, "{}")
 			}
 		})
 		.await;
 		let api = browsing_api(&server, "SEARCH_LIMIT");
-		for limit in [60, 61] {
-			for offset in [0, limit] {
-				api.search_music("large limits", limit, offset, true, true, true)
-					.await
-					.expect("window");
-			}
+		for (limit, offset, tracks, albums, artists, _) in requests {
+			api.search_music("search windows", limit, offset, tracks, albums, artists)
+				.await
+				.expect("window");
 		}
-		assert_eq!(public.load(Ordering::SeqCst), 1);
-		assert_eq!(legacy.load(Ordering::SeqCst), 2);
+		assert_eq!(calls.load(Ordering::SeqCst), requests.len());
 	}
 
 	#[tokio::test]
@@ -512,6 +610,10 @@ mod tests {
 		let server = MockServer::start(move |r: MockRequest| {
 			seen.fetch_add(1, Ordering::SeqCst);
 			async move {
+				if r.path.starts_with("/search?") {
+					assert!(!r.path.contains("types="));
+					return MockResponse::json(405, "{}");
+				}
 				assert!(r.path.contains("countryCode=SEARCH_BATCH"));
 				let mut document = hydrated_search();
 				let included = document["included"].as_array_mut().expect("resources");
@@ -544,7 +646,7 @@ mod tests {
 		assert_eq!(tracks.items[0].album.id, 71602);
 		assert_eq!(tracks.items[0].artist.id, 71601);
 		assert_eq!(tracks.items[0].track_number, 2);
-		assert_eq!(calls.load(Ordering::SeqCst), 2);
+		assert_eq!(calls.load(Ordering::SeqCst), 3);
 	}
 
 	#[tokio::test]
@@ -554,27 +656,28 @@ mod tests {
 		let server = MockServer::start(move |r: MockRequest| {
 			let n = seen.fetch_add(1, Ordering::SeqCst);
 			async move {
-				assert!(r.path.starts_with("/searchResults?"));
-				let url = reqwest::Url::parse(&format!("http://mock{}", r.path)).expect("url");
-				let (_, include) = url
-					.query_pairs()
-					.find(|(k, _)| k == "include")
-					.expect("include");
-				let mut response = hydrated_search();
-				let sections = response["data"][0]["relationships"]
-					.as_object_mut()
-					.expect("results");
-				match n {
+				use serde_json::json;
+				assert!(r.path.starts_with("/search?"));
+				assert!(r.path.contains("limit=1&offset=0"));
+				let track = json!({"id":79603,"title":"Song"});
+				let response = match n {
 					0 => {
-						assert_eq!(include, ALBUMS);
-						sections.retain(|k, _| k == "albums");
+						assert!(r.path.contains("types=ALBUMS"));
+						json!({"albums":{"items":[{"id":79602,"title":"Album"}]}})
 					}
 					1 => {
-						assert_eq!(include, TRACKS);
-						sections.retain(|k, _| k == "tracks");
+						assert!(r.path.contains("types=TRACKS"));
+						json!({"tracks":{"items":[track]}})
 					}
-					_ => assert_eq!(include, MIXED),
-				}
+					_ => {
+						assert!(!r.path.contains("types="));
+						json!({
+							"tracks":{"items":[track]},
+							"playlists":{"items":[{"uuid":"scope-list","title":"List"}]},
+							"videos":{"items":[{"id":79605,"duration":120}]}
+						})
+					}
+				};
 				MockResponse::json(200, response.to_string())
 			}
 		})
@@ -593,7 +696,7 @@ mod tests {
 			.await
 			.expect("lookup")
 			.expect("track");
-		assert_eq!(track.id, 71603);
+		assert_eq!(track.id, 79603);
 		let mixed = api.search_shared(query, 1, 0).await.expect("mixed search");
 		assert_eq!(
 			mixed.playlists.as_ref().expect("list").items[0].title,
@@ -632,13 +735,46 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn unsupported_public_queries_do_not_retry_after_method_rejection() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let seen = Arc::clone(&calls);
+		let server = MockServer::start(move |r: MockRequest| {
+			seen.fetch_add(1, Ordering::SeqCst);
+			async move {
+				assert!(r.path.starts_with("/search?"));
+				MockResponse::json(405, "{}")
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "SEARCH_REJECT");
+		let long = "z".repeat(257);
+		let cases = [
+			("  ", 1, 0),
+			(&long, 1, 0),
+			("music", 0, 0),
+			("music", 21, 0),
+			("music", 10, 501),
+		];
+		for (query, limit, offset) in cases {
+			assert!(matches!(
+				api.search(query, limit, offset).await,
+				Err(TidalError::ApiError(405, _))
+			));
+		}
+		assert_eq!(calls.load(Ordering::SeqCst), cases.len());
+	}
+
+	#[tokio::test]
 	async fn search_does_not_retry_through_another_api_on_upstream_errors() {
-		for status in [401, 403, 429, 503] {
+		for status in [400, 401, 403, 422, 429, 503] {
 			let calls = Arc::new(AtomicUsize::new(0));
 			let observed = Arc::clone(&calls);
-			let server = MockServer::start(move |_: MockRequest| {
+			let server = MockServer::start(move |r: MockRequest| {
 				observed.fetch_add(1, Ordering::SeqCst);
-				async move { MockResponse::json(status, "{}") }
+				async move {
+					assert!(r.path.starts_with("/search?"));
+					MockResponse::json(status, r#"{"message":"Invalid search query"}"#)
+				}
 			})
 			.await;
 			let session = Session::new(
@@ -654,9 +790,10 @@ mod tests {
 			.with_test_endpoints(server.base_url.clone(), server.base_url.clone());
 			let api = TidalApi::new(Arc::new(session), false);
 			let error = api
-				.search("nested search failures", 20, 0)
+				.search_music("nested search failures", 20, 0, true, true, true)
 				.await
 				.expect_err("error");
+			let error = TidalError::from_shared(error);
 			match status {
 				401 => assert!(matches!(error, TidalError::Authentication(_))),
 				429 => assert!(matches!(error, TidalError::RateLimit)),

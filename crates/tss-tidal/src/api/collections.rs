@@ -1,7 +1,7 @@
-use super::TidalApi;
 use super::catalog::Kind;
 use super::openapi::{ALBUM_INCLUDE, ARTIST_INCLUDE, Index, Link, TRACK_INCLUDE, prefixed};
 use super::pagination::{Pager, page};
+use super::{CollectionPage, TidalApi};
 use crate::error::TidalError;
 use crate::favorites::{add_favorite, add_favorite_str, remove_favorite, with_favorite_date};
 use crate::models::{Album, Artist, FavoriteItem, SearchResultItems, Track};
@@ -12,6 +12,8 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq};
 
 const CHANGE_LIMIT: usize = 50;
+const READ_LIMIT: u32 = 500;
+const MAX_PAGES: usize = 512;
 
 struct Collection {
 	root: &'static str,
@@ -145,6 +147,30 @@ impl Acknowledgement {
 	}
 }
 
+struct Reader<T> {
+	collection: &'static Collection,
+	id: fn(&T) -> i64,
+	decode: fn(&Index<'_>, &str) -> Option<T>,
+}
+
+const TRACK_READER: Reader<Track> = Reader {
+	collection: &TRACKS,
+	id: |item| item.id,
+	decode: |index, id| index.track(id),
+};
+
+const ALBUM_READER: Reader<Album> = Reader {
+	collection: &ALBUMS,
+	id: |item| item.id,
+	decode: |index, id| index.album(id),
+};
+
+const ARTIST_READER: Reader<Artist> = Reader {
+	collection: &ARTISTS,
+	id: |item| item.id,
+	decode: |index, id| index.artist(id),
+};
+
 impl TidalApi {
 	pub async fn get_favorite_tracks(
 		&self,
@@ -152,15 +178,12 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<FavoriteItem<Track>>, TidalError> {
-		if self.user_id() != Some(user_id) {
-			return self.user_favorites(&TRACKS, user_id, limit, offset).await;
-		}
-		self.favorites(&TRACKS, limit, offset, |index, id| index.track(id))
+		self.favorites(&TRACK_READER, Some(user_id), limit, offset)
 			.await
 	}
 
 	pub async fn get_all_favorite_tracks(&self) -> Result<Vec<FavoriteItem<Track>>, TidalError> {
-		self.favorites(&TRACKS, i32::MAX as u32, 0, |index, id| index.track(id))
+		self.favorites(&TRACK_READER, self.user_id(), i32::MAX as u32, 0)
 			.await
 			.map(|page| page.items)
 	}
@@ -171,15 +194,12 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<FavoriteItem<Album>>, TidalError> {
-		if self.user_id() != Some(user_id) {
-			return self.user_favorites(&ALBUMS, user_id, limit, offset).await;
-		}
-		self.favorites(&ALBUMS, limit, offset, |index, id| index.album(id))
+		self.favorites(&ALBUM_READER, Some(user_id), limit, offset)
 			.await
 	}
 
 	pub async fn get_all_favorite_albums(&self) -> Result<Vec<FavoriteItem<Album>>, TidalError> {
-		self.favorites(&ALBUMS, i32::MAX as u32, 0, |index, id| index.album(id))
+		self.favorites(&ALBUM_READER, self.user_id(), i32::MAX as u32, 0)
 			.await
 			.map(|page| page.items)
 	}
@@ -190,48 +210,126 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<FavoriteItem<Artist>>, TidalError> {
-		if self.user_id() != Some(user_id) {
-			return self.user_favorites(&ARTISTS, user_id, limit, offset).await;
-		}
-		self.favorites(&ARTISTS, limit, offset, |index, id| index.artist(id))
+		self.favorites(&ARTIST_READER, Some(user_id), limit, offset)
 			.await
 	}
 
 	pub async fn get_all_favorite_artists(&self) -> Result<Vec<FavoriteItem<Artist>>, TidalError> {
-		self.favorites(&ARTISTS, i32::MAX as u32, 0, |index, id| index.artist(id))
+		self.favorites(&ARTIST_READER, self.user_id(), i32::MAX as u32, 0)
 			.await
 			.map(|page| page.items)
 	}
 
-	async fn user_favorites<T: Default + DeserializeOwned>(
+	async fn favorites<T: Default + DeserializeOwned>(
 		&self,
-		collection: &Collection,
-		user_id: i64,
+		reader: &Reader<T>,
+		user_id: Option<i64>,
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<FavoriteItem<T>>, TidalError> {
+		if let Some(user) = user_id {
+			let result = self.user_favorites(reader, user, limit, offset).await;
+			match result {
+				Ok(Some(page)) => return Ok(page),
+				Ok(None) if user_id == self.user_id() => {}
+				Ok(None) => return Err(TidalError::Unexpected("Invalid favorite page".into())),
+				Err(
+					TidalError::ResourceNotFound(..)
+					| TidalError::ApiError(405 | 410, _)
+					| TidalError::Parse(_),
+				) if user_id == self.user_id() => {}
+				Err(error) => return Err(error),
+			}
+		}
+		self.public_favorites(reader.collection, limit, offset, reader.decode)
+			.await
+	}
+
+	async fn user_favorites<T: Default + DeserializeOwned>(
+		&self,
+		reader: &Reader<T>,
+		user_id: i64,
+		limit: u32,
+		offset: u32,
+	) -> Result<Option<SearchResultItems<FavoriteItem<T>>>, TidalError> {
 		let mut path = StackStr::<64>::new();
 		path.push_str("/users/");
 		path.push_i64(user_id);
 		path.push_str("/favorites/");
-		path.push_str(collection.kind);
-		let mut limit_buf = IntBuf::new();
-		let mut offset_buf = IntBuf::new();
-		self.session
-			.request(
-				Method::GET,
-				path.as_str(),
-				Some(&[
-					("limit", limit_buf.format_u32(limit)),
-					("offset", offset_buf.format_u32(offset)),
-				]),
-				None,
-				ApiVersion::V1,
-			)
-			.await
+		path.push_str(reader.collection.kind);
+		let mut items = Vec::new();
+		let mut total = None;
+		let mut consumed = 0u32;
+		for _ in 0..MAX_PAGES {
+			let Some(start) = offset.checked_add(consumed) else {
+				return Ok(None);
+			};
+			let requested = (limit - consumed).clamp(1, READ_LIMIT);
+			let mut limit_buf = IntBuf::new();
+			let mut offset_buf = IntBuf::new();
+			let page = self
+				.session
+				.request::<CollectionPage<FavoriteItem<T>>>(
+					Method::GET,
+					path.as_str(),
+					Some(&[
+						("limit", limit_buf.format_u32(requested)),
+						("offset", offset_buf.format_u32(start)),
+					]),
+					None,
+					ApiVersion::V1,
+				)
+				.await?;
+			if let Some(n) = page.total_number_of_items {
+				if n < 0 || total.is_some_and(|expected| expected != n) {
+					return Ok(None);
+				}
+				total = Some(n);
+			}
+			let width = match page.limit {
+				Some(n) if n > 0 => requested.min(n as u32),
+				None => requested,
+				Some(0) if page.items.is_empty() => requested,
+				_ => return Ok(None),
+			};
+			let received = page.items.len();
+			if page.offset.is_some_and(|n| u32::try_from(n) != Ok(start))
+				|| received > width as usize
+				|| total.is_some_and(|n| received > (n as u32).saturating_sub(start) as usize)
+				|| page
+					.items
+					.iter()
+					.any(|fav| (reader.id)(&fav.item) <= 0 || fav.created.trim().is_empty())
+			{
+				return Ok(None);
+			}
+			if limit > 0 {
+				if items.is_empty() {
+					items = page.items;
+				} else {
+					items.extend(page.items);
+				}
+			}
+			consumed += width;
+			let exhausted = total.map_or(received < width as usize, |n| {
+				start.saturating_add(width) >= n as u32
+			});
+			if consumed >= limit || exhausted {
+				if total.is_none() && exhausted && (start == 0 || received > 0) {
+					total = i32::try_from(start as usize + received).ok();
+				}
+				return Ok(Some(SearchResultItems {
+					items,
+					limit: i32::try_from(limit).ok(),
+					offset: i32::try_from(offset).ok(),
+					total_number_of_items: total,
+				}));
+			}
+		}
+		Ok(None)
 	}
 
-	async fn favorites<T>(
+	async fn public_favorites<T>(
 		&self,
 		collection: &Collection,
 		limit: u32,
@@ -447,6 +545,158 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn short_v1_track_page_uses_raw_total_without_repeating_last_track()
+	-> Result<(), TidalError> {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				assert!(req.path.starts_with("/users/914/favorites/tracks?"));
+				assert!(req.path.contains("limit=500&offset=0"));
+				let items = (1..=23)
+					.map(|id| {
+						serde_json::json!({
+							"item":{"id":id,"title":"Song"},"created":"2023-10-15T02:03:04Z"
+						})
+					})
+					.collect::<Vec<_>>();
+				MockResponse::json(
+					200,
+					serde_json::json!({
+						"offset":0, "limit":500, "totalNumberOfItems":24, "items":items
+					})
+					.to_string(),
+				)
+			}
+		})
+		.await;
+		let api = client(&server, 914);
+		let tracks = api.get_all_favorite_tracks().await?;
+		assert!(tracks.iter().map(|f| f.item.id).eq(1..=23));
+		assert!(tracks.iter().all(|f| f.created == "2023-10-15T02:03:04Z"));
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn v1_album_windows_follow_page_caps_and_keep_title_order() -> Result<(), TidalError> {
+		let server = MockServer::start(|req: MockRequest| async move {
+			assert!(req.path.starts_with("/users/915/favorites/albums?"));
+			if req.path.contains("limit=3&offset=1") {
+				return MockResponse::json(
+					200,
+					r#"{
+					"limit":2,"offset":1,"totalNumberOfItems":7,"items":[
+						{"item":{"id":41,"title":"Blue"},"created":"2025-04-10T00:00:00Z"},
+						{"item":{"id":11,"title":"Green"},"created":"2026-01-01T00:00:00Z"}]}"#,
+				);
+			}
+			assert!(req.path.contains("limit=1&offset=3"));
+			MockResponse::json(
+				200,
+				r#"{
+				"limit":1,"offset":3,"totalNumberOfItems":7,"items":[
+					{"item":{"id":32,"title":"Red"},"created":"2024-03-11T00:00:00Z"}]}"#,
+			)
+		})
+		.await;
+		let page = client(&server, 915).get_favorite_albums(915, 3, 1).await?;
+		assert_eq!(
+			(page.offset, page.limit, page.total_number_of_items),
+			(Some(1), Some(3), Some(7))
+		);
+		assert!(
+			page.items
+				.iter()
+				.map(|f| f.item.title.as_str())
+				.eq(["Blue", "Green", "Red"])
+		);
+		assert_eq!(page.items[1].created, "2026-01-01T00:00:00Z");
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn v1_favorites_advance_over_unavailable_slots_and_stop_on_exhaustion()
+	-> Result<(), TidalError> {
+		let server = MockServer::start(|req: MockRequest| async move {
+			assert!(req.path.starts_with("/users/916/favorites/tracks?"));
+			let body = if req.path.contains("offset=0") {
+				r#"{"limit":2,"offset":0,"totalNumberOfItems":5,
+					"items":[{"item":{"id":11},"created":"2024-04-22"}]}"#
+			} else if req.path.contains("offset=2") {
+				r#"{"limit":2,"offset":2,"totalNumberOfItems":5,"items":[]}"#
+			} else {
+				assert!(req.path.contains("offset=4"));
+				r#"{"limit":2,"offset":4,"totalNumberOfItems":5,
+					"items":[{"item":{"id":12},"created":"2024-04-21"}]}"#
+			};
+			MockResponse::json(200, body)
+		})
+		.await;
+		let tracks = client(&server, 916).get_all_favorite_tracks().await?;
+		assert!(tracks.iter().map(|f| f.item.id).eq([11, 12]));
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn malformed_v1_continuation_restarts_with_public_collection() -> Result<(), TidalError> {
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/users/917/favorites/artists?") {
+				if req.path.contains("offset=0") {
+					return MockResponse::json(
+						200,
+						r#"{"limit":1,"totalNumberOfItems":2,
+						"items":[{"item":{"id":6,"name":"Old"},"created":"2024-04-20"}]}"#,
+					);
+				}
+				assert!(req.path.contains("offset=1"));
+				return MockResponse::json(200, r#"{"offset":1,"totalNumberOfItems":2}"#);
+			}
+			assert!(
+				req.path
+					.starts_with("/userCollectionArtists/me/relationships/items?")
+			);
+			MockResponse::json(
+				200,
+				r#"{
+				"data":[{"type":"artists","id":"8","meta":{"addedAt":"2023-04-10"}}],
+				"included":[{"type":"artists","id":"8","attributes":{"name":"Band"}}]}"#,
+			)
+		})
+		.await;
+		let artists = client(&server, 917).get_all_favorite_artists().await?;
+		assert_eq!(artists.len(), 1);
+		assert_eq!(artists[0].item.id, 8);
+		assert_eq!(artists[0].created, "2023-04-10");
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn v1_favorite_access_and_transient_errors_do_not_trigger_public_requests() {
+		for status in [401, 403, 429, 503] {
+			let calls = Arc::new(AtomicUsize::new(0));
+			let observed = Arc::clone(&calls);
+			let server = MockServer::start(move |req: MockRequest| {
+				observed.fetch_add(1, Ordering::SeqCst);
+				async move {
+					assert!(req.path.starts_with("/users/918/favorites/albums?"));
+					MockResponse::json(status, "{}")
+				}
+			})
+			.await;
+			let api = client(&server, 918);
+			api.session
+				.options
+				.write()
+				.expect("options")
+				.max_http_retries = Some(0);
+			assert!(api.get_all_favorite_albums().await.is_err());
+			assert_eq!(calls.load(Ordering::SeqCst), 1);
+		}
+	}
+
+	#[tokio::test]
 	async fn collection_pages_preserve_order_dates_and_total_across_windows()
 	-> Result<(), TidalError> {
 		let calls = Arc::new(AtomicUsize::new(0));
@@ -455,6 +705,9 @@ mod tests {
 			observed.fetch_add(1, Ordering::SeqCst);
 			async move {
 				assert_eq!(req.method, "GET");
+				if req.path.starts_with("/users/77/favorites/artists?") {
+					return MockResponse::json(405, "{}");
+				}
 				assert_eq!(req.headers["accept"], "application/vnd.api+json");
 				if req.path.starts_with("/userCollectionArtists/me?") {
 					assert!(!req.path.contains("include"));
@@ -519,13 +772,16 @@ mod tests {
 		let empty = api.get_favorite_artists(77, 2, 20).await?;
 		assert!(empty.items.is_empty());
 		assert_eq!(empty.total_number_of_items, Some(4));
-		assert_eq!(calls.load(Ordering::SeqCst), 8);
+		assert_eq!(calls.load(Ordering::SeqCst), 12);
 		Ok(())
 	}
 
 	#[tokio::test]
 	async fn favorite_tracks_decode_album_and_artist_relationships() -> Result<(), TidalError> {
 		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/users/75/favorites/tracks?") {
+				return MockResponse::json(404, "{}");
+			}
 			assert!(
 				req.path
 					.starts_with("/userCollectionTracks/me/relationships/items?")
@@ -604,6 +860,9 @@ mod tests {
 	#[tokio::test]
 	async fn missing_favorite_data_never_returns_a_partial_library() {
 		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/users/88/favorites/albums?") {
+				return MockResponse::json(200, r#"{"items":[{}]}"#);
+			}
 			assert!(
 				req.path
 					.starts_with("/userCollectionAlbums/me/relationships/items?")

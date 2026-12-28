@@ -1,6 +1,8 @@
 use super::openapi::{Document, Index, Link, Replacement, Resource, TRACK_INCLUDE, prefixed};
 use super::pagination::{Pager, page};
-use super::{TidalApi, best_artwork_url_owned, encode_path_segment, playlist_public};
+use super::{
+	CollectionPage, TidalApi, best_artwork_url_owned, encode_path_segment, playlist_public,
+};
 use crate::error::TidalError;
 use crate::models::{
 	MixEndpointResponse, MixIncluded, MixPlaylistInfo, MixPlaylistResource, Playlist,
@@ -16,6 +18,7 @@ use std::sync::{Arc, LazyLock};
 
 const MAX_MIX_CONTINUATIONS: usize = 32;
 const MAX_PLAYLIST_CONTINUATIONS: usize = 512;
+const V1_PAGE_SIZE: u32 = 1_000;
 
 #[derive(Deserialize)]
 struct PlaylistDocument {
@@ -68,6 +71,26 @@ fn playlist_track(index: &Index<'_>, id: &str) -> Result<Track, TidalError> {
 	index
 		.track(id)
 		.ok_or_else(|| TidalError::Unexpected("Missing Tidal playlist track".into()))
+}
+
+fn valid_playlist_track(track: &Track) -> bool {
+	track.id > 0
+		&& !track.title.trim().is_empty()
+		&& track.duration > 0
+		&& track.track_number > 0
+		&& track.volume_number > 0
+		&& track.album.id > 0
+		&& !track.album.title.trim().is_empty()
+		&& std::iter::once(&track.artist)
+			.chain(&track.artists)
+			.chain(&track.album.artist)
+			.chain(track.album.artists.iter().flatten())
+			.all(|artist| artist.id > 0 && !artist.name.trim().is_empty())
+}
+
+fn shared_track(mut track: Track) -> Arc<Track> {
+	track.shrink_for_cache();
+	Arc::new(track)
 }
 
 #[derive(Serialize)]
@@ -494,12 +517,124 @@ impl TidalApi {
 		}
 	}
 
+	async fn v1_playlist_tracks<T>(
+		&self,
+		playlist_id: &str,
+		limit: u32,
+		offset: u32,
+		mut expected: Option<i32>,
+		map: impl Fn(Track) -> T,
+	) -> Result<Option<SearchResultItems<T>>, TidalError> {
+		let mut path = playlist_path(playlist_id, false)?;
+		path.push_str("/tracks");
+		let mut items = Vec::new();
+		let mut next = offset;
+		for _ in 0..=MAX_PLAYLIST_CONTINUATIONS {
+			let requested = V1_PAGE_SIZE.min(limit - (next - offset));
+			let mut limit_buf = IntBuf::new();
+			let mut offset_buf = IntBuf::new();
+			let result = self
+				.session
+				.request::<CollectionPage<Track>>(
+					Method::GET,
+					path.as_str(),
+					Some(&[
+						("limit", limit_buf.format_u32(requested)),
+						("offset", offset_buf.format_u32(next)),
+					]),
+					None,
+					ApiVersion::V1,
+				)
+				.await;
+			let page = match result {
+				Ok(page) => page,
+				Err(
+					TidalError::Parse(_)
+					| TidalError::ResourceNotFound(..)
+					| TidalError::ApiError(400 | 404 | 405 | 410 | 422 | 501, _),
+				) => return Ok(None),
+				Err(error) => return Err(error),
+			};
+			let (Some(total), Some(start), Some(cap)) =
+				(page.total_number_of_items, page.offset, page.limit)
+			else {
+				return Ok(None);
+			};
+			if total < 0
+				|| expected.is_some_and(|n| n != total)
+				|| u32::try_from(start) != Ok(next)
+				|| cap <= 0
+			{
+				return Ok(None);
+			}
+			expected = Some(total);
+			let remaining = (total as u32).saturating_sub(next);
+			let received = page.items.len();
+			if received > requested.min(cap as u32).min(remaining) as usize
+				|| (received == 0 && remaining != 0)
+				|| !page.items.iter().all(valid_playlist_track)
+			{
+				return Ok(None);
+			}
+			let tracks = page.items.into_iter().map(&map);
+			if items.is_empty() {
+				items = tracks.collect();
+				items.reserve((remaining.min(limit).min(10_000) as usize).saturating_sub(received));
+			} else {
+				items.extend(tracks);
+			}
+			next += received as u32;
+			if next >= total as u32 || next - offset == limit {
+				return Ok(Some(SearchResultItems {
+					items,
+					limit: i32::try_from(limit).ok(),
+					offset: i32::try_from(offset).ok(),
+					total_number_of_items: Some(total),
+				}));
+			}
+		}
+		Ok(None)
+	}
+
+	pub(super) async fn fetch_large_playlist_tracks(
+		&self,
+		playlist: &Playlist,
+	) -> Result<Vec<Arc<Track>>, TidalError> {
+		if let Some(page) = self
+			.v1_playlist_tracks(
+				&playlist.uuid,
+				u32::MAX,
+				0,
+				Some(playlist.number_of_tracks),
+				shared_track,
+			)
+			.await?
+		{
+			return Ok(page.items);
+		}
+		let tracks = self.fetch_playlist_tracks(&playlist.uuid).await?;
+		if usize::try_from(playlist.number_of_tracks) != Ok(tracks.len()) {
+			return Err(TidalError::Unexpected(
+				"Tidal playlist length changed".into(),
+			));
+		}
+		Ok(tracks)
+	}
+
 	pub async fn get_playlist_tracks(
 		&self,
 		playlist_id: &str,
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<Track>, TidalError> {
+		if limit != 0
+			&& offset.saturating_add(limit) > super::OPENAPI_PAGE_SIZE
+			&& let Some(page) = self
+				.v1_playlist_tracks(playlist_id, limit, offset, None, std::convert::identity)
+				.await?
+		{
+			return Ok(page);
+		}
 		let path = playlist_path(playlist_id, true)?;
 		let mut items = Vec::with_capacity(limit.min(64) as usize);
 		let end = (offset as usize).saturating_add(limit as usize);
@@ -538,9 +673,7 @@ impl TidalApi {
 			&track_params(),
 			usize::MAX,
 			|_, link, index| {
-				let mut track = playlist_track(index, &link.id)?;
-				track.shrink_for_cache();
-				tracks.push(Arc::new(track));
+				tracks.push(shared_track(playlist_track(index, &link.id)?));
 				Ok(())
 			},
 		)
@@ -1190,9 +1323,200 @@ mod tests {
 		json!({"data":data,"links":links,"included":included}).to_string()
 	}
 
+	fn v1_page(offset: u32, limit: u32, total: u32, ids: &[i64]) -> Value {
+		let items: Vec<_> = ids
+			.iter()
+			.map(|id| {
+				json!({
+					"id": id, "title": "Track", "duration": 86, "explicit": false,
+					"trackNumber": 3, "volumeNumber": 1,
+					"artist": {"id": 10, "name": "Artist"},
+					"artists": [{"id": 10, "name": "Artist"}],
+					"album": {"id": 20, "title": "Record"}
+				})
+			})
+			.collect();
+		json!({"offset":offset,"limit":limit,"totalNumberOfItems":total,"items":items})
+	}
+
+	#[tokio::test]
+	async fn large_playlist_reads_every_track_in_one_request() -> Result<(), TidalError> {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::Relaxed);
+			async move {
+				assert_eq!(req.method, "GET");
+				assert_eq!(req.headers["authorization"], "Bearer tok");
+				assert!(req.path.starts_with("/playlists/p%2B1/tracks?"));
+				assert!(req.path.ends_with("&limit=1000&offset=0"));
+				let ids = (0..574).map(|i| 10 + i % 73).collect::<Vec<_>>();
+				MockResponse::json(200, v1_page(0, 1000, 574, &ids).to_string())
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "GB");
+		let playlist = Playlist {
+			uuid: "p+1".into(),
+			number_of_tracks: 574,
+			..Default::default()
+		};
+		let tracks = api.fetch_large_playlist_tracks(&playlist).await?;
+		assert!(
+			tracks
+				.iter()
+				.map(|track| track.id)
+				.eq((0..574).map(|i| 10 + i % 73))
+		);
+		assert_eq!(calls.load(Ordering::Relaxed), 1);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn large_playlist_windows_follow_received_counts_and_stop_at_the_requested_end()
+	-> Result<(), TidalError> {
+		let server = MockServer::start(|req: MockRequest| async move {
+			assert!(req.path.starts_with("/playlists/p/tracks?"));
+			let page = if req.path.ends_with("&limit=3&offset=21") {
+				v1_page(21, 2, 99, &[4])
+			} else if req.path.ends_with("&limit=2&offset=22") {
+				v1_page(22, 2, 99, &[6, 4])
+			} else if req.path.ends_with("&limit=1000&offset=0") {
+				v1_page(0, 2, 3, &[6, 4])
+			} else {
+				assert!(req.path.ends_with("&limit=1000&offset=2"));
+				v1_page(2, 2, 3, &[6])
+			};
+			MockResponse::json(200, page.to_string())
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let page = api.get_playlist_tracks("p", 3, 21).await?;
+		assert_eq!(page.total_number_of_items, Some(99));
+		assert_eq!(page.limit, Some(3));
+		assert_eq!(page.offset, Some(21));
+		assert!(page.items.iter().map(|track| track.id).eq([4, 6, 4]));
+		let all = api.get_all_playlist_tracks("p").await?;
+		assert!(all.iter().map(|track| track.id).eq([6, 4, 6]));
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn invalid_large_playlist_pages_restart_without_mixing_or_caching_partial_tracks()
+	-> Result<(), TidalError> {
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.contains("/relationships/items?") {
+				return MockResponse::json(
+					200,
+					playlist_page(req.path.contains("page%5Bcursor%5D=next")),
+				);
+			}
+			assert!(req.path.contains("/tracks?"));
+			let page = if req.path.ends_with("&offset=0") {
+				v1_page(0, 2, 3, &[97025134, 97025135])
+			} else {
+				assert!(req.path.ends_with("&offset=2"));
+				match req.path.split('/').nth(2) {
+					Some("total") => v1_page(2, 2, 4, &[3]),
+					Some("offset") => v1_page(0, 2, 3, &[3]),
+					Some("empty") => v1_page(2, 2, 3, &[]),
+					Some("overflow") => v1_page(2, 2, 3, &[3, 4]),
+					Some("malformed") => json!({"items":null}),
+					Some("missing") => json!({"items":[],"limit":2,"offset":2}),
+					Some("artist") => {
+						let mut page = v1_page(2, 2, 3, &[3]);
+						page["items"][0]["artist"]["name"] = json!(" ");
+						page
+					}
+					_ => v1_page(2, 2, 3, &[0]),
+				}
+			};
+			MockResponse::json(200, page.to_string())
+		})
+		.await;
+		let api = browsing_api(&server, "GB");
+		for id in [
+			"total",
+			"offset",
+			"empty",
+			"overflow",
+			"malformed",
+			"missing",
+			"artist",
+			"id",
+		] {
+			let playlist = Playlist {
+				uuid: id.into(),
+				number_of_tracks: 3,
+				..Default::default()
+			};
+			let tracks = api.fetch_large_playlist_tracks(&playlist).await?;
+			assert!(tracks.iter().map(|track| track.id).eq([2, 1, 2]), "{id}");
+		}
+		assert!(!super::super::TRACK_CACHE.contains_key(&97025134));
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn stale_playlist_summaries_reject_mismatched_complete_lists() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/playlists/p/tracks?") {
+				return MockResponse::json(200, v1_page(0, 1000, 1, &[6]).to_string());
+			}
+			assert!(req.path.starts_with("/playlists/p/relationships/items?"));
+			MockResponse::json(
+				200,
+				playlist_page(req.path.contains("page%5Bcursor%5D=next")),
+			)
+		})
+		.await;
+		let api = browsing_api(&server, "GB");
+		let playlist = Playlist {
+			uuid: "p".into(),
+			number_of_tracks: 24,
+			..Default::default()
+		};
+		assert!(matches!(
+			api.fetch_large_playlist_tracks(&playlist).await,
+			Err(TidalError::Unexpected(_))
+		));
+	}
+
+	#[tokio::test]
+	async fn large_playlist_reads_never_retry_denials_or_unsafe_paths_via_openapi() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::Relaxed);
+			async move {
+				if req.path.starts_with("/playlists/denied/tracks?") {
+					MockResponse::json(403, "{}")
+				} else {
+					assert!(req.path.starts_with("/playlists/throttled/tracks?"));
+					MockResponse::json(429, "{}").with_header("Retry-After", "120")
+				}
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "GB");
+		assert!(matches!(
+			api.get_all_playlist_tracks("denied").await,
+			Err(TidalError::ApiError(403, _))
+		));
+		assert!(matches!(
+			api.get_all_playlist_tracks("throttled").await,
+			Err(TidalError::RateLimitAfter(_))
+		));
+		assert!(api.get_all_playlist_tracks("../bad").await.is_err());
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
+	}
+
 	#[tokio::test]
 	async fn playlist_track_windows_follow_link_order_skip_videos_and_preserve_duplicates() {
 		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/playlists/p/tracks?") {
+				return MockResponse::json(405, "{}");
+			}
 			assert_openapi(&req);
 			assert!(req.path.starts_with("/playlists/p/relationships/items?"));
 			assert!(req.path.contains("include=items%2Citems.artists"));
@@ -1268,6 +1592,9 @@ mod tests {
 	#[tokio::test]
 	async fn unavailable_tracks_keep_missing_artist_ids_and_playlist_positions() {
 		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/playlists/p/tracks?") {
+				return MockResponse::json(405, "{}");
+			}
 			assert!(req.path.contains("replaceMedia=items"));
 			let mut page: Value = serde_json::from_str(&playlist_page(false)).expect("playlist");
 			page["links"] = json!({});
@@ -1289,6 +1616,9 @@ mod tests {
 	#[tokio::test]
 	async fn unresolved_playlist_tracks_error_instead_of_shifting_positions() {
 		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/playlists/p/tracks?") {
+				return MockResponse::json(405, "{}");
+			}
 			if req.path.contains("page%5Bcursor%5D=next") {
 				return MockResponse::json(
 					200,
