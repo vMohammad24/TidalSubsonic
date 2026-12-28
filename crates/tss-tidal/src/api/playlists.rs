@@ -289,6 +289,12 @@ struct PlaylistFields<'a> {
 	access_type: Option<&'static str>,
 }
 
+#[derive(Default)]
+struct PlaylistChanges {
+	remove: Vec<Occurrence>,
+	keep: Vec<String>,
+}
+
 #[derive(Serialize)]
 struct Occurrence {
 	r#type: &'static str,
@@ -738,7 +744,33 @@ impl TidalApi {
 		self.bulk_mix(id).await.ok().flatten().map(MixSource::Live)
 	}
 
-	async fn prime_mix_tracks(&self, mut ids: Vec<i64>, rows: &MixRows) -> Result<(), TidalError> {
+	pub async fn ensure_playlist_tracks(
+		&self,
+		ids: impl Iterator<Item = i64>,
+	) -> Result<(), TidalError> {
+		let missing: HashSet<_> = ids.filter(|id| !TRACK_CACHE.contains_key(id)).collect();
+		if missing.len() > 1 {
+			let rows = MixRows::default();
+			stream::iter(missing.iter().copied())
+				.chunks(BATCH_SIZE)
+				.map(Ok)
+				.try_for_each_concurrent(MIX_TRACK_BATCHES, |page| {
+					self.prime_playlist_tracks(page, &rows)
+				})
+				.await?;
+		}
+		stream::iter(missing)
+			.filter(|id| std::future::ready(!TRACK_CACHE.contains_key(id)))
+			.map(Ok)
+			.try_for_each_concurrent(MIX_CONCURRENCY, |id| self.get_track_arc(id).map_ok(drop))
+			.await
+	}
+
+	async fn prime_playlist_tracks(
+		&self,
+		mut ids: Vec<i64>,
+		rows: &MixRows,
+	) -> Result<(), TidalError> {
 		let mut gates = Vec::with_capacity(ids.len());
 		let mut pending = Vec::new();
 		while !ids.is_empty() {
@@ -871,7 +903,7 @@ impl TidalApi {
 		})
 		.try_for_each_concurrent(MIX_TRACK_BATCHES, |mut ids| {
 			ids.retain(|&id| allows(id));
-			self.prime_mix_tracks(ids, &rows)
+			self.prime_playlist_tracks(ids, &rows)
 		});
 		let ((mut detail, order, ready), ()) = tokio::try_join!(detail, tracks)?;
 		let (stored, order) = match order {
@@ -1359,13 +1391,21 @@ impl TidalApi {
 		result.map(|_| ())
 	}
 
-	async fn append_tracks<S: AsRef<str>>(&self, path: &str, ids: &[S]) -> Result<(), TidalError> {
+	async fn append_tracks<S: AsRef<str>>(
+		&self,
+		path: &str,
+		ids: &[S],
+		originals: &HashSet<&str>,
+		added: &mut Vec<Occurrence>,
+	) -> Result<(), TidalError> {
 		if ids.iter().any(|id| id.as_ref().trim().is_empty()) {
 			return Err(TidalError::Unexpected(
 				"Empty Tidal playlist track id".into(),
 			));
 		}
+		let mut requested = 0;
 		for batch in ids.chunks(MUTATION_BATCH) {
+			requested += batch.len();
 			let body = AddPayload {
 				data: AddTracks(batch),
 				meta: AddOptions {
@@ -1376,16 +1416,43 @@ impl TidalApi {
 				.session
 				.request_json(Method::POST, path, None, &body, ApiVersion::OpenApi)
 				.await?;
-			if result.meta.is_some_and(|meta| !meta.skipped.is_empty())
-				|| result.data.len() != batch.len()
-				|| result
-					.data
-					.iter()
-					.zip(batch)
-					.any(|(entry, id)| entry.kind != "tracks" || entry.id != id.as_ref())
-			{
+			let skipped = result.meta.map_or(0, |meta| meta.skipped.len());
+			let count = result.data.len();
+			let mut pending = batch.iter();
+			let mut matched = true;
+			for entry in result.data {
+				if entry.kind != "tracks" || !pending.any(|id| id.as_ref() == entry.id) {
+					matched = false;
+					continue;
+				}
+				let Some(item_id) = entry
+					.meta
+					.item_id
+					.filter(|id| !id.is_empty() && id.len() <= 36)
+				else {
+					continue;
+				};
+				if originals.contains(item_id.as_str()) {
+					matched = false;
+					continue;
+				}
+				added.push(Occurrence {
+					r#type: "tracks",
+					id: entry.id,
+					meta: OccurrenceMeta { item_id },
+				});
+			}
+			if !matched || count + skipped != batch.len() {
 				return Err(TidalError::Unexpected(
 					"Incomplete Tidal playlist addition".into(),
+				));
+			}
+			if skipped > 0 {
+				if added.len() + skipped == requested {
+					return Err(TidalError::ApiError(400, "Invalid song ID".into()));
+				}
+				return Err(TidalError::Unexpected(
+					"Missing Tidal playlist addition receipts".into(),
 				));
 			}
 		}
@@ -1397,21 +1464,19 @@ impl TidalApi {
 		playlist_id: &str,
 		track_ids: &[S],
 	) -> Result<(), TidalError> {
-		let path = playlist_path(playlist_id, true)?;
-		let result = self.append_tracks(path.as_str(), track_ids).await;
-		if !track_ids.is_empty() {
-			self.forget_playlist_tracks(playlist_id).await;
-		}
-		result
+		self.edit_playlist_tracks(playlist_id, Some(&[]), track_ids, ALL_TRACKS)
+			.await
 	}
 
 	async fn playlist_occurrences(
 		&self,
 		path: &str,
+		indices: Option<&[u32]>,
 		allows: Option<impl Fn(&Track) -> bool>,
-	) -> Result<Vec<Occurrence>, TidalError> {
-		let mut occurrences = Vec::new();
-		let mut hidden = Vec::new();
+	) -> Result<PlaylistChanges, TidalError> {
+		let mut changes = PlaylistChanges::default();
+		let mut positions = indices.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
+		let mut visible = 0u32;
 		let params = allows.as_ref().map(|_| track_params());
 		self.walk_playlist_links(
 			path,
@@ -1428,7 +1493,13 @@ impl TidalApi {
 				if let Some(allows) = &allows
 					&& !allows(&playlist_track(index, &link.id)?)
 				{
-					hidden.push(item_id);
+					changes.keep.push(item_id);
+					return Ok(());
+				}
+				let selected = positions.as_mut().is_none_or(|ids| ids.remove(&visible));
+				visible += 1;
+				if !selected {
+					changes.keep.push(item_id);
 					return Ok(());
 				}
 				let id = match link.meta.replacement {
@@ -1442,7 +1513,7 @@ impl TidalApi {
 					}
 					_ => link.id,
 				};
-				occurrences.push(Occurrence {
+				changes.remove.push(Occurrence {
 					r#type: "tracks",
 					id,
 					meta: OccurrenceMeta { item_id },
@@ -1451,18 +1522,10 @@ impl TidalApi {
 			},
 		)
 		.await?;
-		let mut seen = HashSet::with_capacity(occurrences.len() + hidden.len());
-		if occurrences
-			.iter()
-			.map(|entry| &entry.meta.item_id)
-			.chain(&hidden)
-			.any(|item_id| !seen.insert(item_id))
-		{
-			return Err(TidalError::Unexpected(
-				"Repeated Tidal playlist occurrence".into(),
-			));
+		if positions.is_some_and(|ids| !ids.is_empty()) {
+			return Err(TidalError::ApiError(400, "Invalid song index".into()));
 		}
-		Ok(occurrences)
+		Ok(changes)
 	}
 
 	async fn delete_occurrences(
@@ -1497,7 +1560,7 @@ impl TidalApi {
 		playlist_id: &str,
 		indices: &[u32],
 	) -> Result<(), TidalError> {
-		self.remove_playlist_indices(playlist_id, indices, ALL_TRACKS)
+		self.update_playlist_tracks(playlist_id, indices, &[], ALL_TRACKS)
 			.await
 	}
 
@@ -1507,36 +1570,19 @@ impl TidalApi {
 		indices: &[u32],
 		allows: impl Fn(&Track) -> bool,
 	) -> Result<(), TidalError> {
-		self.remove_playlist_indices(playlist_id, indices, Some(allows))
+		self.update_playlist_tracks(playlist_id, indices, &[], Some(allows))
 			.await
 	}
 
-	async fn remove_playlist_indices(
+	pub async fn update_playlist_tracks(
 		&self,
 		playlist_id: &str,
 		indices: &[u32],
+		additions: &[String],
 		allows: Option<impl Fn(&Track) -> bool>,
 	) -> Result<(), TidalError> {
-		let path = playlist_path(playlist_id, true)?;
-		if indices.is_empty() {
-			return Ok(());
-		}
-		let mut entries = self.playlist_occurrences(path.as_str(), allows).await?;
-		let positions: HashSet<_> = indices.iter().map(|&i| i as usize).collect();
-		if positions.iter().any(|&i| i >= entries.len()) {
-			return Err(TidalError::Unexpected(
-				"Invalid Tidal playlist track index".into(),
-			));
-		}
-		let mut index = 0;
-		entries.retain(|_| {
-			let selected = positions.contains(&index);
-			index += 1;
-			selected
-		});
-		let result = self.delete_occurrences(path.as_str(), &entries).await;
-		self.forget_playlist_tracks(playlist_id).await;
-		result
+		self.edit_playlist_tracks(playlist_id, Some(indices), additions, allows)
+			.await
 	}
 
 	pub async fn replace_playlist_tracks<S: AsRef<str>>(
@@ -1544,11 +1590,64 @@ impl TidalApi {
 		playlist_id: &str,
 		track_ids: &[S],
 	) -> Result<(), TidalError> {
+		self.edit_playlist_tracks(playlist_id, None, track_ids, ALL_TRACKS)
+			.await
+	}
+
+	async fn edit_playlist_tracks<S: AsRef<str>>(
+		&self,
+		playlist_id: &str,
+		indices: Option<&[u32]>,
+		additions: &[S],
+		allows: Option<impl Fn(&Track) -> bool>,
+	) -> Result<(), TidalError> {
 		let path = playlist_path(playlist_id, true)?;
-		let entries = self.playlist_occurrences(path.as_str(), ALL_TRACKS).await?;
-		let result = match self.append_tracks(path.as_str(), track_ids).await {
-			Ok(()) => self.delete_occurrences(path.as_str(), &entries).await,
-			Err(error) => Err(error),
+		let path = path.as_str();
+		let changes = if let Some([]) = indices {
+			if additions.is_empty() {
+				return Ok(());
+			}
+			PlaylistChanges::default()
+		} else {
+			self.playlist_occurrences(path, indices, allows).await?
+		};
+		let mut originals = HashSet::with_capacity(changes.remove.len() + changes.keep.len());
+		if changes
+			.remove
+			.iter()
+			.map(|entry| entry.meta.item_id.as_str())
+			.chain(changes.keep.iter().map(String::as_str))
+			.any(|item_id| !originals.insert(item_id))
+		{
+			return Err(TidalError::Unexpected(
+				"Repeated Tidal playlist occurrence".into(),
+			));
+		}
+		let mut added = Vec::with_capacity(additions.len());
+		let mut result = self
+			.append_tracks(path, additions, &originals, &mut added)
+			.await;
+		if added
+			.iter()
+			.any(|entry| !originals.insert(entry.meta.item_id.as_str()))
+		{
+			added.sort_unstable_by(|a, b| a.meta.item_id.cmp(&b.meta.item_id));
+			added.dedup_by(|a, b| a.meta.item_id == b.meta.item_id);
+			result = Err(TidalError::Unexpected(
+				"Repeated Tidal playlist addition".into(),
+			));
+		}
+		let result = match result {
+			Ok(()) => self.delete_occurrences(path, &changes.remove).await,
+			Err(error) => match self.delete_occurrences(path, &added).await {
+				Ok(()) => Err(error),
+				Err(failure) => {
+					tracing::warn!(%failure, "Failed to roll back Tidal playlist additions");
+					Err(TidalError::Unexpected(
+						"Incomplete Tidal playlist rollback".into(),
+					))
+				}
+			},
 		};
 		self.forget_playlist_tracks(playlist_id).await;
 		result
@@ -2207,6 +2306,41 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn playlist_validation_batches_unique_misses_and_rejects_unresolved_tracks() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::Relaxed);
+			async move {
+				if call == 0 {
+					assert!(req.path.starts_with("/tracks?"));
+					assert!(req.path.contains("99800811"));
+					assert_eq!(req.path.matches("99800812").count(), 1);
+					return MockResponse::json(
+						200,
+						mix_track_document(&[99800811, 99800812]).to_string(),
+					);
+				}
+				assert!(req.path.starts_with("/tracks/99800813?"));
+				MockResponse::json(404, "{}")
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		for _ in 0..2 {
+			api.ensure_playlist_tracks([99800811, 99800812, 99800812].into_iter())
+				.await
+				.expect("valid playlist");
+		}
+		assert!(
+			api.ensure_playlist_tracks([99800811, 99800813].into_iter())
+				.await
+				.is_err()
+		);
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
+	}
+
+	#[tokio::test]
 	async fn mix_reads_recheck_shared_upgrades_and_retry_only_sparse_tracks() {
 		let calls = Arc::new(AtomicUsize::new(0));
 		let observed = Arc::clone(&calls);
@@ -2232,7 +2366,7 @@ mod tests {
 			owner
 		});
 		let rows = MixRows::default();
-		let refresh = api.prime_mix_tracks(ids.to_vec(), &rows);
+		let refresh = api.prime_playlist_tracks(ids.to_vec(), &rows);
 		tokio::pin!(refresh);
 		tokio::select! {
 			biased;
@@ -3211,6 +3345,150 @@ mod tests {
 			.await
 			.expect("visible index");
 		assert_eq!(calls.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
+	async fn combined_edits_validate_visible_indices_before_appending_and_remove_originals_last() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				match (call, req.method.as_str()) {
+					(0 | 1, "GET") => {
+						let mut page: Value =
+							serde_json::from_str(&playlist_page(false)).expect("page");
+						page["links"] = json!({});
+						for (i, id) in ["hidden", "video", "old"].iter().enumerate() {
+							page["data"][i]["meta"] = json!({"itemId":id});
+						}
+						MockResponse::json(200, page.to_string())
+					}
+					(2, "POST") => MockResponse::json(
+						200,
+						r#"{"data":[
+						{"id":"1","type":"tracks","meta":{"itemId":"new"}}]}"#,
+					),
+					(3, "DELETE") => {
+						let body: Value = serde_json::from_str(&req.body).expect("removed");
+						assert_eq!(
+							body,
+							json!({"data":[{"id":"1","type":"tracks","meta":{"itemId":"old"}}]})
+						);
+						MockResponse::json(204, "")
+					}
+					_ => panic!("unexpected playlist request"),
+				}
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let visible = Some(|track: &Track| track.id != 2);
+		let additions = [String::from("1")];
+		assert!(matches!(
+			api.update_playlist_tracks("p", &[0, 1], &additions, visible).await,
+			Err(TidalError::ApiError(400, message)) if message == "Invalid song index"
+		));
+		api.update_playlist_tracks("p", &[0, 0], &additions, visible)
+			.await
+			.expect("edited");
+		assert_eq!(calls.load(Ordering::SeqCst), 4);
+	}
+
+	#[tokio::test]
+	async fn skipped_songs_only_roll_back_new_occurrences_and_require_confirmed_cleanup() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				match req.method.as_str() {
+					"GET" => MockResponse::json(
+						200,
+						r#"{"data":[
+						{"id":"1","type":"tracks","meta":{"itemId":"old"}}]}"#,
+					),
+					"POST" => {
+						let item = if req.path.starts_with("/playlists/reused/") {
+							"old"
+						} else {
+							"new"
+						};
+						MockResponse::json(
+							200,
+							json!({
+								"data":[{"id":"1","type":"tracks","meta":{"itemId":item}}],
+								"meta":{"skipped":[{"id":"9","type":"tracks","reason":"NOT_FOUND"}]}
+							})
+							.to_string(),
+						)
+					}
+					"DELETE" => {
+						assert!(matches!(call, 2 | 5));
+						let body: Value = serde_json::from_str(&req.body).expect("rollback");
+						assert_eq!(
+							body,
+							json!({"data":[{"id":"1","type":"tracks","meta":{"itemId":"new"}}]})
+						);
+						if req.path.starts_with("/playlists/failure/") {
+							return MockResponse::json(503, "{}");
+						}
+						MockResponse::json(204, "")
+					}
+					_ => panic!("unexpected playlist request"),
+				}
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let additions = [String::from("9"), String::from("1")];
+		assert!(matches!(
+			api.update_playlist_tracks("p", &[0], &additions, ALL_TRACKS).await,
+			Err(TidalError::ApiError(400, message)) if message == "Invalid song ID"
+		));
+		for id in ["failure", "reused"] {
+			assert!(matches!(
+				api.replace_playlist_tracks(id, &additions).await,
+				Err(TidalError::Unexpected(_))
+			));
+		}
+		assert_eq!(calls.load(Ordering::SeqCst), 8);
+	}
+
+	#[tokio::test]
+	async fn a_later_batch_failure_rolls_back_all_confirmed_playlist_additions() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				let entries = (0..MUTATION_BATCH)
+					.map(|i| {
+						json!({
+							"id":"1","type":"tracks","meta":{"itemId":format!("added-{i:02}")}
+						})
+					})
+					.collect::<Vec<_>>();
+				match (call, req.method.as_str()) {
+					(0, "POST") => MockResponse::json(200, json!({"data":entries}).to_string()),
+					(1, "POST") => MockResponse::json(503, "{}"),
+					(2, "DELETE") => {
+						let body: Value = serde_json::from_str(&req.body).expect("rollback");
+						assert_eq!(body, json!({"data":entries}));
+						MockResponse::json(204, "")
+					}
+					_ => panic!("unexpected playlist request"),
+				}
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		assert!(
+			api.add_tracks_to_playlist("p", &["1"; MUTATION_BATCH + 1])
+				.await
+				.is_err()
+		);
+		assert_eq!(calls.load(Ordering::SeqCst), 3);
 	}
 
 	#[tokio::test]
