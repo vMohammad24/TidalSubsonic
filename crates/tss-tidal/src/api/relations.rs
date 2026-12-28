@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
-const BULK_ALBUM_SIZE: u32 = super::OPENAPI_PAGE_SIZE * 2;
+const INLINE_TRACK_LIMIT: u32 = super::OPENAPI_PAGE_SIZE * 2;
 const RELEASE_PAGE_SIZE: u32 = 500;
 const MAX_RELEASE_PAGES: usize = 512;
 const MAX_RELEASES: usize = RELEASE_PAGE_SIZE as usize * MAX_RELEASE_PAGES;
@@ -181,7 +181,8 @@ impl TidalApi {
 				.and_then(|album| album.number_of_tracks);
 			if (prefer_bulk
 				|| offset >= super::OPENAPI_PAGE_SIZE
-				|| (end > BULK_ALBUM_SIZE && expected.is_some_and(|n| n > BULK_ALBUM_SIZE as i32)))
+				|| (end > INLINE_TRACK_LIMIT
+					&& expected.is_some_and(|n| n > INLINE_TRACK_LIMIT as i32)))
 				&& let Some(page) = self
 					.v1_ordered_tracks(TrackSource::Album(album_id), limit, offset, expected, &map)
 					.await? && (!prefer_bulk
@@ -454,13 +455,22 @@ impl TidalApi {
 		.await
 	}
 
+	fn prefer_bulk_tracks(&self, limit: u32, offset: u32) -> bool {
+		let window = if offset == 0 && self.track_metadata.is_some() {
+			INLINE_TRACK_LIMIT
+		} else {
+			super::OPENAPI_PAGE_SIZE
+		};
+		offset.saturating_add(limit) > window
+	}
+
 	pub async fn get_artist_top_tracks(
 		&self,
 		artist_id: i64,
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<Track>, TidalError> {
-		if offset.saturating_add(limit) > super::OPENAPI_PAGE_SIZE
+		if self.prefer_bulk_tracks(limit, offset)
 			&& let Some(page) = self
 				.v1_page(Relation::Top, artist_id, limit, offset, |item: &Track| {
 					item.id
@@ -503,7 +513,7 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<RecommendationItem>, TidalError> {
-		if offset.saturating_add(limit) > super::OPENAPI_PAGE_SIZE
+		if self.prefer_bulk_tracks(limit, offset)
 			&& let Some(page) = self
 				.v1_page(
 					Relation::SimilarTracks,
@@ -971,6 +981,36 @@ mod tests {
 				.id,
 			5
 		);
+	}
+
+	#[tokio::test]
+	async fn ranked_reads_with_inline_credits_use_public_pages_through_forty_tracks() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			let page = if req.path.starts_with("/artists/10/toptracks?") {
+				assert!(req.path.contains("limit=41"));
+				json!({"items":[{"id":42}]})
+			} else if req.path.starts_with("/tracks/11/recommendations?") {
+				assert!(req.path.contains("limit=41"));
+				json!({"items":[{"track":{"id":42}}]})
+			} else {
+				assert!(req.path.contains("/relationships/"));
+				assert!(req.path.contains("credits.artist"));
+				tracks(13, &[41])
+			};
+			MockResponse::json(200, page.to_string())
+		})
+		.await;
+		let mut api = browsing_api(&server, "US");
+		api.track_metadata = Some(|_, _, _| {});
+		for (limit, expected) in [(40, 41), (41, 42)] {
+			let top = api.get_artist_top_tracks(10, limit, 0).await.expect("top");
+			let similar = api
+				.get_track_recommendations(11, limit, 0)
+				.await
+				.expect("similar");
+			assert_eq!(top.items[0].id, expected);
+			assert_eq!(similar.items[0].track.id, expected);
+		}
 	}
 
 	#[tokio::test]
