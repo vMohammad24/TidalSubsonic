@@ -16,6 +16,8 @@ pub(super) const ALBUM_INCLUDE: &str = "artists,coverArt,genres";
 pub(super) const TRACK_INCLUDE: &str = "artists,albums.artists,albums.coverArt,genres,credits";
 pub(super) const ARTIST_INCLUDE: &str = "profileArt,roles";
 pub(super) const ALBUM_DETAILS: &str = "artists.profileArt,coverArt,genres";
+pub(super) const ALBUM_TRACK_DETAILS: &str =
+	"artists.profileArt,coverArt,genres,items.genres,items.credits";
 pub(super) const TRACK_DETAILS: &str =
 	"artists.profileArt,albums.artists.profileArt,albums.coverArt,genres,credits";
 
@@ -27,8 +29,13 @@ impl TidalApi {
 		include: &'static str,
 		decode: impl FnOnce(&Index<'_>, Resource) -> Option<T>,
 	) -> Result<T, TidalError> {
-		let params = [("include", include), ("includeLinkage", "credits.artist")];
-		let fields = if self.track_metadata.is_some() && include == TRACK_DETAILS {
+		let linkage = match include {
+			TRACK_DETAILS => "credits.artist",
+			ALBUM_TRACK_DETAILS => "items.credits.artist,items.albums",
+			_ => "",
+		};
+		let params = [("include", include), ("includeLinkage", linkage)];
+		let fields = if self.track_metadata.is_some() && !linkage.is_empty() {
 			2
 		} else {
 			1
@@ -520,6 +527,24 @@ impl<'a> Index<'a> {
 		)
 	}
 
+	pub(super) fn remember_album_tracks(&self, album: &Album) {
+		let Some((api, sink)) = self.sink else { return };
+		for resource in self.resources.values() {
+			if let Some(id) = resource.numeric_id("tracks")
+				&& let Some(rel) = resource.relationships.as_deref()
+				&& rel
+					.albums
+					.data
+					.iter()
+					.any(|link| link.kind == "albums" && link.id.parse::<i64>() == Ok(album.id))
+			{
+				sink(api, id, &|| {
+					self.track_fields(&resource.attributes, rel, album)
+				});
+			}
+		}
+	}
+
 	fn track_fields(&self, a: &Attributes, rel: &Relationships, album: &Album) -> Option<Metadata> {
 		let mut metadata = Metadata {
 			created_at: Some(Arc::from(a.created_at.as_deref()?)),
@@ -864,6 +889,69 @@ pub(super) mod tests {
 		});
 		data["id"] = json!(id.to_string());
 		json!({"data":data,"included":included}).to_string()
+	}
+
+	#[tokio::test]
+	async fn direct_album_opens_share_header_credits_and_check_bulk_counts() {
+		use crate::api::relations::fixtures::{tracks, v1_tracks};
+		static READS: AtomicUsize = AtomicUsize::new(0);
+		fn receive(_: &TidalApi, id: i64, read: &dyn Fn() -> Option<Metadata>) {
+			if id == 40
+				&& let Some(fields) = read()
+			{
+				assert_eq!(fields.credits[0].artist_id.as_deref(), Some("55"));
+				assert_eq!(fields.album_artists[0].1.as_ref(), "Example Band");
+				READS.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+		for (id, count) in [(872309, 2), (872310, 3)] {
+			let calls = Arc::new(AtomicUsize::new(0));
+			let observed = Arc::clone(&calls);
+			let server = MockServer::start(move |req: MockRequest| {
+				observed.fetch_add(1, Ordering::Relaxed);
+				async move {
+					let page = if req.path.contains("/tracks?") {
+						v1_tracks(id, 0, 1000, 2, &[40, 41])
+					} else if req.path.contains("/relationships/items?") {
+						assert_eq!(count, 3);
+						tracks(id, &[40, 41, 42])
+					} else {
+						assert!(req.path.contains("items.credits.artist"));
+						assert!(req.path.contains("items.genres"));
+						let mut doc: serde_json::Value =
+							serde_json::from_str(&sample("albums", id)).expect("album");
+						doc["data"]["attributes"]["numberOfTrackItems"] = json!(count);
+						for item in doc["included"].as_array_mut().expect("resources") {
+							match item["type"].as_str() {
+								Some("tracks") => {
+									item["relationships"]["albums"]["data"][0]["id"] =
+										json!(id.to_string());
+									item["attributes"]["createdAt"] = json!("2020-01-01T00:00:00Z");
+								}
+								Some("credits") => {
+									item["relationships"] =
+										json!({"artist":{"data":{"type":"artists","id":"55"}}});
+								}
+								_ => {}
+							}
+						}
+						doc
+					};
+					MockResponse::json(200, page.to_string())
+				}
+			})
+			.await;
+			let mut api = browsing_api(&server, "US");
+			Arc::get_mut(&mut api.session).expect("session").user_id = Some(872309);
+			api.track_metadata = Some(receive);
+			let (album, tracks) = api.album_with_tracks(id).await.expect("album and tracks");
+			assert_eq!(album.id, id);
+			assert!(tracks.iter().map(|t| t.id).eq(40..40 + count));
+			let (_, cached) = api.album_with_tracks(id).await.expect("cached");
+			assert!(Arc::ptr_eq(&tracks, &cached));
+			assert_eq!(calls.load(Ordering::Relaxed), count as usize);
+		}
+		assert_eq!(READS.load(Ordering::Relaxed), 2);
 	}
 
 	#[tokio::test]

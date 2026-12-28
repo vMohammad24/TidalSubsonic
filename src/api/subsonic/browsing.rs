@@ -1806,10 +1806,7 @@ async fn album_response(
 ) -> Result<SubsonicResponseWrapper, AppError> {
 	let api = &ctx.tidal_api;
 	let (album, tracks) = if ctx.visibility.is_empty() {
-		tokio::try_join!(
-			async { api.get_album_arc(album_id).await.map_err(Arc::new) },
-			api.album_tracks_arc(album_id)
-		)?
+		api.album_with_tracks(album_id).await?
 	} else {
 		let album = api.get_album_arc(album_id).await?;
 		if !ctx.visibility.allows_album(&album) {

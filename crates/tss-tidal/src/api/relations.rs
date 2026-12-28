@@ -171,6 +171,7 @@ impl TidalApi {
 		album_id: i64,
 		limit: u32,
 		offset: u32,
+		prefer_bulk: bool,
 		map: impl Fn(Track) -> T,
 	) -> Result<SearchResultItems<T>, TidalError> {
 		let end = offset.saturating_add(limit);
@@ -178,11 +179,17 @@ impl TidalApi {
 			let expected = super::ALBUM_CACHE
 				.get(&album_id)
 				.and_then(|album| album.number_of_tracks);
-			if (offset >= super::OPENAPI_PAGE_SIZE
+			if (prefer_bulk
+				|| offset >= super::OPENAPI_PAGE_SIZE
 				|| (end > BULK_ALBUM_SIZE && expected.is_some_and(|n| n > BULK_ALBUM_SIZE as i32)))
 				&& let Some(page) = self
 					.v1_ordered_tracks(TrackSource::Album(album_id), limit, offset, expected, &map)
+					.await? && (!prefer_bulk
+				|| self
+					.get_album_arc(album_id)
 					.await?
+					.number_of_tracks
+					.is_none_or(|n| page.total_number_of_items == Some(n)))
 			{
 				return Ok(page);
 			}
@@ -214,7 +221,7 @@ impl TidalApi {
 		offset: u32,
 	) -> Result<SearchResultItems<Track>, TidalError> {
 		let mut page = self
-			.album_tracks_page(album_id, limit, offset, std::convert::identity)
+			.album_tracks_page(album_id, limit, offset, false, std::convert::identity)
 			.await?;
 		if page.total_number_of_items.is_none() {
 			page.total_number_of_items = page
@@ -228,9 +235,10 @@ impl TidalApi {
 	pub(super) async fn fetch_album_tracks(
 		&self,
 		album_id: i64,
+		prefer_bulk: bool,
 	) -> Result<Vec<Arc<Track>>, TidalError> {
 		let page = self
-			.album_tracks_page(album_id, 10_000, 0, shared_track)
+			.album_tracks_page(album_id, 10_000, 0, prefer_bulk, shared_track)
 			.await?;
 		if page.total_number_of_items != Some(page.items.len() as i32) {
 			return Err(incomplete());
@@ -623,7 +631,7 @@ mod tests {
 		})
 		.await;
 		let page = browsing_api(&server, "US")
-			.fetch_album_tracks(album_id)
+			.fetch_album_tracks(album_id, false)
 			.await?;
 		assert!(page.iter().map(|track| track.id).eq((1..=41).rev()));
 		Ok(())

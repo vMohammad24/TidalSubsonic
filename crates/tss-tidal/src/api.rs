@@ -569,6 +569,14 @@ impl TidalApi {
 	}
 
 	pub async fn get_album_arc(&self, album_id: i64) -> Result<Arc<Album>, TidalError> {
+		self.album_details(album_id, false).await
+	}
+
+	async fn album_details(
+		&self,
+		album_id: i64,
+		with_tracks: bool,
+	) -> Result<Arc<Album>, TidalError> {
 		self.get_cached_entity_arc(
 			"album",
 			&ALBUM_CACHE,
@@ -581,8 +589,18 @@ impl TidalApi {
 				self.open_entity(
 					path.as_str(),
 					album_id,
-					openapi::ALBUM_DETAILS,
-					|index, data| index.decode_album(data),
+					if with_tracks {
+						openapi::ALBUM_TRACK_DETAILS
+					} else {
+						openapi::ALBUM_DETAILS
+					},
+					|index, data| {
+						let album = index.decode_album(data)?;
+						if with_tracks {
+							index.remember_album_tracks(&album);
+						}
+						Some(album)
+					},
 				)
 				.await
 			},

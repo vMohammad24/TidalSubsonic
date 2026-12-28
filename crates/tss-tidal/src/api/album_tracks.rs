@@ -279,9 +279,22 @@ impl TidalApi {
 		Ok(page.tracks)
 	}
 
+	pub async fn album_with_tracks(
+		&self,
+		album_id: i64,
+	) -> Result<(Arc<super::Album>, Tracks), Arc<TidalError>> {
+		let bulk = self.track_metadata.is_some() && !super::ALBUM_CACHE.contains_key(&album_id);
+		tokio::try_join!(
+			async { self.album_details(album_id, bulk).await.map_err(Arc::new) },
+			self.ordered_tracks(Listing::Album(album_id), None, false, || {
+				self.fetch_album_tracks(album_id, bulk)
+			})
+		)
+	}
+
 	pub async fn album_tracks_arc(&self, album_id: i64) -> Result<Tracks, Arc<TidalError>> {
 		self.ordered_tracks(Listing::Album(album_id), None, false, || {
-			self.fetch_album_tracks(album_id)
+			self.fetch_album_tracks(album_id, false)
 		})
 		.await
 	}
