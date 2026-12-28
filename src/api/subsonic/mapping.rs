@@ -723,37 +723,6 @@ fn map_track(
 	song
 }
 
-pub(crate) fn map_tidal_tracks_batch(
-	tracks: impl IntoIterator<Item = TidalTrack>,
-	subsonic_ctx: &SubsonicContext,
-	album_attrs: Option<&TidalAlbum>,
-	cache_missing: bool,
-) -> Vec<Song> {
-	let iter = tracks.into_iter();
-	let mut result = Vec::with_capacity(iter.size_hint().0);
-	let starred_lookup = subsonic_ctx.starred_lookup();
-	let starred = starred_lookup.read();
-	for track in iter {
-		if cache_missing && !TRACK_CACHE.contains_key(&track.id) {
-			let cached = track.into_cached_arc();
-			result.push(map_tidal_track_ref_with_starred(
-				&cached,
-				&starred,
-				album_attrs,
-				None,
-			));
-		} else {
-			result.push(map_tidal_track_into_subsonic_with_starred(
-				track,
-				&starred,
-				album_attrs,
-				None,
-			));
-		}
-	}
-	result
-}
-
 pub(crate) fn map_tidal_tracks_ref_batch<T: Borrow<TidalTrack>>(
 	tracks: impl IntoIterator<Item = T>,
 	subsonic_ctx: &SubsonicContext,

@@ -517,24 +517,12 @@ impl TidalApi {
 				tokio::join!(
 					async {
 						for fav_track_id in &favorite_track_ids {
-							if let Ok(recs) =
-								api.get_track_recommendations(*fav_track_id, 20, 0).await
-							{
-								for rec in recs.items {
-									rec.track.cache_owned();
-								}
-							}
+							let _ = api.track_recommendations_arc(*fav_track_id, 20).await;
 						}
 					},
 					async {
 						for fav_artist_id in &favorite_artist_ids {
-							if let Ok(tracks) =
-								api.get_artist_top_tracks(*fav_artist_id, 20, 0).await
-							{
-								for track in tracks.items {
-									track.cache_owned();
-								}
-							}
+							let _ = api.artist_top_tracks_arc(*fav_artist_id, 20).await;
 						}
 					},
 				);

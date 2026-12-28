@@ -21,8 +21,7 @@ use crate::tidal::api::{ALBUM_CACHE, ARTIST_CACHE, GenrePage, TRACK_CACHE};
 use crate::tidal::error::TidalError;
 use crate::tidal::manager::TidalClientManager;
 use crate::tidal::models::entities::{
-	Album as TidalAlbum, Artist as TidalArtist, Category, RecommendationItem, SearchResultItems,
-	Track,
+	Album as TidalAlbum, Artist as TidalArtist, Category, SearchResultItems, Track,
 };
 use crate::util::http_client::QsQuery;
 use actix_web::{Responder, web};
@@ -275,21 +274,20 @@ pub async fn get_top_songs(
 
 	let mut resp = SubsonicResponseWrapper::ok();
 	let song = if let Some(artist_id) = artist_id.filter(|_| count > 0) {
-		let top_tracks = match api.get_artist_top_tracks(artist_id, count, 0).await {
+		let top_tracks = match api.artist_top_tracks_arc(artist_id, count).await {
 			Ok(page) => page,
 			Err(error) => {
 				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
 			}
 		};
-		mapping::map_tidal_tracks_batch(
+		mapping::map_tidal_tracks_ref_batch(
 			top_tracks
-				.items
-				.into_iter()
+				.iter()
+				.map(Arc::as_ref)
 				.filter(|track| subsonic_ctx.visibility.allows_track(track))
 				.take(count as usize),
 			&subsonic_ctx,
 			None,
-			true,
 		)
 	} else {
 		Vec::new()
@@ -323,11 +321,11 @@ async fn recommendations(
 	ctx: &SubsonicContext,
 	id: i64,
 	limit: u32,
-) -> Result<SearchResultItems<RecommendationItem>, TidalError> {
+) -> Result<Arc<[Arc<Track>]>, TidalError> {
 	let api = &ctx.tidal_api;
 	let not_found = || TidalError::ResourceNotFound("song".into(), id.to_string());
 	if is_track_seed(&ctx.visibility, id, api.get_track_arc(id)).await? {
-		match api.get_track_recommendations(id, limit, 0).await {
+		match api.track_recommendations_arc(id, limit).await {
 			Err(TidalError::ResourceNotFound(..)) => {}
 			result => return result,
 		}
@@ -345,7 +343,7 @@ async fn recommendations(
 		.into_iter()
 		.find(|track| track.id > 0 && track.id != id && ctx.visibility.allows_track(track))
 		.ok_or_else(not_found)?;
-	api.get_track_recommendations(seed.id, limit, 0).await
+	api.track_recommendations_arc(seed.id, limit).await
 }
 
 pub async fn get_similar_songs(
@@ -374,16 +372,14 @@ pub async fn get_similar_songs(
 				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
 			}
 		};
-		mapping::map_tidal_tracks_batch(
+		mapping::map_tidal_tracks_ref_batch(
 			recommendations
-				.items
-				.into_iter()
-				.map(|rec| rec.track)
+				.iter()
+				.map(Arc::as_ref)
 				.filter(|track| subsonic_ctx.visibility.allows_track(track))
 				.take(limit as usize),
 			&subsonic_ctx,
 			None,
-			true,
 		)
 	};
 

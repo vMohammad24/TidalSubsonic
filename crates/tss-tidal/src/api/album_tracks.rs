@@ -22,6 +22,8 @@ type CacheKey = (i64, Arc<str>, Listing);
 enum Listing {
 	Album(i64),
 	Playlist(Uuid),
+	Top(i64, u32),
+	Recommendations(i64, u32),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -245,6 +247,8 @@ impl TidalApi {
 		let name = match listing {
 			Listing::Album(_) => "album_tracks",
 			Listing::Playlist(_) => "playlist_tracks",
+			Listing::Top(..) => "top_tracks",
+			Listing::Recommendations(..) => "recommendations",
 		};
 		if let Some(page) = LISTS.get(&key).await {
 			if usable(&page) {
@@ -280,6 +284,41 @@ impl TidalApi {
 			self.fetch_album_tracks(album_id)
 		})
 		.await
+	}
+
+	pub async fn artist_top_tracks_arc(
+		&self,
+		artist_id: i64,
+		limit: u32,
+	) -> Result<Tracks, TidalError> {
+		self.ordered_tracks(Listing::Top(artist_id, limit), None, false, || async {
+			let page = self.get_artist_top_tracks(artist_id, limit, 0).await?;
+			Ok(page.items.into_iter().map(shared_track).collect())
+		})
+		.await
+		.map_err(TidalError::from_shared)
+	}
+
+	pub async fn track_recommendations_arc(
+		&self,
+		track_id: i64,
+		limit: u32,
+	) -> Result<Tracks, TidalError> {
+		self.ordered_tracks(
+			Listing::Recommendations(track_id, limit),
+			None,
+			false,
+			|| async {
+				let page = self.get_track_recommendations(track_id, limit, 0).await?;
+				Ok(page
+					.items
+					.into_iter()
+					.map(|item| shared_track(item.track))
+					.collect())
+			},
+		)
+		.await
+		.map_err(TidalError::from_shared)
 	}
 
 	pub async fn playlist_tracks_arc(
@@ -589,6 +628,61 @@ mod tests {
 			.await
 			.expect("edit");
 		assert!(!LISTS.contains_key(&key));
+	}
+
+	#[tokio::test]
+	async fn ranked_tracks_share_requests_without_mixing_sources_sizes_or_accounts() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::Relaxed);
+			async move {
+				let ids = if req.path.contains("/similarTracks?") {
+					[91402, 91401]
+				} else {
+					assert!(req.path.contains("/relationships/tracks?"));
+					[91401, 91402]
+				};
+				MockResponse::json(200, track_page(91404, &ids).to_string())
+			}
+		})
+		.await;
+		let api = album_api(&server, "US", 877897);
+		let (first, second) = tokio::try_join!(
+			api.artist_top_tracks_arc(91403, 2),
+			api.artist_top_tracks_arc(91403, 2)
+		)
+		.expect("top tracks");
+		assert!(Arc::ptr_eq(&first, &second));
+		assert_eq!(first[0].id, 91401);
+		let similar = api
+			.track_recommendations_arc(91403, 2)
+			.await
+			.expect("similar");
+		assert_eq!(similar[0].id, 91402);
+		let repeat = api
+			.track_recommendations_arc(91403, 2)
+			.await
+			.expect("repeat");
+		assert!(Arc::ptr_eq(&similar, &repeat));
+		assert_eq!(
+			api.artist_top_tracks_arc(91403, 1)
+				.await
+				.expect("one")
+				.len(),
+			1
+		);
+		for other in [
+			album_api(&server, "GB", 877897),
+			album_api(&server, "US", 877899),
+		] {
+			let other = other
+				.artist_top_tracks_arc(91403, 2)
+				.await
+				.expect("isolated");
+			assert!(!Arc::ptr_eq(&first, &other));
+		}
+		assert_eq!(calls.load(Ordering::Relaxed), 5);
 	}
 
 	#[tokio::test]
