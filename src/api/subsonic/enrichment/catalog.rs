@@ -20,6 +20,13 @@ static PERMITS: Semaphore = Semaphore::const_new(8);
 const LIST_WAIT: Duration = Duration::from_millis(160);
 const LIST_FILL: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Request {
+	Detail,
+	AlbumList,
+	Playlist,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Scope {
 	account: i64,
@@ -220,7 +227,7 @@ pub(super) async fn prime_songs(api: &TidalApi, ids: impl Iterator<Item = i64>) 
 		.await;
 }
 
-pub(super) async fn load(api: &TidalApi, ids: &Ids, album_list: bool) -> HashMap<Key, Fields> {
+pub(super) async fn load(api: &TidalApi, ids: &Ids, mode: Request) -> HashMap<Key, Fields> {
 	let mut result = HashMap::new();
 	if !ids.needs_catalog.contains(&true) {
 		return result;
@@ -256,7 +263,12 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids, album_list: bool) -> HashMap
 	if hits == lookups {
 		return result;
 	}
-	if album_list {
+	if mode == Request::Playlist {
+		let (scope, pending) = &missing[ItemKind::Song as usize];
+		fill_list(api, scope, pending);
+		return result;
+	}
+	if mode == Request::AlbumList {
 		let (scope, pending) = &missing[ItemKind::Album as usize];
 		if pending.is_empty() {
 			return result;
@@ -276,7 +288,7 @@ pub(super) async fn load(api: &TidalApi, ids: &Ids, album_list: bool) -> HashMap
 	}
 	for (scope, pending) in missing {
 		let mut lookup = (scope, 0);
-		let capped = album_list && pending.len() == MAX_IDS_PER_KIND;
+		let capped = mode == Request::AlbumList && pending.len() == MAX_IDS_PER_KIND;
 		let refresh = if capped {
 			ids.catalog(lookup.0.kind)
 		} else {
@@ -320,6 +332,39 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn large_playlists_use_ready_fields_without_waiting_for_the_next_batch() {
+		let mut session = Session::new(SessionOptions::default(), None);
+		session.user_id = Some(973122);
+		let api = TidalApi::new(Arc::new(session), false);
+		let scope = Scope {
+			account: 973122,
+			country: api.catalog_country(),
+			kind: ItemKind::Song,
+		};
+		let mut ids = Ids::default();
+		ids.history[ItemKind::Song as usize] = vec![11, 12];
+		ids.needs_catalog[ItemKind::Song as usize] = true;
+		CATALOG.insert((scope.clone(), 11), Fields::Empty);
+		let queue = batch::Queue::for_scope(&scope);
+		let tickets = queue.subscribe(&[12]);
+		let (release, resume) = tokio::sync::oneshot::channel();
+		tickets[0].schedule(Instant::now() + LIST_FILL, |_| async move {
+			resume.await.expect("resume fill");
+			CATALOG.insert((scope, 12), Fields::Empty);
+		});
+		let result = timeout(LIST_WAIT, load(&api, &ids, Request::Playlist))
+			.await
+			.expect("cached fields available before the fill");
+		assert!(result.contains_key(&(ItemKind::Song, 11)));
+		assert!(!result.contains_key(&(ItemKind::Song, 12)));
+		release.send(()).expect("fill still running");
+		timeout(Duration::from_secs(1), tickets[0].wait_for_fill())
+			.await
+			.expect("fill completes");
+		assert_eq!(load(&api, &ids, Request::Playlist).await.len(), 2);
+	}
+
+	#[tokio::test]
 	async fn oversized_lists_skip_priming_and_pick_up_concurrent_fills_beyond_the_cap() {
 		let mut session = Session::new(SessionOptions::default(), None);
 		session.user_id = Some(973102);
@@ -345,7 +390,7 @@ mod tests {
 		let mut ids = Ids::default();
 		ids.history[ItemKind::Album as usize] = page;
 		ids.needs_catalog[ItemKind::Album as usize] = true;
-		let result = load(&api, &ids, true).await;
+		let result = load(&api, &ids, Request::AlbumList).await;
 		assert!(result.contains_key(&(ItemKind::Album, last)));
 	}
 
@@ -372,7 +417,10 @@ mod tests {
 		});
 		let _prefetch = prime_album_list(&api, &[11, 12]);
 		let (first, second) = timeout(Duration::from_secs(1), async {
-			tokio::join!(load(&api, &ids, true), load(&api, &ids, true))
+			tokio::join!(
+				load(&api, &ids, Request::AlbumList),
+				load(&api, &ids, Request::AlbumList)
+			)
 		})
 		.await
 		.expect("list wait is bounded");
@@ -386,7 +434,7 @@ mod tests {
 			.await
 			.expect("fill completes");
 		assert!(tickets[0].done.initialized());
-		assert_eq!(load(&api, &ids, true).await.len(), 2);
+		assert_eq!(load(&api, &ids, Request::AlbumList).await.len(), 2);
 	}
 
 	#[tokio::test]

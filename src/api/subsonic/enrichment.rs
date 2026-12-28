@@ -9,7 +9,7 @@ use super::models::{
 	Album, Artist, ArtistNode, Directory, ItemStats, Song, SubsonicResponseWrapper,
 };
 use crate::db::library::{ItemKind, ItemState};
-use crate::tidal::api::TidalApi;
+use crate::tidal::api::{OPENAPI_PAGE_SIZE, TidalApi};
 use fields::Fields;
 pub(super) use read_ahead::remember_albums;
 use std::collections::HashMap;
@@ -141,10 +141,22 @@ impl SubsonicResponseWrapper {
 			return;
 		}
 		let [songs, albums, artists] = &ids.history;
-		let album_list = self.response.album_list.is_some() || self.response.album_list2.is_some();
+		let request = if self.response.album_list.is_some() || self.response.album_list2.is_some() {
+			catalog::Request::AlbumList
+		} else if !ctx.use_playlists
+			&& self
+				.response
+				.playlist
+				.as_ref()
+				.is_some_and(|list| list.song_count > OPENAPI_PAGE_SIZE as i32)
+		{
+			catalog::Request::Playlist
+		} else {
+			catalog::Request::Detail
+		};
 		let (state, catalog) = tokio::join!(
 			db.item_state(&ctx.user, songs, albums, artists),
-			catalog::load(&ctx.tidal_api, &ids, album_list),
+			catalog::load(&ctx.tidal_api, &ids, request),
 		);
 		let states = match state {
 			Ok(rows) => rows
