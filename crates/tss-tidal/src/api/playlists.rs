@@ -10,11 +10,13 @@ use crate::models::{
 };
 use crate::session::ApiVersion;
 use crate::stack_buf::{IntBuf, StackStr};
+use futures_util::stream::{self, StreamExt};
 use reqwest::Method;
 use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+const MIX_CONCURRENCY: usize = 4;
 const MAX_MIX_CONTINUATIONS: usize = 32;
 const MAX_PLAYLIST_CONTINUATIONS: usize = 512;
 
@@ -255,18 +257,11 @@ impl TidalApi {
 				MixIncluded::Unknown => {}
 			}
 		}
-		let mut mixes = Vec::with_capacity(playlists.len());
-		let mut pending = playlists
-			.into_iter()
-			.map(|pl| self.mix_summary(pl, &covers, &lengths));
-		while let Some(first) = pending.next() {
-			if let Some(second) = pending.next() {
-				let (a, b) = tokio::join!(first, second);
-				mixes.extend([a, b]);
-			} else {
-				mixes.push(first.await);
-			}
-		}
+		let mixes = stream::iter(playlists)
+			.map(|pl| self.mix_summary(pl, &covers, &lengths))
+			.buffered(MIX_CONCURRENCY)
+			.collect()
+			.await;
 		Ok(mixes)
 	}
 
@@ -875,6 +870,48 @@ mod tests {
 		Arc,
 		atomic::{AtomicUsize, Ordering},
 	};
+
+	#[tokio::test]
+	async fn mix_continuations_run_concurrently_in_playlist_order() {
+		let group = Arc::new(tokio::sync::Barrier::new(MIX_CONCURRENCY));
+		let server = MockServer::start(move |req: MockRequest| {
+			let group = Arc::clone(&group);
+			async move {
+				if req.path.starts_with("/userDailyMixes/") {
+					let playlists = (0..MIX_CONCURRENCY)
+						.map(|n| {
+							json!({
+								"type": "playlists", "id": n.to_string(),
+								"attributes": {"duration": "PT1M"},
+								"relationships": {"items": {"data": [{"type": "tracks","id": "1"}],
+									"links": {"meta": {"nextCursor": "more"}}}}
+							})
+						})
+						.collect::<Vec<_>>();
+					return MockResponse::json(200, json!({"included": playlists}).to_string());
+				}
+				group.wait().await;
+				if req.path.starts_with("/playlists/0/") {
+					tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+				}
+				MockResponse::json(200, r#"{"data":[{"type":"tracks","id":"2"}]}"#)
+			}
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let mixes = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			api.fetch_mix_endpoint("/userDailyMixes/me"),
+		)
+		.await
+		.expect("concurrent reads")
+		.expect("mixes");
+		assert_eq!(mixes.len(), MIX_CONCURRENCY);
+		for (n, mix) in mixes.iter().enumerate() {
+			assert_eq!(mix.id, n.to_string());
+			assert_eq!(mix.song_count, 2);
+		}
+	}
 
 	#[tokio::test]
 	async fn mixes_reuse_nested_tracks_and_fetch_only_missing_totals() {
