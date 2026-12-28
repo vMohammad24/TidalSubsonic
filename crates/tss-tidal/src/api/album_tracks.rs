@@ -1,11 +1,10 @@
-use super::{
-	CollectionPage, ConfigurableTtlExpiry, TRACK_CACHE, TidalApi, clamp_weight, encode_path_segment,
-};
+use super::{CollectionPage, TRACK_CACHE, TidalApi, cache_ttl, clamp_weight, encode_path_segment};
 use crate::error::TidalError;
 use crate::models::{Playlist, SearchResultItems, Track, share_cached_arc};
 use crate::session::ApiVersion;
 use crate::stack_buf::{IntBuf, StackStr};
 use moka::future::Cache;
+use moka::ops::compute::Op;
 use reqwest::Method;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -31,6 +30,17 @@ struct Revision {
 	count: i32,
 }
 
+impl Revision {
+	fn of(playlist: &Playlist) -> Option<Self> {
+		Some(Self {
+			modified: chrono::DateTime::parse_from_rfc3339(playlist.last_updated.as_deref()?)
+				.ok()?
+				.timestamp_nanos_opt()?,
+			count: playlist.number_of_tracks,
+		})
+	}
+}
+
 #[derive(Clone)]
 struct Snapshot {
 	revision: Option<Revision>,
@@ -38,9 +48,45 @@ struct Snapshot {
 	tracks: Tracks,
 }
 
+impl Snapshot {
+	fn shared(tracks: Vec<Arc<Track>>) -> Tracks {
+		tracks
+			.into_iter()
+			.map(|track| share_cached_arc(&TRACK_CACHE, track.id, track))
+			.collect()
+	}
+
+	fn header(&self, id: &str) -> Option<&Playlist> {
+		let (checked, playlist) = self.summary.as_deref()?;
+		(checked.elapsed() < PLAYLIST_RECHECK && playlist.uuid == id).then_some(playlist)
+	}
+}
+
+struct ListExpiry;
+
+impl moka::Expiry<CacheKey, Snapshot> for ListExpiry {
+	fn expire_after_create(&self, _: &CacheKey, value: &Snapshot, _: Instant) -> Option<Duration> {
+		Some(if value.summary.is_some() && value.revision.is_none() {
+			cache_ttl().min(PLAYLIST_RECHECK)
+		} else {
+			cache_ttl()
+		})
+	}
+
+	fn expire_after_update(
+		&self,
+		key: &CacheKey,
+		value: &Snapshot,
+		now: Instant,
+		_: Option<Duration>,
+	) -> Option<Duration> {
+		self.expire_after_create(key, value, now)
+	}
+}
+
 static LISTS: LazyLock<Cache<CacheKey, Snapshot>> = LazyLock::new(|| {
 	Cache::builder()
-		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
+		.expire_after(ListExpiry)
 		.weigher(|key: &CacheKey, page: &Snapshot| {
 			let bytes = size_of::<CacheKey>()
 				+ size_of::<Snapshot>()
@@ -213,10 +259,7 @@ impl TidalApi {
 				Ok(Snapshot {
 					revision,
 					summary: playlist.map(|(_, playlist)| Arc::new((started, playlist.clone()))),
-					tracks: tracks
-						.into_iter()
-						.map(|track| share_cached_arc(&TRACK_CACHE, track.id, track))
-						.collect(),
+					tracks: Snapshot::shared(tracks),
 				})
 			})
 			.await?;
@@ -244,48 +287,93 @@ impl TidalApi {
 				self.fetch_playlist_tracks(&playlist.uuid).await
 			}
 		};
-		let modified = playlist
-			.last_updated
-			.as_deref()
-			.and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
-			.and_then(|stamp| stamp.timestamp_nanos_opt());
-		let (Ok(id), Some(modified)) = (Uuid::try_parse(&playlist.uuid), modified) else {
+		let (Ok(id), Some(revision)) = (Uuid::try_parse(&playlist.uuid), Revision::of(playlist))
+		else {
 			return Ok(fetch().await?.into());
-		};
-		let revision = Revision {
-			modified,
-			count: playlist.number_of_tracks,
 		};
 		self.ordered_tracks(Listing::Playlist(id), Some((revision, playlist)), fetch)
 			.await
 	}
 
+	fn playlist_key(&self, id: &str) -> Option<CacheKey> {
+		Some((
+			self.user_id().filter(|id| *id > 0)?,
+			self.session.country_code_arc(),
+			Listing::Playlist(Uuid::try_parse(id).ok()?),
+		))
+	}
+
+	pub(super) async fn remember_playlist(&self, playlist: &Playlist, checked: Instant) {
+		let (Some(key), Some(revision)) =
+			(self.playlist_key(&playlist.uuid), Revision::of(playlist))
+		else {
+			return;
+		};
+		LISTS
+			.entry(key)
+			.and_compute_with(|entry| async move {
+				let cached = entry.map(|e| e.into_value());
+				if cached
+					.as_ref()
+					.and_then(|v| v.summary.as_deref())
+					.is_some_and(|(at, _)| *at >= checked)
+				{
+					return Op::Nop;
+				}
+				let matching = cached.filter(|v| v.revision == Some(revision));
+				Op::Put(Snapshot {
+					revision: matching.as_ref().map(|_| revision),
+					summary: Some(Arc::new((checked, playlist.clone()))),
+					tracks: matching.map(|v| v.tracks).unwrap_or_default(),
+				})
+			})
+			.await;
+	}
+
+	async fn fetch_playlist_snapshot(&self, id: &str) -> Result<Snapshot, TidalError> {
+		let checked = Instant::now();
+		let (playlist, page) = tokio::try_join!(
+			self.get_playlist(id),
+			self.v1_ordered_tracks(TrackSource::Playlist(id), u32::MAX, 0, None, shared_track)
+		)?;
+		let revision = Revision::of(&playlist);
+		let tracks = if revision.is_none() {
+			Arc::default()
+		} else {
+			Snapshot::shared(self.checked_playlist_tracks(&playlist, page).await?)
+		};
+		Ok(Snapshot {
+			revision,
+			summary: Some(Arc::new((checked, playlist))),
+			tracks,
+		})
+	}
+
 	pub async fn playlist_for_read(&self, playlist_id: &str) -> Result<Playlist, TidalError> {
-		if let (Some(account), Ok(id)) = (self.user_id(), Uuid::try_parse(playlist_id))
-			&& let Some(page) = LISTS
-				.get(&(
-					account,
-					self.session.country_code_arc(),
-					Listing::Playlist(id),
-				))
-				.await && let Some(summary) = page.summary
-			&& summary.0.elapsed() < PLAYLIST_RECHECK
-			&& summary.1.uuid == playlist_id
-		{
-			return Ok(summary.1.clone());
+		let Some(key) = self.playlist_key(playlist_id) else {
+			return self.get_playlist(playlist_id).await;
+		};
+		let entry = LISTS
+			.entry_by_ref(&key)
+			.or_try_insert_with(self.fetch_playlist_snapshot(playlist_id))
+			.await
+			.map_err(TidalError::from_shared)?;
+		let page = entry.value();
+		if let Some(playlist) = page.header(playlist_id) {
+			if Revision::of(playlist).is_none() {
+				LISTS.invalidate(&key).await;
+			}
+			return Ok(playlist.clone());
 		}
-		self.get_playlist(playlist_id).await
+		let checked = Instant::now();
+		let playlist = self.get_playlist(playlist_id).await?;
+		self.remember_playlist(&playlist, checked).await;
+		Ok(playlist)
 	}
 
 	pub(super) async fn forget_playlist_tracks(&self, playlist_id: &str) {
-		if let (Some(account), Ok(id)) = (self.user_id(), Uuid::try_parse(playlist_id)) {
-			LISTS
-				.invalidate(&(
-					account,
-					self.session.country_code_arc(),
-					Listing::Playlist(id),
-				))
-				.await;
+		if let Some(key) = self.playlist_key(playlist_id) {
+			LISTS.invalidate(&key).await;
 		}
 	}
 }
@@ -295,7 +383,7 @@ mod tests {
 	use super::super::tests::browsing_api;
 	use super::*;
 	use crate::api::openapi::{Document, Index, Link};
-	use crate::api::relations::fixtures::tracks as track_page;
+	use crate::api::relations::fixtures::{tracks as track_page, v1_tracks};
 	use crate::session::test_http::{MockRequest, MockResponse, MockServer};
 	use serde_json::json;
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -306,6 +394,80 @@ mod tests {
 			.expect("unique session")
 			.user_id = Some(user);
 		api
+	}
+
+	#[tokio::test]
+	async fn unlisted_playlist_opens_once_with_parallel_header_and_tracks() {
+		let id = Uuid::new_v4();
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let barrier = Arc::new(tokio::sync::Barrier::new(2));
+		let server = MockServer::start(move |req: MockRequest| {
+			let barrier = Arc::clone(&barrier);
+			observed.fetch_add(1, Ordering::Relaxed);
+			async move {
+				barrier.wait().await;
+				let doc = if req.path.contains("/tracks?") {
+					v1_tracks(8, 0, 1000, 3, &[4, 8, 4])
+				} else {
+					assert!(req.path.starts_with(&format!("/playlists/{id}?")));
+					json!({"data":{"type":"playlists","id":id.to_string(),"attributes":{
+						"name":"List","lastModifiedAt":"2026-12-27T10:00:00Z","numberOfTrackItems":3
+					}}})
+				};
+				MockResponse::json(200, doc.to_string())
+			}
+		})
+		.await;
+		let api = album_api(&server, "US", 877894);
+		let id = id.to_string();
+		let read = || async {
+			let playlist = api.playlist_for_read(&id).await.expect("playlist");
+			api.playlist_tracks_arc(&playlist).await.expect("tracks")
+		};
+		let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+			tokio::join!(read(), read())
+		})
+		.await
+		.expect("parallel reads");
+		assert!(a.iter().map(|track| track.id).eq([4, 8, 4]));
+		assert!(Arc::ptr_eq(&a, &b));
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
+	}
+
+	#[tokio::test]
+	async fn listing_supplies_headers_without_discarding_unchanged_tracks() {
+		let id = Uuid::new_v4();
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let n = observed.fetch_add(1, Ordering::Relaxed);
+			async move {
+				let doc = if req.path.starts_with("/playlists?") {
+					json!({"data":[{"type":"playlists","id":id.to_string(),"attributes":{
+						"name":format!("List {n}"),"lastModifiedAt":"2026-12-27T10:00:00Z",
+						"numberOfTrackItems":2
+					}}]})
+				} else {
+					assert!(req.path.contains("/relationships/items?"));
+					track_page(8217, &[3017, 3016])
+				};
+				MockResponse::json(200, doc.to_string())
+			}
+		})
+		.await;
+		let api = album_api(&server, "US", 877895);
+		let id = id.to_string();
+		let read = || async {
+			let listed = api.get_user_playlists(877895).await.expect("listing");
+			let playlist = api.playlist_for_read(&id).await.expect("summary");
+			assert_eq!(playlist.title, listed.items[0].title);
+			api.playlist_tracks_arc(&playlist).await.expect("tracks")
+		};
+		let tracks = read().await;
+		assert!(tracks.iter().map(|t| t.id).eq([3017, 3016]));
+		assert!(Arc::ptr_eq(&tracks, &read().await));
+		assert_eq!(calls.load(Ordering::Relaxed), 3);
 	}
 
 	#[tokio::test]

@@ -15,6 +15,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 const MIX_CONCURRENCY: usize = 4;
 const MAX_MIX_CONTINUATIONS: usize = 32;
@@ -405,6 +406,7 @@ impl TidalApi {
 		&self,
 		user_id: i64,
 	) -> Result<SearchResultItems<Playlist>, TidalError> {
+		let checked = Instant::now();
 		let mut user = IntBuf::new();
 		let params = [
 			("filter[owners.id]", user.format_i64(user_id)),
@@ -423,6 +425,11 @@ impl TidalApi {
 			}
 			if !pager.advance(doc.links)? {
 				break;
+			}
+		}
+		if self.user_id() == Some(user_id) {
+			for playlist in &items {
+				self.remember_playlist(playlist, checked).await;
 			}
 		}
 		let count = i32::try_from(items.len()).ok();
@@ -494,7 +501,7 @@ impl TidalApi {
 		&self,
 		playlist: &Playlist,
 	) -> Result<Vec<Arc<Track>>, TidalError> {
-		if let Some(page) = self
+		let page = self
 			.v1_ordered_tracks(
 				TrackSource::Playlist(&playlist.uuid),
 				u32::MAX,
@@ -502,7 +509,17 @@ impl TidalApi {
 				Some(playlist.number_of_tracks),
 				shared_track,
 			)
-			.await?
+			.await?;
+		self.checked_playlist_tracks(playlist, page).await
+	}
+
+	pub(super) async fn checked_playlist_tracks(
+		&self,
+		playlist: &Playlist,
+		page: Option<SearchResultItems<Arc<Track>>>,
+	) -> Result<Vec<Arc<Track>>, TidalError> {
+		if let Some(page) = page
+			&& usize::try_from(playlist.number_of_tracks) == Ok(page.items.len())
 		{
 			return Ok(page.items);
 		}
