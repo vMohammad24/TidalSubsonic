@@ -49,7 +49,7 @@ impl<'a> PageKey<'a> {
 				id.is_some_and(|id| !id.is_empty())
 					&& query
 						.iter()
-						.any(|&(key, value)| key == "limit" && value != "0")
+						.any(|&(key, value)| key == "limit" && value.parse::<u32>().is_ok())
 			}
 			(ApiVersion::OpenApi, "tracks", None) if id.is_none() => {
 				query
@@ -166,6 +166,22 @@ impl Session {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn genre_count_requests_require_a_numeric_limit_and_a_category() {
+		for kind in ["tracks", "albums"] {
+			let path = format!("/genres/rock/{kind}");
+			for limit in ["0", "20"] {
+				let query = [("limit", limit), ("offset", "0")];
+				assert!(PageKey::catalog(ApiVersion::V1, &path, &query).is_some());
+				assert!(PageKey::catalog(ApiVersion::V1, "/genres//tracks", &query).is_none());
+			}
+			for limit in ["", "-1", "none"] {
+				let query = [("limit", limit)];
+				assert!(PageKey::catalog(ApiVersion::V1, &path, &query).is_none());
+			}
+		}
+	}
 
 	#[test]
 	fn only_catalog_pages_can_be_replayed() {

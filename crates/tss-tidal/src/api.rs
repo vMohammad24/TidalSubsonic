@@ -1112,7 +1112,9 @@ impl TidalApi {
 			}) {
 			return Err(TidalError::Unexpected("Invalid genre page".into()));
 		}
-		if let Some(pending) = pending {
+		if let Some(pending) = pending
+			&& (limit != 0 || page.total_number_of_items.is_some())
+		{
 			pending.save().await;
 		}
 		Ok(page.into())

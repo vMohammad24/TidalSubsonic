@@ -735,7 +735,9 @@ where
 			let discovery = path.ends_with("/getOpenSubsonicExtensions");
 			let cover_art = path.ends_with("/getCoverArt");
 			let connecting = path.ends_with("/ping") || path.ends_with("/getMusicFolders");
-			let album_list = path.ends_with("/getAlbumList") || path.ends_with("/getAlbumList2");
+			let defer_preload = path.ends_with("/getAlbumList")
+				|| path.ends_with("/getAlbumList2")
+				|| path.ends_with("/getGenres");
 			let authenticate = |req: &ServiceRequest, query: &str| {
 				if discovery {
 					FastAuthOutcome::Public
@@ -960,7 +962,7 @@ where
 					{
 						Ok(session) => {
 							let api = super::enrichment::tidal_api(session);
-							if !album_list {
+							if !defer_preload {
 								api.preload_if_needed();
 							}
 							if connecting && !details.use_playlists {
