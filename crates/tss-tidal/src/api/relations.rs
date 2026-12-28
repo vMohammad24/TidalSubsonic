@@ -1,3 +1,4 @@
+use super::album_tracks::{TrackSource, shared_track};
 use super::openapi::{ALBUM_INCLUDE, ARTIST_INCLUDE, Index, Link, TRACK_INCLUDE, prefixed};
 use super::pagination::{self, Pager};
 use super::{
@@ -11,6 +12,7 @@ use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
+const BULK_ALBUM_SIZE: u32 = super::OPENAPI_PAGE_SIZE * 2;
 const RELEASE_PAGE_SIZE: u32 = 500;
 const MAX_RELEASE_PAGES: usize = 512;
 const MAX_RELEASES: usize = RELEASE_PAGE_SIZE as usize * MAX_RELEASE_PAGES;
@@ -171,6 +173,20 @@ impl TidalApi {
 		offset: u32,
 		map: impl Fn(Track) -> T,
 	) -> Result<SearchResultItems<T>, TidalError> {
+		let end = offset.saturating_add(limit);
+		if limit > 0 && end > super::OPENAPI_PAGE_SIZE {
+			let expected = super::ALBUM_CACHE
+				.get(&album_id)
+				.and_then(|album| album.number_of_tracks);
+			if (offset >= super::OPENAPI_PAGE_SIZE
+				|| (end > BULK_ALBUM_SIZE && expected.is_some_and(|n| n > BULK_ALBUM_SIZE as i32)))
+				&& let Some(page) = self
+					.v1_ordered_tracks(TrackSource::Album(album_id), limit, offset, expected, &map)
+					.await?
+			{
+				return Ok(page);
+			}
+		}
 		self.relation(
 			Relation::Items,
 			album_id,
@@ -214,10 +230,7 @@ impl TidalApi {
 		album_id: i64,
 	) -> Result<Vec<Arc<Track>>, TidalError> {
 		let page = self
-			.album_tracks_page(album_id, 10_000, 0, |mut track| {
-				track.shrink_for_cache();
-				Arc::new(track)
-			})
+			.album_tracks_page(album_id, 10_000, 0, shared_track)
 			.await?;
 		if page.total_number_of_items != Some(page.items.len() as i32) {
 			return Err(incomplete());
@@ -533,6 +546,28 @@ pub(super) mod fixtures {
 		json!({"data":data,"included":included})
 	}
 
+	pub(in crate::api) fn v1_tracks(
+		album: i64,
+		offset: u32,
+		limit: u32,
+		total: u32,
+		ids: &[i64],
+	) -> Value {
+		let items: Vec<_> = ids
+			.iter()
+			.map(|id| {
+				json!({
+					"id": id, "title": "Track", "duration": 86, "explicit": false,
+					"trackNumber": 3, "volumeNumber": 1,
+					"artist": {"id": 10, "name": "Artist"},
+					"artists": [{"id": 10, "name": "Artist"}],
+					"album": {"id": album, "title": "Record"}
+				})
+			})
+			.collect();
+		json!({"offset":offset,"limit":limit,"totalNumberOfItems":total,"items":items})
+	}
+
 	pub(in crate::api) fn tracks(album: i64, ids: &[i64]) -> Value {
 		let album = album.to_string();
 		let artists = json!({"data":[{"type":"artists","id":"8847"}]});
@@ -562,12 +597,69 @@ pub(super) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-	use super::fixtures::{releases, tracks};
+	use super::fixtures::{releases, tracks, v1_tracks};
 	use super::*;
 	use crate::api::tests::browsing_api;
 	use crate::session::test_http::{MockRequest, MockResponse, MockServer};
 	use serde_json::json;
 	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	#[tokio::test]
+	async fn known_long_albums_use_a_single_ordered_bulk_request() -> Result<(), TidalError> {
+		let album_id = 99165717;
+		super::super::ALBUM_CACHE.insert(
+			album_id,
+			Arc::new(Album {
+				id: album_id,
+				number_of_tracks: Some(41),
+				..Default::default()
+			}),
+		);
+		let server = MockServer::start(move |req: MockRequest| async move {
+			assert!(req.path.starts_with("/albums/99165717/tracks?"));
+			assert!(req.path.ends_with("&limit=1000&offset=0"));
+			let ids = (1..=41).rev().collect::<Vec<_>>();
+			MockResponse::json(200, v1_tracks(album_id, 0, 1000, 41, &ids).to_string())
+		})
+		.await;
+		let page = browsing_api(&server, "US")
+			.fetch_album_tracks(album_id)
+			.await?;
+		assert!(page.iter().map(|track| track.id).eq((1..=41).rev()));
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn unrelated_bulk_tracks_fall_back_to_the_requested_album() -> Result<(), TidalError> {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let n = observed.fetch_add(1, Ordering::Relaxed);
+			async move {
+				if n == 0 {
+					assert!(req.path.starts_with("/albums/99165718/tracks?"));
+					assert!(req.path.ends_with("&limit=1&offset=20"));
+					return MockResponse::json(200, v1_tracks(73, 20, 1, 21, &[99]).to_string());
+				}
+				assert!(
+					req.path
+						.starts_with("/albums/99165718/relationships/items?")
+				);
+				MockResponse::json(
+					200,
+					tracks(99165718, &(1..=21).collect::<Vec<_>>()).to_string(),
+				)
+			}
+		})
+		.await;
+		let page = browsing_api(&server, "US")
+			.get_album_tracks(99165718, 1, 20)
+			.await?;
+		assert_eq!(page.total_number_of_items, Some(21));
+		assert!(page.items.iter().map(|track| track.id).eq([21]));
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
+		Ok(())
+	}
 
 	#[tokio::test]
 	async fn album_offsets_count_tracks_and_ignore_video_links() {

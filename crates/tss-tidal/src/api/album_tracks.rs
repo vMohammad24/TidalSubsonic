@@ -1,11 +1,18 @@
-use super::{ConfigurableTtlExpiry, TRACK_CACHE, TidalApi, clamp_weight};
+use super::{
+	CollectionPage, ConfigurableTtlExpiry, TRACK_CACHE, TidalApi, clamp_weight, encode_path_segment,
+};
 use crate::error::TidalError;
-use crate::models::{Playlist, Track, share_cached_arc};
+use crate::models::{Playlist, SearchResultItems, Track, share_cached_arc};
+use crate::session::ApiVersion;
+use crate::stack_buf::{IntBuf, StackStr};
 use moka::future::Cache;
+use reqwest::Method;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+const V1_PAGE_SIZE: u32 = 1_000;
+const MAX_TRACK_PAGES: usize = 512;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const PLAYLIST_RECHECK: Duration = Duration::from_secs(5);
 
@@ -52,7 +59,124 @@ static LISTS: LazyLock<Cache<CacheKey, Snapshot>> = LazyLock::new(|| {
 		.build()
 });
 
+#[derive(Clone, Copy)]
+pub(super) enum TrackSource<'a> {
+	Album(i64),
+	Playlist(&'a str),
+}
+
+fn valid_track(track: &Track) -> bool {
+	track.id > 0
+		&& !track.title.trim().is_empty()
+		&& track.duration > 0
+		&& track.track_number > 0
+		&& track.volume_number > 0
+		&& track.album.id > 0
+		&& !track.album.title.trim().is_empty()
+		&& std::iter::once(&track.artist)
+			.chain(&track.artists)
+			.chain(&track.album.artist)
+			.chain(track.album.artists.iter().flatten())
+			.all(|artist| artist.id > 0 && !artist.name.trim().is_empty())
+}
+
+pub(super) fn shared_track(mut track: Track) -> Arc<Track> {
+	track.shrink_for_cache();
+	Arc::new(track)
+}
+
 impl TidalApi {
+	pub(super) async fn v1_ordered_tracks<T>(
+		&self,
+		source: TrackSource<'_>,
+		limit: u32,
+		offset: u32,
+		mut expected: Option<i32>,
+		map: impl Fn(Track) -> T,
+	) -> Result<Option<SearchResultItems<T>>, TidalError> {
+		let mut path = StackStr::<96>::new();
+		match source {
+			TrackSource::Playlist(id) => {
+				path.push_str("/playlists/");
+				path.push_str(&encode_path_segment(id)?);
+			}
+			TrackSource::Album(id) => {
+				path.push_str("/albums/");
+				path.push_i64(id);
+			}
+		}
+		path.push_str("/tracks");
+		let mut items = Vec::new();
+		let mut next = offset;
+		for _ in 0..MAX_TRACK_PAGES {
+			let requested = V1_PAGE_SIZE.min(limit - (next - offset));
+			let mut limit_buf = IntBuf::new();
+			let mut offset_buf = IntBuf::new();
+			let result = self
+				.session
+				.request::<CollectionPage<Track>>(
+					Method::GET,
+					path.as_str(),
+					Some(&[
+						("limit", limit_buf.format_u32(requested)),
+						("offset", offset_buf.format_u32(next)),
+					]),
+					None,
+					ApiVersion::V1,
+				)
+				.await;
+			let page = match result {
+				Ok(page) => page,
+				Err(
+					TidalError::Parse(_)
+					| TidalError::ResourceNotFound(..)
+					| TidalError::ApiError(400 | 404 | 405 | 410 | 422 | 501, _),
+				) => return Ok(None),
+				Err(error) => return Err(error),
+			};
+			let (Some(total), Some(start), Some(cap)) =
+				(page.total_number_of_items, page.offset, page.limit)
+			else {
+				return Ok(None);
+			};
+			if total < 0
+				|| expected.is_some_and(|n| n != total)
+				|| u32::try_from(start) != Ok(next)
+				|| cap <= 0
+			{
+				return Ok(None);
+			}
+			expected = Some(total);
+			let remaining = (total as u32).saturating_sub(next);
+			let received = page.items.len();
+			if received > requested.min(cap as u32).min(remaining) as usize
+				|| (received == 0 && remaining != 0)
+				|| page.items.iter().any(|track| {
+					!valid_track(track)
+						|| matches!(source, TrackSource::Album(id) if track.album.id != id)
+				}) {
+				return Ok(None);
+			}
+			let tracks = page.items.into_iter().map(&map);
+			if items.is_empty() {
+				items = tracks.collect();
+				items.reserve((remaining.min(limit).min(10_000) as usize).saturating_sub(received));
+			} else {
+				items.extend(tracks);
+			}
+			next += received as u32;
+			if next >= total as u32 || next - offset == limit {
+				return Ok(Some(SearchResultItems {
+					items,
+					limit: i32::try_from(limit).ok(),
+					offset: i32::try_from(offset).ok(),
+					total_number_of_items: Some(total),
+				}));
+			}
+		}
+		Ok(None)
+	}
+
 	async fn ordered_tracks<F, Fut>(
 		&self,
 		listing: Listing,

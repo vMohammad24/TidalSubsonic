@@ -1,8 +1,7 @@
+use super::album_tracks::{TrackSource, shared_track};
 use super::openapi::{Document, Index, Link, Replacement, Resource, TRACK_INCLUDE, prefixed};
 use super::pagination::{Pager, page};
-use super::{
-	CollectionPage, TidalApi, best_artwork_url_owned, encode_path_segment, playlist_public,
-};
+use super::{TidalApi, best_artwork_url_owned, encode_path_segment, playlist_public};
 use crate::error::TidalError;
 use crate::models::{
 	MixEndpointResponse, MixIncluded, MixPlaylistInfo, MixPlaylistResource, Playlist,
@@ -18,7 +17,6 @@ use std::sync::{Arc, LazyLock};
 
 const MAX_MIX_CONTINUATIONS: usize = 32;
 const MAX_PLAYLIST_CONTINUATIONS: usize = 512;
-const V1_PAGE_SIZE: u32 = 1_000;
 
 #[derive(Deserialize)]
 struct PlaylistDocument {
@@ -71,26 +69,6 @@ fn playlist_track(index: &Index<'_>, id: &str) -> Result<Track, TidalError> {
 	index
 		.track(id)
 		.ok_or_else(|| TidalError::Unexpected("Missing Tidal playlist track".into()))
-}
-
-fn valid_playlist_track(track: &Track) -> bool {
-	track.id > 0
-		&& !track.title.trim().is_empty()
-		&& track.duration > 0
-		&& track.track_number > 0
-		&& track.volume_number > 0
-		&& track.album.id > 0
-		&& !track.album.title.trim().is_empty()
-		&& std::iter::once(&track.artist)
-			.chain(&track.artists)
-			.chain(&track.album.artist)
-			.chain(track.album.artists.iter().flatten())
-			.all(|artist| artist.id > 0 && !artist.name.trim().is_empty())
-}
-
-fn shared_track(mut track: Track) -> Arc<Track> {
-	track.shrink_for_cache();
-	Arc::new(track)
 }
 
 #[derive(Serialize)]
@@ -517,92 +495,13 @@ impl TidalApi {
 		}
 	}
 
-	async fn v1_playlist_tracks<T>(
-		&self,
-		playlist_id: &str,
-		limit: u32,
-		offset: u32,
-		mut expected: Option<i32>,
-		map: impl Fn(Track) -> T,
-	) -> Result<Option<SearchResultItems<T>>, TidalError> {
-		let mut path = playlist_path(playlist_id, false)?;
-		path.push_str("/tracks");
-		let mut items = Vec::new();
-		let mut next = offset;
-		for _ in 0..=MAX_PLAYLIST_CONTINUATIONS {
-			let requested = V1_PAGE_SIZE.min(limit - (next - offset));
-			let mut limit_buf = IntBuf::new();
-			let mut offset_buf = IntBuf::new();
-			let result = self
-				.session
-				.request::<CollectionPage<Track>>(
-					Method::GET,
-					path.as_str(),
-					Some(&[
-						("limit", limit_buf.format_u32(requested)),
-						("offset", offset_buf.format_u32(next)),
-					]),
-					None,
-					ApiVersion::V1,
-				)
-				.await;
-			let page = match result {
-				Ok(page) => page,
-				Err(
-					TidalError::Parse(_)
-					| TidalError::ResourceNotFound(..)
-					| TidalError::ApiError(400 | 404 | 405 | 410 | 422 | 501, _),
-				) => return Ok(None),
-				Err(error) => return Err(error),
-			};
-			let (Some(total), Some(start), Some(cap)) =
-				(page.total_number_of_items, page.offset, page.limit)
-			else {
-				return Ok(None);
-			};
-			if total < 0
-				|| expected.is_some_and(|n| n != total)
-				|| u32::try_from(start) != Ok(next)
-				|| cap <= 0
-			{
-				return Ok(None);
-			}
-			expected = Some(total);
-			let remaining = (total as u32).saturating_sub(next);
-			let received = page.items.len();
-			if received > requested.min(cap as u32).min(remaining) as usize
-				|| (received == 0 && remaining != 0)
-				|| !page.items.iter().all(valid_playlist_track)
-			{
-				return Ok(None);
-			}
-			let tracks = page.items.into_iter().map(&map);
-			if items.is_empty() {
-				items = tracks.collect();
-				items.reserve((remaining.min(limit).min(10_000) as usize).saturating_sub(received));
-			} else {
-				items.extend(tracks);
-			}
-			next += received as u32;
-			if next >= total as u32 || next - offset == limit {
-				return Ok(Some(SearchResultItems {
-					items,
-					limit: i32::try_from(limit).ok(),
-					offset: i32::try_from(offset).ok(),
-					total_number_of_items: Some(total),
-				}));
-			}
-		}
-		Ok(None)
-	}
-
 	pub(super) async fn fetch_large_playlist_tracks(
 		&self,
 		playlist: &Playlist,
 	) -> Result<Vec<Arc<Track>>, TidalError> {
 		if let Some(page) = self
-			.v1_playlist_tracks(
-				&playlist.uuid,
+			.v1_ordered_tracks(
+				TrackSource::Playlist(&playlist.uuid),
 				u32::MAX,
 				0,
 				Some(playlist.number_of_tracks),
@@ -630,7 +529,13 @@ impl TidalApi {
 		if limit != 0
 			&& offset.saturating_add(limit) > super::OPENAPI_PAGE_SIZE
 			&& let Some(page) = self
-				.v1_playlist_tracks(playlist_id, limit, offset, None, std::convert::identity)
+				.v1_ordered_tracks(
+					TrackSource::Playlist(playlist_id),
+					limit,
+					offset,
+					None,
+					std::convert::identity,
+				)
 				.await?
 		{
 			return Ok(page);
@@ -1326,19 +1231,7 @@ mod tests {
 	}
 
 	fn v1_page(offset: u32, limit: u32, total: u32, ids: &[i64]) -> Value {
-		let items: Vec<_> = ids
-			.iter()
-			.map(|id| {
-				json!({
-					"id": id, "title": "Track", "duration": 86, "explicit": false,
-					"trackNumber": 3, "volumeNumber": 1,
-					"artist": {"id": 10, "name": "Artist"},
-					"artists": [{"id": 10, "name": "Artist"}],
-					"album": {"id": 20, "title": "Record"}
-				})
-			})
-			.collect();
-		json!({"offset":offset,"limit":limit,"totalNumberOfItems":total,"items":items})
+		crate::api::relations::fixtures::v1_tracks(20, offset, limit, total, ids)
 	}
 
 	#[tokio::test]
