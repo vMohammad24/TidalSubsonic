@@ -93,6 +93,25 @@ pub struct LocalPlaylistWithCount {
 	pub track_ids: Vec<i64>,
 }
 
+pub(crate) enum LocalPlaylistTracks<'a> {
+	Keep,
+	Replace(&'a [String]),
+	Edit {
+		remove: &'a [u32],
+		add: &'a [String],
+	},
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LocalPlaylistError {
+	#[error("Playlist not found")]
+	NotFound,
+	#[error("Invalid song index")]
+	InvalidIndex,
+	#[error(transparent)]
+	Database(#[from] sqlx::Error),
+}
+
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct PlayQueue {
 	pub username: String,
@@ -634,8 +653,10 @@ impl DbManager {
 		username: &str,
 		name: &str,
 		comment: Option<&str>,
+		track_ids: &[String],
 	) -> Result<LocalPlaylistWithCount, sqlx::Error> {
-		sqlx::query_as!(
+		let mut tx = self.pool.begin().await?;
+		let mut playlist = sqlx::query_as!(
 			LocalPlaylistWithCount,
 			r#"INSERT INTO local_playlists (username, name, comment)
 			 VALUES ($1, $2, $3)
@@ -646,8 +667,12 @@ impl DbManager {
 			name,
 			comment
 		)
-		.fetch_one(&self.pool)
-		.await
+		.fetch_one(&mut *tx)
+		.await?;
+		Self::insert_playlist_tracks(&mut tx, playlist.id, track_ids).await?;
+		tx.commit().await?;
+		playlist.song_count = track_ids.len() as i64;
+		Ok(playlist)
 	}
 
 	pub async fn get_local_playlists(
@@ -689,58 +714,59 @@ impl DbManager {
 		Ok(result.rows_affected() > 0)
 	}
 
-	pub async fn update_local_playlist(
+	pub(crate) async fn update_local_playlist(
 		&self,
-		id: Uuid,
+		playlist_id: Uuid,
 		username: &str,
 		name: Option<&str>,
 		comment: Option<&str>,
-	) -> Result<bool, sqlx::Error> {
-		let result = sqlx::query(
-			"UPDATE local_playlists \
-			 SET name = COALESCE($1, name), comment = COALESCE($2, comment), updated_at = NOW() \
+		tracks: LocalPlaylistTracks<'_>,
+	) -> Result<(), LocalPlaylistError> {
+		let mut tx = self.pool.begin().await?;
+		let updated = sqlx::query(
+			"UPDATE local_playlists
+			 SET name = COALESCE($1, name), comment = COALESCE($2, comment), updated_at = NOW()
 			 WHERE id = $3 AND username = $4",
 		)
 		.bind(name)
 		.bind(comment)
-		.bind(id)
-		.bind(username)
-		.execute(&self.pool)
-		.await?;
-		Ok(result.rows_affected() > 0)
-	}
-
-	pub async fn add_tracks_to_local_playlist(
-		&self,
-		playlist_id: Uuid,
-		username: &str,
-		track_ids: &[String],
-	) -> Result<bool, sqlx::Error> {
-		if track_ids.is_empty() {
-			return sqlx::query_scalar(
-				"SELECT EXISTS(SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2)",
-			)
-			.bind(playlist_id)
-			.bind(username)
-			.fetch_one(&self.pool)
-			.await;
-		}
-
-		let mut tx = self.pool.begin().await?;
-
-		let owned: Option<i32> = sqlx::query_scalar(
-			"UPDATE local_playlists SET updated_at = NOW() \
-			 WHERE id = $1 AND username = $2 RETURNING 1",
-		)
 		.bind(playlist_id)
 		.bind(username)
-		.fetch_optional(&mut *tx)
+		.execute(&mut *tx)
 		.await?;
-
-		if owned.is_none() {
-			return Ok(false);
+		if updated.rows_affected() == 0 {
+			return Err(LocalPlaylistError::NotFound);
 		}
 
+		let add = match tracks {
+			LocalPlaylistTracks::Keep => &[][..],
+			LocalPlaylistTracks::Replace(ids) => {
+				sqlx::query("DELETE FROM local_playlist_tracks WHERE playlist_id = $1")
+					.bind(playlist_id)
+					.execute(&mut *tx)
+					.await?;
+				ids
+			}
+			LocalPlaylistTracks::Edit { remove, add } => {
+				if !remove.is_empty() {
+					Self::remove_playlist_tracks(&mut tx, playlist_id, remove).await?;
+				}
+				add
+			}
+		};
+		Self::insert_playlist_tracks(&mut tx, playlist_id, add).await?;
+		tx.commit().await?;
+		Ok(())
+	}
+
+	async fn insert_playlist_tracks(
+		conn: &mut sqlx::PgConnection,
+		playlist_id: Uuid,
+		track_ids: &[String],
+	) -> Result<(), sqlx::Error> {
+		if track_ids.is_empty() {
+			return Ok(());
+		}
 		sqlx::query(
 			"INSERT INTO local_playlist_tracks (playlist_id, track_id, position) \
 			 SELECT $1, u.track_id, \
@@ -750,106 +776,38 @@ impl DbManager {
 		)
 		.bind(playlist_id)
 		.bind(track_ids)
-		.execute(&mut *tx)
+		.execute(conn)
 		.await?;
-
-		tx.commit().await?;
-		Ok(true)
+		Ok(())
 	}
 
-	pub async fn replace_local_playlist_tracks(
-		&self,
+	async fn remove_playlist_tracks(
+		conn: &mut sqlx::PgConnection,
 		playlist_id: Uuid,
-		username: &str,
-		track_ids: &[String],
-	) -> Result<bool, sqlx::Error> {
-		let mut tx = self.pool.begin().await?;
-
-		let owned: Option<i32> = sqlx::query_scalar(
-			"UPDATE local_playlists SET updated_at = NOW() \
-			 WHERE id = $1 AND username = $2 RETURNING 1",
-		)
-		.bind(playlist_id)
-		.bind(username)
-		.fetch_optional(&mut *tx)
-		.await?;
-
-		if owned.is_none() {
-			return Ok(false);
-		}
-
-		sqlx::query("DELETE FROM local_playlist_tracks WHERE playlist_id = $1")
-			.bind(playlist_id)
-			.execute(&mut *tx)
-			.await?;
-
-		if !track_ids.is_empty() {
-			sqlx::query(
-				"INSERT INTO local_playlist_tracks (playlist_id, track_id, position) \
-				 SELECT $1, u.track_id, (u.ord - 1)::INT \
-				 FROM UNNEST($2::TEXT[]) WITH ORDINALITY AS u(track_id, ord)",
-			)
-			.bind(playlist_id)
-			.bind(track_ids)
-			.execute(&mut *tx)
-			.await?;
-		}
-
-		tx.commit().await?;
-		Ok(true)
-	}
-
-	pub async fn remove_tracks_from_local_playlist(
-		&self,
-		playlist_id: Uuid,
-		username: &str,
-		positions: &[i32],
-	) -> Result<bool, sqlx::Error> {
-		let sorted_positions = normalize_removal_positions_desc(positions);
-		if sorted_positions.is_empty() {
-			return sqlx::query_scalar(
-				"SELECT EXISTS(SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2)",
-			)
-			.bind(playlist_id)
-			.bind(username)
-			.fetch_one(&self.pool)
-			.await;
-		}
-
-		let mut tx = self.pool.begin().await?;
-
-		let owned: Option<i32> = sqlx::query_scalar(
-			"SELECT 1 FROM local_playlists WHERE id = $1 AND username = $2 FOR UPDATE",
-		)
-		.bind(playlist_id)
-		.bind(username)
-		.fetch_optional(&mut *tx)
-		.await?;
-
-		if owned.is_none() {
-			return Ok(false);
-		}
-
+		indices: &[u32],
+	) -> Result<(), LocalPlaylistError> {
+		let positions = normalize_removal_positions(indices)?;
 		let deleted = sqlx::query(
 			"DELETE FROM local_playlist_tracks WHERE playlist_id = $1 AND position = ANY($2)",
 		)
 		.bind(playlist_id)
-		.bind(&sorted_positions)
-		.execute(&mut *tx)
+		.bind(&positions)
+		.execute(&mut *conn)
 		.await?;
-
-		if deleted.rows_affected() > 0 {
-			sqlx::query(
-				"UPDATE local_playlist_tracks \
+		if deleted.rows_affected() != positions.len() as u64 {
+			return Err(LocalPlaylistError::InvalidIndex);
+		}
+		sqlx::query(
+			"UPDATE local_playlist_tracks \
 				 SET position = -(position + 1) \
 				 WHERE playlist_id = $1 AND position >= 0",
-			)
-			.bind(playlist_id)
-			.execute(&mut *tx)
-			.await?;
+		)
+		.bind(playlist_id)
+		.execute(&mut *conn)
+		.await?;
 
-			sqlx::query(
-				"WITH renumbered AS ( \
+		sqlx::query(
+			"WITH renumbered AS ( \
 					SELECT position AS old_pos, \
 						(ROW_NUMBER() OVER (ORDER BY position DESC) - 1)::INT AS new_pos \
 					FROM local_playlist_tracks \
@@ -859,22 +817,12 @@ impl DbManager {
 				 SET position = r.new_pos \
 				 FROM renumbered r \
 				 WHERE t.playlist_id = $1 AND t.position = r.old_pos",
-			)
-			.bind(playlist_id)
-			.execute(&mut *tx)
-			.await?;
+		)
+		.bind(playlist_id)
+		.execute(&mut *conn)
+		.await?;
 
-			sqlx::query(
-				"UPDATE local_playlists SET updated_at = NOW() WHERE id = $1 AND username = $2",
-			)
-			.bind(playlist_id)
-			.bind(username)
-			.execute(&mut *tx)
-			.await?;
-		}
-
-		tx.commit().await?;
-		Ok(true)
+		Ok(())
 	}
 
 	pub async fn get_local_playlist_with_tracks(
@@ -1343,11 +1291,16 @@ impl DbManager {
 	}
 }
 
-pub(crate) fn normalize_removal_positions_desc(positions: &[i32]) -> Vec<i32> {
-	let mut sorted: Vec<i32> = positions.iter().copied().filter(|&p| p >= 0).collect();
-	sorted.sort_unstable_by(|a, b| b.cmp(a));
-	sorted.dedup();
-	sorted
+fn normalize_removal_positions(indices: &[u32]) -> Result<Vec<i32>, LocalPlaylistError> {
+	let mut positions = indices
+		.iter()
+		.copied()
+		.map(i32::try_from)
+		.collect::<Result<Vec<_>, _>>()
+		.map_err(|_| LocalPlaylistError::InvalidIndex)?;
+	positions.sort_unstable();
+	positions.dedup();
+	Ok(positions)
 }
 
 #[cfg(test)]
@@ -1439,13 +1392,20 @@ mod tests {
 	}
 
 	#[test]
-	fn test_normalize_removal_positions_desc() {
+	fn test_normalize_removal_positions() {
 		assert_eq!(
-			normalize_removal_positions_desc(&[1, 3, 1, -2, 0, 3]),
-			vec![3, 1, 0]
+			normalize_removal_positions(&[1, 3, 1, 0, 3]).expect("positions"),
+			[0, 1, 3]
 		);
-		assert!(normalize_removal_positions_desc(&[-1, -5]).is_empty());
-		assert!(normalize_removal_positions_desc(&[]).is_empty());
+		assert!(matches!(
+			normalize_removal_positions(&[0, u32::MAX]),
+			Err(LocalPlaylistError::InvalidIndex)
+		));
+		assert!(
+			normalize_removal_positions(&[])
+				.expect("empty list")
+				.is_empty()
+		);
 	}
 
 	#[sqlx::test]
@@ -1539,7 +1499,7 @@ mod tests {
 		let (username, _) = setup_test_user(&db).await;
 		let (other_user, _) = setup_test_user(&db).await;
 		let created_pl = db
-			.create_local_playlist(&username, "My Test Playlist", Some("Cool songs"))
+			.create_local_playlist(&username, "My Test Playlist", Some("Cool songs"), &[])
 			.await
 			.expect("Create playlist");
 
@@ -1556,16 +1516,27 @@ mod tests {
 				.expect("Get playlist as other user")
 				.is_none()
 		);
-		assert!(
-			!db.update_local_playlist(created_pl.id, &other_user, Some("Hijacked"), None)
-				.await
-				.expect("Update playlist as other user")
-		);
-		assert!(
-			!db.add_tracks_to_local_playlist(created_pl.id, &other_user, &["999".into()])
-				.await
-				.expect("Add tracks as other user")
-		);
+		let extra = ["999".into()];
+		for tracks in [
+			LocalPlaylistTracks::Keep,
+			LocalPlaylistTracks::Replace(&extra),
+			LocalPlaylistTracks::Edit {
+				remove: &[],
+				add: &extra,
+			},
+		] {
+			assert!(matches!(
+				db.update_local_playlist(
+					created_pl.id,
+					&other_user,
+					Some("Hijacked"),
+					None,
+					tracks
+				)
+				.await,
+				Err(LocalPlaylistError::NotFound)
+			));
+		}
 		assert!(
 			!db.delete_local_playlist(created_pl.id, &other_user)
 				.await
@@ -1578,11 +1549,18 @@ mod tests {
 			"300".to_string(),
 			"400".to_string(),
 		];
-		assert!(
-			db.add_tracks_to_local_playlist(created_pl.id, &username, &track_ids)
-				.await
-				.expect("Add tracks")
-		);
+		db.update_local_playlist(
+			created_pl.id,
+			&username,
+			None,
+			None,
+			LocalPlaylistTracks::Edit {
+				remove: &[],
+				add: &track_ids,
+			},
+		)
+		.await
+		.expect("Add tracks");
 
 		assert!(
 			db.get_local_playlist_tracks(created_pl.id, &other_user)
@@ -1591,16 +1569,32 @@ mod tests {
 				.is_empty()
 		);
 
-		assert!(
-			!db.remove_tracks_from_local_playlist(created_pl.id, &other_user, &[0, 2])
-				.await
-				.expect("Remove tracks as other user")
-		);
-		assert!(
-			db.remove_tracks_from_local_playlist(created_pl.id, &username, &[1, 3, 1])
-				.await
-				.expect("Remove multiple tracks")
-		);
+		assert!(matches!(
+			db.update_local_playlist(
+				created_pl.id,
+				&other_user,
+				None,
+				None,
+				LocalPlaylistTracks::Edit {
+					remove: &[0, 2],
+					add: &[]
+				}
+			)
+			.await,
+			Err(LocalPlaylistError::NotFound)
+		));
+		db.update_local_playlist(
+			created_pl.id,
+			&username,
+			None,
+			None,
+			LocalPlaylistTracks::Edit {
+				remove: &[1, 3, 1],
+				add: &[],
+			},
+		)
+		.await
+		.expect("Remove multiple tracks");
 
 		let tracks = db
 			.get_local_playlist_tracks(created_pl.id, &username)
@@ -1608,11 +1602,15 @@ mod tests {
 			.expect("Get remaining tracks");
 		assert_eq!(tracks, vec!["100", "300"]);
 
-		assert!(
-			db.replace_local_playlist_tracks(created_pl.id, &username, &["500".into()])
-				.await
-				.expect("Replace tracks")
-		);
+		db.update_local_playlist(
+			created_pl.id,
+			&username,
+			None,
+			None,
+			LocalPlaylistTracks::Replace(&["500".into()]),
+		)
+		.await
+		.expect("Replace tracks");
 		assert_eq!(
 			db.get_local_playlist_tracks(created_pl.id, &username)
 				.await
@@ -1630,6 +1628,104 @@ mod tests {
 			.await
 			.expect("Get playlists");
 		assert!(playlists_after.is_empty());
+	}
+
+	#[sqlx::test]
+	async fn local_playlist_writes_roll_back_on_missing_positions_and_insert_failures(
+		pool: sqlx::PgPool,
+	) -> Result<(), LocalPlaylistError> {
+		let db = DbManager { pool };
+		let (user, _) = setup_test_user(&db).await;
+		sqlx::query("ALTER TABLE local_playlist_tracks ADD CHECK (track_id <> '999')")
+			.execute(&db.pool)
+			.await?;
+		let rejected = ["33".into(), "999".into()];
+		assert!(
+			db.create_local_playlist(&user, "Rejected", None, &rejected)
+				.await
+				.is_err()
+		);
+		assert!(db.get_local_playlists(&user).await?.is_empty());
+
+		let original = ["11".into(), "22".into(), "11".into()];
+		let created = db
+			.create_local_playlist(&user, "Original", Some("A"), &original)
+			.await?;
+		for (tracks, invalid_index) in [
+			(
+				LocalPlaylistTracks::Edit {
+					remove: &[0, 99],
+					add: &[],
+				},
+				true,
+			),
+			(LocalPlaylistTracks::Replace(&rejected), false),
+			(
+				LocalPlaylistTracks::Edit {
+					remove: &[1],
+					add: &rejected,
+				},
+				false,
+			),
+		] {
+			let result = db
+				.update_local_playlist(created.id, &user, Some("Renamed"), Some("B"), tracks)
+				.await;
+			if invalid_index {
+				assert!(matches!(result, Err(LocalPlaylistError::InvalidIndex)));
+			} else {
+				assert!(matches!(result, Err(LocalPlaylistError::Database(_))));
+			}
+			let (stored, ids) = db
+				.get_local_playlist_with_tracks(created.id, &user)
+				.await?
+				.expect("original playlist");
+			assert_eq!(stored.name, created.name);
+			assert_eq!(stored.comment, created.comment);
+			assert_eq!(stored.updated_at, created.updated_at);
+			assert_eq!(ids, original);
+		}
+		Ok(())
+	}
+
+	#[sqlx::test]
+	async fn local_playlist_edits_preserve_duplicate_tracks_and_compact_positions(
+		pool: sqlx::PgPool,
+	) -> Result<(), LocalPlaylistError> {
+		let db = DbManager { pool };
+		let (user, _) = setup_test_user(&db).await;
+		let original = ["11".into(), "22".into(), "11".into()];
+		let created = db
+			.create_local_playlist(&user, "Original", Some("A"), &original)
+			.await?;
+		let id = created.id;
+		db.update_local_playlist(id, &user, Some("Renamed"), None, LocalPlaylistTracks::Keep)
+			.await?;
+		assert_eq!(db.get_local_playlist_tracks(id, &user).await?, original);
+		let tracks = LocalPlaylistTracks::Edit {
+			remove: &[1, 1],
+			add: &["33".into(), "33".into()],
+		};
+		db.update_local_playlist(id, &user, None, Some("B"), tracks)
+			.await?;
+		let (stored, ids) = db
+			.get_local_playlist_with_tracks(id, &user)
+			.await?
+			.expect("updated playlist");
+		assert_eq!(stored.name, "Renamed");
+		assert_eq!(stored.comment.as_deref(), Some("B"));
+		assert_eq!(ids, ["11", "11", "33", "33"]);
+		let positions: Vec<i32> = sqlx::query_scalar(
+			"SELECT position FROM local_playlist_tracks WHERE playlist_id = $1 ORDER BY position",
+		)
+		.bind(id)
+		.fetch_all(&db.pool)
+		.await?;
+		assert_eq!(positions, [0, 1, 2, 3]);
+		db.update_local_playlist(id, &user, None, None, LocalPlaylistTracks::Replace(&[]))
+			.await?;
+		assert!(db.get_local_playlist_tracks(id, &user).await?.is_empty());
+		Ok(())
 	}
 
 	#[sqlx::test]
@@ -2012,7 +2108,7 @@ mod tests {
 
 		let (username, _) = setup_test_user(&db).await;
 		let playlist = db
-			.create_local_playlist(&username, "Concurrent Playlist", None)
+			.create_local_playlist(&username, "Concurrent Playlist", None, &[])
 			.await
 			.expect("Create playlist");
 
@@ -2025,12 +2121,19 @@ mod tests {
 			let user_clone = username.clone();
 			handles.push(tokio::spawn(async move {
 				let track_id = format!("{}", 90000 + i);
-				assert!(
-					db_clone
-						.add_tracks_to_local_playlist(playlist_id, &user_clone, &[track_id])
-						.await
-						.expect("Add track concurrently")
-				);
+				db_clone
+					.update_local_playlist(
+						playlist_id,
+						&user_clone,
+						None,
+						None,
+						LocalPlaylistTracks::Edit {
+							remove: &[],
+							add: &[track_id],
+						},
+					)
+					.await
+					.expect("Add track concurrently");
 			}));
 		}
 
@@ -2229,7 +2332,7 @@ mod tests {
 		assert_eq!(frequent[0].track_id.as_deref(), Some("t1"));
 
 		let pl = db
-			.create_local_playlist(&username, "Combined", None)
+			.create_local_playlist(&username, "Combined", None, &[])
 			.await
 			.expect("create playlist");
 		let (empty_pl, empty_tracks) = db
@@ -2247,11 +2350,18 @@ mod tests {
 		);
 
 		let added = vec!["10".to_string(), "20".to_string(), "30".to_string()];
-		assert!(
-			db.add_tracks_to_local_playlist(pl.id, &username, &added)
-				.await
-				.expect("add batch")
-		);
+		db.update_local_playlist(
+			pl.id,
+			&username,
+			None,
+			None,
+			LocalPlaylistTracks::Edit {
+				remove: &[],
+				add: &added,
+			},
+		)
+		.await
+		.expect("add batch");
 		let (filled_pl, filled_tracks) = db
 			.get_local_playlist_with_tracks(pl.id, &username)
 			.await

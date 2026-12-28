@@ -20,10 +20,10 @@ use crate::api::subsonic::models::{
 	Playlist as SubsonicPlaylist, Playlists, Song, SubsonicResponseWrapper,
 };
 use crate::api::subsonic::response::SubsonicResponder;
-use crate::db::{DbManager, LocalPlaylistWithCount};
+use crate::db::{DbManager, LocalPlaylistError, LocalPlaylistTracks, LocalPlaylistWithCount};
 use crate::tidal::api::{TRACK_CACHE, cache_ttl, catalog::BATCH_SIZE};
 use crate::tidal::error::TidalError;
-use crate::tidal::models::entities::{MixGains, MixPlaylistInfo, Playlist as TidalPlaylist};
+use crate::tidal::models::entities::{MixGains, MixPlaylistInfo, Playlist as TidalPlaylist, Track};
 use crate::util::http_client::QsQuery;
 
 const EPOCH_CREATED_UTC: &str = "1970-01-01T00:00:00Z";
@@ -47,6 +47,33 @@ fn validate_optional_playlist_name(raw: Option<&str>) -> Result<Option<&str>, &'
 		}
 		None => Ok(None),
 	}
+}
+
+fn deserialize_song_ids<'de, D: Deserializer<'de>>(
+	deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+	let ids = crate::util::http_client::deserialize_list(deserializer)?;
+	if ids.as_deref().is_some_and(|ids| {
+		ids.iter().any(|id| {
+			id.len() > 18 || id.starts_with('0') || !id.as_bytes().iter().all(u8::is_ascii_digit)
+		})
+	}) {
+		return Err(de::Error::custom("Invalid song ID"));
+	}
+	Ok(ids)
+}
+
+fn validate_tidal_metadata(
+	name: Option<&str>,
+	description: Option<&str>,
+) -> Result<(), &'static str> {
+	if name.is_some_and(|name| name.chars().nth(250).is_some()) {
+		return Err("Playlist name exceeds 250 characters");
+	}
+	if description.is_some_and(|desc| desc.chars().nth(500).is_some()) {
+		return Err("Playlist description exceeds 500 characters");
+	}
+	Ok(())
 }
 
 fn deserialize_u32_list<'de, D>(deserializer: D) -> Result<Option<Vec<u32>>, D::Error>
@@ -128,11 +155,42 @@ where
 
 fn map_tidal_playlist_error(err: &TidalError) -> SubsonicResponseWrapper {
 	match err {
+		TidalError::ApiError(400 | 422, _) => {
+			SubsonicResponseWrapper::error(10, "Invalid playlist parameters")
+		}
 		TidalError::ResourceNotFound(_, _) | TidalError::ApiError(404, _) => {
 			SubsonicResponseWrapper::error(70, "Playlist not found")
 		}
 		_ => SubsonicResponseWrapper::from_upstream_error(err),
 	}
+}
+
+async fn validate_local_tracks(
+	ctx: &SubsonicContext,
+	ids: &[String],
+) -> Result<(), (i32, &'static str)> {
+	ctx.tidal_api
+		.ensure_playlist_tracks(ids.iter().filter_map(|id| id.parse().ok()))
+		.await
+		.map_err(|error| match error {
+			TidalError::ResourceNotFound(..) | TidalError::ApiError(400 | 404 | 422, _) => {
+				(10, "Invalid song ID")
+			}
+			_ => crate::api::error::upstream_response(&error),
+		})
+}
+
+fn local_edit_error(id: Uuid, error: LocalPlaylistError) -> SubsonicResponder {
+	SubsonicResponder(match error {
+		LocalPlaylistError::InvalidIndex => {
+			SubsonicResponseWrapper::error(10, "Invalid song index")
+		}
+		LocalPlaylistError::NotFound => SubsonicResponseWrapper::error(70, "Playlist not found"),
+		LocalPlaylistError::Database(error) => {
+			tracing::error!(playlist_id = %id, %error, "Failed to update local playlist");
+			SubsonicResponseWrapper::error(0, "Failed to update local playlist")
+		}
+	})
 }
 
 #[derive(Deserialize)]
@@ -142,11 +200,7 @@ pub struct CreatePlaylistQuery {
 	pub name: Option<String>,
 	pub description: Option<String>,
 	pub comment: Option<String>,
-	#[serde(
-		rename = "songId",
-		default,
-		deserialize_with = "crate::util::http_client::deserialize_list"
-	)]
+	#[serde(rename = "songId", default, deserialize_with = "deserialize_song_ids")]
 	pub song_ids: Option<Vec<String>>,
 }
 
@@ -157,6 +211,11 @@ pub async fn create_playlist(
 ) -> SubsonicResponder {
 	let api = &subsonic_ctx.tidal_api;
 	let desc = query.description.as_deref().or(query.comment.as_deref());
+	if !subsonic_ctx.use_playlists
+		&& let Err(msg) = validate_tidal_metadata(query.name.as_deref().map(str::trim), desc)
+	{
+		return SubsonicResponder(SubsonicResponseWrapper::error(10, msg));
+	}
 	let existing_playlist_id = query
 		.playlist_id
 		.as_deref()
@@ -182,66 +241,24 @@ pub async fn create_playlist(
 				}
 			};
 
-			match db
-				.update_local_playlist(id, &subsonic_ctx.user, updated_name, desc)
+			if let Some(ids) = &query.song_ids
+				&& let Err((code, msg)) = validate_local_tracks(&subsonic_ctx, ids).await
+			{
+				return SubsonicResponder(SubsonicResponseWrapper::error(code, msg));
+			}
+			let tracks = match query.song_ids.as_deref() {
+				Some(ids) => LocalPlaylistTracks::Replace(ids),
+				None if updated_name.is_none() && desc.is_none() => {
+					LocalPlaylistTracks::Replace(&[])
+				}
+				None => LocalPlaylistTracks::Keep,
+			};
+			if let Err(error) = db
+				.update_local_playlist(id, &subsonic_ctx.user, updated_name, desc, tracks)
 				.await
 			{
-				Ok(true) => {}
-				Ok(false) => {
-					return SubsonicResponder(SubsonicResponseWrapper::error(
-						70,
-						"Playlist not found",
-					));
-				}
-				Err(e) => {
-					tracing::error!(
-						playlist_id = %id,
-						user = %subsonic_ctx.user,
-						error = %e,
-						"Failed to update local playlist"
-					);
-					return SubsonicResponder(SubsonicResponseWrapper::error(
-						0,
-						"Failed to update local playlist",
-					));
-				}
+				return local_edit_error(id, error);
 			}
-
-			let tracks_to_replace = if let Some(ids) = query.song_ids.as_deref() {
-				Some(ids)
-			} else if updated_name.is_none() && desc.is_none() {
-				Some(&[][..])
-			} else {
-				None
-			};
-
-			if let Some(ids) = tracks_to_replace {
-				match db
-					.replace_local_playlist_tracks(id, &subsonic_ctx.user, ids)
-					.await
-				{
-					Ok(true) => {}
-					Ok(false) => {
-						return SubsonicResponder(SubsonicResponseWrapper::error(
-							70,
-							"Playlist not found",
-						));
-					}
-					Err(e) => {
-						tracing::error!(
-							playlist_id = %id,
-							user = %subsonic_ctx.user,
-							error = %e,
-							"Failed to replace local playlist tracks"
-						);
-						return SubsonicResponder(SubsonicResponseWrapper::error(
-							0,
-							"Failed to update local playlist tracks",
-						));
-					}
-				}
-			}
-
 			return SubsonicResponder(local_playlist(id, &subsonic_ctx, &db).await);
 		}
 
@@ -257,17 +274,6 @@ pub async fn create_playlist(
 			}
 		};
 
-		if (updated_name.is_some() || desc.is_some())
-			&& let Err(e) = api.update_playlist(playlist_id, updated_name, desc).await
-		{
-			tracing::error!(
-				playlist_id = %playlist_id,
-				error = %e,
-				"Failed to update Tidal playlist metadata"
-			);
-			return SubsonicResponder(map_tidal_playlist_error(&e));
-		}
-
 		let replace_tracks = query.song_ids.is_some() || (updated_name.is_none() && desc.is_none());
 		if replace_tracks
 			&& let Err(e) = api
@@ -282,10 +288,30 @@ pub async fn create_playlist(
 			return SubsonicResponder(map_tidal_playlist_error(&e));
 		}
 
-		let updated_playlist = api
-			.get_playlist(playlist_id)
-			.await
-			.unwrap_or(existing_playlist);
+		if (updated_name.is_some() || desc.is_some())
+			&& let Err(e) = api.update_playlist(playlist_id, updated_name, desc).await
+		{
+			tracing::error!(
+				playlist_id = %playlist_id,
+				error = %e,
+				"Failed to update Tidal playlist metadata"
+			);
+			return SubsonicResponder(map_tidal_playlist_error(&e));
+		}
+
+		let updated_playlist = match api.get_playlist(playlist_id).await {
+			Ok(playlist) => playlist,
+			Err(_) => {
+				let mut playlist = existing_playlist;
+				if let Some(name) = updated_name {
+					name.clone_into(&mut playlist.title);
+				}
+				if let Some(description) = desc {
+					playlist.description = Some(description.to_owned());
+				}
+				playlist
+			}
+		};
 		let submitted = replace_tracks.then(|| query.song_ids.as_deref().unwrap_or_default());
 		return SubsonicResponder(tidal_playlist(updated_playlist, submitted, &subsonic_ctx).await);
 	}
@@ -303,33 +329,22 @@ pub async fn create_playlist(
 	};
 
 	if subsonic_ctx.use_playlists {
+		let ids = query.song_ids.as_deref().unwrap_or_default();
+		if let Err((code, msg)) = validate_local_tracks(&subsonic_ctx, ids).await {
+			return SubsonicResponder(SubsonicResponseWrapper::error(code, msg));
+		}
 		let resp = match db
-			.create_local_playlist(&subsonic_ctx.user, name, desc)
+			.create_local_playlist(&subsonic_ctx.user, name, desc, ids)
 			.await
 		{
 			Ok(playlist) => {
-				if let Some(ids) = query.song_ids.as_deref() {
-					if let Err(e) = db
-						.add_tracks_to_local_playlist(playlist.id, &subsonic_ctx.user, ids)
-						.await
-					{
-						tracing::error!(
-							playlist_id = %playlist.id, error = %e, "Failed to add initial tracks"
-						);
-						return SubsonicResponder(SubsonicResponseWrapper::error(
-							0,
-							"Failed to add tracks to local playlist",
-						));
-					}
-					local_playlist(playlist.id, &subsonic_ctx, &db).await
-				} else {
-					with_entries(
-						map_local_playlist_into_subsonic(playlist, &subsonic_ctx.visibility),
-						Vec::new(),
-						&subsonic_ctx,
-					)
-					.await
-				}
+				let (songs, _) = ordered_songs(&subsonic_ctx, ids, None).await;
+				with_entries(
+					map_local_playlist_into_subsonic(playlist, &subsonic_ctx.visibility),
+					songs,
+					&subsonic_ctx,
+				)
+				.await
 			}
 			Err(e) => {
 				tracing::error!(
@@ -358,6 +373,9 @@ pub async fn create_playlist(
 						error = %e,
 						"Failed to add initial tracks to Tidal playlist"
 					);
+					if let Err(error) = api.delete_playlist(&returned_playlist.uuid).await {
+						tracing::error!(playlist_id = %returned_playlist.uuid, %error, "Failed to roll back playlist creation");
+					}
 					return SubsonicResponder(map_tidal_playlist_error(&e));
 				}
 				returned_playlist = api
@@ -436,7 +454,7 @@ pub struct UpdatePlaylistQuery {
 	#[serde(
 		rename = "songIdToAdd",
 		default,
-		deserialize_with = "crate::util::http_client::deserialize_list"
+		deserialize_with = "deserialize_song_ids"
 	)]
 	pub song_id_to_add: Option<Vec<String>>,
 	#[serde(
@@ -473,99 +491,38 @@ pub async fn update_playlist(
 			}
 		};
 
-		let positions_to_remove = match &query.song_index_to_remove {
-			Some(indices) => {
-				let mut positions = Vec::with_capacity(indices.len());
-				for &idx in indices {
-					let Ok(pos) = i32::try_from(idx) else {
-						return SubsonicResponder(SubsonicResponseWrapper::error(
-							10,
-							"Invalid song index",
-						));
-					};
-					positions.push(pos);
-				}
-				Some(positions)
-			}
-			None => None,
+		let add = query.song_id_to_add.as_deref().unwrap_or_default();
+		if let Err((code, msg)) = validate_local_tracks(&subsonic_ctx, add).await {
+			return SubsonicResponder(SubsonicResponseWrapper::error(code, msg));
+		}
+		let tracks = LocalPlaylistTracks::Edit {
+			remove: query.song_index_to_remove.as_deref().unwrap_or_default(),
+			add,
 		};
-
-		match db
-			.update_local_playlist(id, &subsonic_ctx.user, updated_name, desc)
+		if let Err(error) = db
+			.update_local_playlist(id, &subsonic_ctx.user, updated_name, desc, tracks)
 			.await
 		{
-			Ok(true) => {}
-			Ok(false) => {
-				return SubsonicResponder(SubsonicResponseWrapper::error(70, "Playlist not found"));
-			}
-			Err(e) => {
-				tracing::error!(
-					playlist_id = %id,
-					user = %subsonic_ctx.user,
-					error = %e,
-					"Failed to update local playlist"
-				);
-				return SubsonicResponder(SubsonicResponseWrapper::error(
-					0,
-					"Failed to update local playlist",
-				));
-			}
-		}
-
-		if let Some(positions) = &positions_to_remove {
-			match db
-				.remove_tracks_from_local_playlist(id, &subsonic_ctx.user, positions)
-				.await
-			{
-				Ok(true) => {}
-				Ok(false) => {
-					return SubsonicResponder(SubsonicResponseWrapper::error(
-						70,
-						"Playlist not found",
-					));
-				}
-				Err(e) => {
-					tracing::error!(
-						playlist_id = %id,
-						user = %subsonic_ctx.user,
-						error = %e,
-						"Failed to remove tracks from local playlist"
-					);
-					return SubsonicResponder(SubsonicResponseWrapper::error(
-						0,
-						"Failed to remove tracks from local playlist",
-					));
-				}
-			}
-		}
-
-		if let Some(ids) = &query.song_id_to_add {
-			match db
-				.add_tracks_to_local_playlist(id, &subsonic_ctx.user, ids)
-				.await
-			{
-				Ok(true) => {}
-				Ok(false) => {
-					return SubsonicResponder(SubsonicResponseWrapper::error(
-						70,
-						"Playlist not found",
-					));
-				}
-				Err(e) => {
-					tracing::error!(
-						playlist_id = %id,
-						user = %subsonic_ctx.user,
-						error = %e,
-						"Failed to add tracks to local playlist"
-					);
-					return SubsonicResponder(SubsonicResponseWrapper::error(
-						0,
-						"Failed to add tracks to local playlist",
-					));
-				}
-			}
+			return local_edit_error(id, error);
 		}
 	} else {
+		if let Err(msg) = validate_tidal_metadata(updated_name, desc) {
+			return SubsonicResponder(SubsonicResponseWrapper::error(10, msg));
+		}
+		let indices = query.song_index_to_remove.as_deref().unwrap_or_default();
+		let additions = query.song_id_to_add.as_deref().unwrap_or_default();
+		let visibility = &subsonic_ctx.visibility;
+		let allows =
+			(!visibility.is_empty()).then_some(|track: &Track| visibility.allows_track(track));
+		if (!indices.is_empty() || !additions.is_empty())
+			&& let Err(error) = api
+				.update_playlist_tracks(&query.playlist_id, indices, additions, allows)
+				.await
+		{
+			tracing::error!(playlist_id = %query.playlist_id, %error, "Failed to update Tidal playlist tracks");
+			return SubsonicResponder(map_tidal_playlist_error(&error));
+		}
+
 		if (updated_name.is_some() || desc.is_some())
 			&& let Err(e) = api
 				.update_playlist(&query.playlist_id, updated_name, desc)
@@ -575,39 +532,6 @@ pub async fn update_playlist(
 				playlist_id = %query.playlist_id,
 				error = %e,
 				"Failed to update Tidal playlist"
-			);
-			return SubsonicResponder(map_tidal_playlist_error(&e));
-		}
-
-		if let Some(indices) = query.song_index_to_remove.as_deref() {
-			let visibility = &subsonic_ctx.visibility;
-			let result = if visibility.is_empty() {
-				api.remove_playlist_tracks(&query.playlist_id, indices)
-					.await
-			} else {
-				api.remove_visible_playlist_tracks(&query.playlist_id, indices, |track| {
-					visibility.allows_track(track)
-				})
-				.await
-			};
-			if let Err(e) = result {
-				tracing::error!(
-					playlist_id = %query.playlist_id,
-					error = %e,
-					"Failed to remove tracks from Tidal playlist"
-				);
-				return SubsonicResponder(map_tidal_playlist_error(&e));
-			}
-		}
-
-		if let Some(ids) = &query.song_id_to_add
-			&& !ids.is_empty()
-			&& let Err(e) = api.add_tracks_to_playlist(&query.playlist_id, ids).await
-		{
-			tracing::error!(
-				playlist_id = %query.playlist_id,
-				error = %e,
-				"Failed to add tracks to Tidal playlist"
 			);
 			return SubsonicResponder(map_tidal_playlist_error(&e));
 		}
@@ -851,9 +775,12 @@ async fn tidal_playlist(
 	ctx: &SubsonicContext,
 ) -> SubsonicResponseWrapper {
 	let api = &ctx.tidal_api;
-	if matches!(submitted, Some([])) {
+	if let Some(ids) = submitted
+		&& (ids.is_empty() || ids.len() != playlist.number_of_tracks as usize)
+	{
 		let playlist = map_tidal_playlist_into_subsonic(playlist, &ctx.user, api.user_id());
-		return with_entries(playlist, Vec::new(), ctx).await;
+		let (songs, _) = ordered_songs(ctx, ids, None).await;
+		return with_entries(playlist, songs, ctx).await;
 	}
 	let tracks = if ctx.visibility.is_empty() {
 		api.playlist_tracks_arc(&playlist).await
@@ -883,11 +810,7 @@ async fn tidal_playlist(
 			let Some(ids) = submitted else {
 				return map_tidal_playlist_error(&error);
 			};
-			let cached = ids
-				.iter()
-				.filter_map(|id| TRACK_CACHE.get(&id.parse::<i64>().ok()?))
-				.filter(|track| ctx.visibility.allows_track(track));
-			map_tidal_tracks_ref_batch(cached, ctx, None)
+			ordered_songs(ctx, ids, None).await.0
 		}
 	};
 	let playlist = map_tidal_playlist_into_subsonic(playlist, &ctx.user, api.user_id());
@@ -987,6 +910,36 @@ mod tests {
 		let absent: UpdatePlaylistQuery =
 			serde_qs::from_str("playlistId=abc&name=Renamed").expect("parse absent");
 		assert_eq!(absent.song_index_to_remove, None);
+	}
+
+	#[test]
+	fn playlist_writes_reject_invalid_tracks_before_mutation() {
+		for invalid in ["0", "-1", "words", "00001", "9999999999999999999"] {
+			assert!(
+				serde_qs::from_str::<CreatePlaylistQuery>(&format!(
+					"name=Test&songId=1&songId={invalid}"
+				))
+				.is_err()
+			);
+			assert!(
+				serde_qs::from_str::<UpdatePlaylistQuery>(&format!(
+					"playlistId=p&songIdToAdd={invalid},1"
+				))
+				.is_err()
+			);
+		}
+		let ids = serde_qs::from_str::<CreatePlaylistQuery>("name=Test&songId=7,7&songId=9")
+			.expect("valid IDs");
+		assert_eq!(ids.song_ids.expect("submitted"), ["7", "7", "9"]);
+	}
+
+	#[test]
+	fn tidal_metadata_limits_count_characters() {
+		assert!(validate_tidal_metadata(Some(&"ü".repeat(250)), Some(&"à".repeat(500))).is_ok());
+		assert!(validate_tidal_metadata(Some(&"ü".repeat(251)), None).is_err());
+		assert!(validate_tidal_metadata(None, Some(&"a".repeat(501))).is_err());
+		let invalid = map_tidal_playlist_error(&TidalError::ApiError(400, "hidden".into()));
+		assert_eq!(invalid.response.error.as_ref().map(|e| e.code), Some(10));
 	}
 
 	#[test]
