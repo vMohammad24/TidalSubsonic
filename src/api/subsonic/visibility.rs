@@ -37,6 +37,14 @@ pub struct VisibilityPolicy {
 }
 
 impl VisibilityPolicy {
+	pub(super) fn same_snapshot(&self, other: &Self) -> bool {
+		match (&self.inner, &other.inner) {
+			(None, None) => true,
+			(Some(a), Some(b)) => Arc::ptr_eq(a, b),
+			_ => false,
+		}
+	}
+
 	#[cfg(test)]
 	pub fn new(
 		blocked_artists: impl IntoIterator<Item = i64>,

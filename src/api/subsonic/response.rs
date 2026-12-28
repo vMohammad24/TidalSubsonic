@@ -755,31 +755,37 @@ pub(super) fn serialize_subsonic_json_into<T: Serialize + ?Sized>(
 }
 
 fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
+	const SONG: usize = 2304;
+	const ALBUM: usize = 1024;
 	let mut cap = 256usize;
 	if let Some(list) = &resp.album_list {
-		cap = cap.saturating_add(list.album.len().saturating_mul(384));
+		cap = cap.saturating_add(list.album.len().saturating_mul(ALBUM));
 	}
 	if let Some(list) = &resp.album_list2 {
-		cap = cap.saturating_add(list.album.len().saturating_mul(384));
+		cap = cap.saturating_add(list.album.len().saturating_mul(ALBUM));
 	}
 	if let Some(album) = &resp.album {
-		cap = cap.saturating_add(384);
+		cap = cap.saturating_add(ALBUM);
 		if let Some(songs) = &album.song {
-			cap = cap.saturating_add(songs.len().saturating_mul(512));
+			cap = cap.saturating_add(songs.len().saturating_mul(SONG));
 		}
 	}
 	if resp.song.is_some() {
-		cap = cap.saturating_add(512);
+		cap = cap.saturating_add(SONG);
 	}
 	if let Some(artist) = &resp.artist {
 		cap = cap.saturating_add(256);
 		if let Some(albums) = &artist.album {
-			cap = cap.saturating_add(albums.len().saturating_mul(384));
+			cap = cap.saturating_add(albums.len().saturating_mul(ALBUM));
 		}
 	}
 	if let Some(sr) = &resp.search_result2 {
-		cap = cap.saturating_add(sr.song.as_ref().map_or(0, |v| v.len().saturating_mul(512)));
-		cap = cap.saturating_add(sr.album.as_ref().map_or(0, |v| v.len().saturating_mul(384)));
+		cap = cap.saturating_add(sr.song.as_ref().map_or(0, |v| v.len().saturating_mul(SONG)));
+		cap = cap.saturating_add(
+			sr.album
+				.as_ref()
+				.map_or(0, |v| v.len().saturating_mul(ALBUM)),
+		);
 		cap = cap.saturating_add(
 			sr.artist
 				.as_ref()
@@ -787,8 +793,12 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 		);
 	}
 	if let Some(sr) = &resp.search_result3 {
-		cap = cap.saturating_add(sr.song.as_ref().map_or(0, |v| v.len().saturating_mul(512)));
-		cap = cap.saturating_add(sr.album.as_ref().map_or(0, |v| v.len().saturating_mul(384)));
+		cap = cap.saturating_add(sr.song.as_ref().map_or(0, |v| v.len().saturating_mul(SONG)));
+		cap = cap.saturating_add(
+			sr.album
+				.as_ref()
+				.map_or(0, |v| v.len().saturating_mul(ALBUM)),
+		);
 		cap = cap.saturating_add(
 			sr.artist
 				.as_ref()
@@ -796,7 +806,7 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 		);
 	}
 	if let Some(top) = &resp.top_songs {
-		cap = cap.saturating_add(top.song.len().saturating_mul(512));
+		cap = cap.saturating_add(top.song.len().saturating_mul(SONG));
 	}
 	if let Some(playlists) = &resp.playlists {
 		cap = cap.saturating_add(playlists.playlist.len().saturating_mul(320));
@@ -804,11 +814,11 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 	if let Some(playlist) = &resp.playlist {
 		cap = cap.saturating_add(320);
 		if let Some(entries) = &playlist.entry {
-			cap = cap.saturating_add(entries.len().saturating_mul(512));
+			cap = cap.saturating_add(entries.len().saturating_mul(SONG));
 		}
 	}
 	if let Some(similar) = resp.similar_songs.as_ref().or(resp.similar_songs2.as_ref()) {
-		cap = cap.saturating_add(similar.song.len().saturating_mul(512));
+		cap = cap.saturating_add(similar.song.len().saturating_mul(SONG));
 	}
 	if let Some(indexes) = &resp.indexes {
 		for idx in &indexes.index {
@@ -821,19 +831,19 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 		}
 	}
 	if let Some(random) = &resp.random_songs {
-		cap = cap.saturating_add(random.song.len().saturating_mul(512));
+		cap = cap.saturating_add(random.song.len().saturating_mul(SONG));
 	}
 	if let Some(by_genre) = &resp.songs_by_genre {
-		cap = cap.saturating_add(by_genre.song.len().saturating_mul(512));
+		cap = cap.saturating_add(by_genre.song.len().saturating_mul(SONG));
 	}
 	if let Some(starred) = &resp.starred {
-		cap = cap.saturating_add(starred.song.len().saturating_mul(512));
-		cap = cap.saturating_add(starred.album.len().saturating_mul(384));
+		cap = cap.saturating_add(starred.song.len().saturating_mul(SONG));
+		cap = cap.saturating_add(starred.album.len().saturating_mul(ALBUM));
 		cap = cap.saturating_add(starred.artist.len().saturating_mul(256));
 	}
 	if let Some(starred) = &resp.starred2 {
-		cap = cap.saturating_add(starred.song.len().saturating_mul(512));
-		cap = cap.saturating_add(starred.album.len().saturating_mul(384));
+		cap = cap.saturating_add(starred.song.len().saturating_mul(SONG));
+		cap = cap.saturating_add(starred.album.len().saturating_mul(ALBUM));
 		cap = cap.saturating_add(starred.artist.len().saturating_mul(256));
 	}
 	if let Some(genres) = &resp.genres
@@ -847,7 +857,7 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 		.or(resp.play_queue_by_index.as_ref())
 		&& let Some(entries) = &pq.entry
 	{
-		cap = cap.saturating_add(entries.len().saturating_mul(512));
+		cap = cap.saturating_add(entries.len().saturating_mul(SONG));
 	}
 	if let Some(bookmarks) = &resp.bookmarks {
 		cap = cap.saturating_add(bookmarks.bookmark.len().saturating_mul(640));

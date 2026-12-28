@@ -26,6 +26,7 @@ pub struct AppConfig {
 	pub host: String,
 	pub port: u16,
 	pub http_workers: usize,
+	pub http_connections_per_worker: usize,
 	pub db_max_connections: u32,
 	pub db_idle_timeout_secs: u64,
 	pub default_country_code: String,
@@ -64,6 +65,7 @@ impl AppConfig {
 				.unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/tss".into()),
 			host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into()),
 			port: parse_positive_env("PORT", 3000),
+			http_connections_per_worker: parse_positive_env("HTTP_CONNECTIONS_PER_WORKER", 20),
 			http_workers: parse_positive_env("HTTP_WORKERS", default_http_workers()),
 			db_max_connections: parse_positive_env(
 				"DB_MAX_CONNECTIONS",

@@ -511,7 +511,7 @@ impl<S, B> Transform<S, ServiceRequest> for SubsonicAuth
 where
 	S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = actix_web::Error> + 'static,
 	S::Future: 'static,
-	B: 'static,
+	B: actix_web::body::MessageBody + 'static,
 {
 	type Response = ServiceResponse<EitherBody<B>>;
 	type Error = actix_web::Error;
@@ -719,7 +719,7 @@ impl<S, B> Service<ServiceRequest> for SubsonicAuthMiddleware<S>
 where
 	S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = actix_web::Error> + 'static,
 	S::Future: 'static,
-	B: 'static,
+	B: actix_web::body::MessageBody + 'static,
 {
 	type Response = ServiceResponse<EitherBody<B>>;
 	type Error = actix_web::Error;
@@ -843,9 +843,11 @@ where
 					span,
 				} => {
 					let cached = if let Some(db) = req.app_data::<web::Data<DbManager>>() {
-						match load_subsonic_user(&username, || db.get_user_details(&username))
-							.instrument(span.clone())
-							.await
+						match Box::pin(load_subsonic_user(&username, || {
+							db.get_user_details(&username)
+						}))
+						.instrument(span.clone())
+						.await
 						{
 							Ok(cached) => cached,
 							Err(error) => {
@@ -901,7 +903,7 @@ where
 				if details.use_favorites
 					&& !has_local_favorites(&username)
 					&& let Some(db) = req.app_data::<web::Data<DbManager>>().cloned()
-					&& let Ok(favs) = db.get_all_local_favorites_map(&username).await
+					&& let Ok(favs) = Box::pin(db.get_all_local_favorites_map(&username)).await
 				{
 					set_local_favorites_map(&username, favs);
 				}
@@ -911,7 +913,7 @@ where
 				{
 					cached
 				} else if let Some(db) = req.app_data::<web::Data<DbManager>>().cloned() {
-					let blocked = match db.list_blocked_entities(&username).await {
+					let blocked = match Box::pin(db.list_blocked_entities(&username)).await {
 						Ok(blocked) => blocked,
 						Err(error) => {
 							tracing::error!(
@@ -1003,22 +1005,18 @@ where
 					req.app_data::<web::Data<Metrics>>().map(web::Data::get_ref),
 					"success",
 				);
-				req.extensions_mut()
-					.insert(SubsonicContext::new(SubsonicContextInner {
-						db: req.app_data::<web::Data<DbManager>>().cloned(),
-						user: username,
-						format,
-						tidal_api,
-						use_playlists: details.use_playlists,
-						use_favorites: details.use_favorites,
-						use_event_batch: details.use_event_batch,
-						visibility,
-					}));
-
-				service
-					.call(req)
-					.await
-					.map(ServiceResponse::map_into_left_body)
+				let ctx = SubsonicContext::new(SubsonicContextInner {
+					db: req.app_data::<web::Data<DbManager>>().cloned(),
+					user: username,
+					format,
+					tidal_api,
+					use_playlists: details.use_playlists,
+					use_favorites: details.use_favorites,
+					use_event_batch: details.use_event_batch,
+					visibility,
+				});
+				req.extensions_mut().insert(ctx.clone());
+				super::reads::serve(service.as_ref(), req, &ctx).await
 			}
 			.instrument(span)
 			.await

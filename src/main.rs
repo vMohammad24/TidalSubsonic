@@ -38,6 +38,12 @@ fn configure_routes(cfg: &mut web::ServiceConfig) {
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
 	dotenv().ok();
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	if env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() && env::var_os("GLIBC_TUNABLES").is_none() {
+		unsafe {
+			libc::mallopt(libc::M_MMAP_THRESHOLD, 512 * 1024);
+		}
+	}
 	let subscriber = FmtSubscriber::builder()
 		.with_env_filter(
 			EnvFilter::builder()
@@ -132,6 +138,7 @@ async fn main() -> std::io::Result<()> {
 
 	let bind_addr = format!("{}:{}", app_config.host, app_config.port);
 	let http_workers = app_config.http_workers;
+	let connections_per_worker = app_config.http_connections_per_worker;
 	let prometheus_enabled = app_config.prometheus_enabled;
 	let prometheus_port = app_config.prometheus_port;
 	info!(workers = http_workers, "Starting server on {}", bind_addr);
@@ -147,6 +154,7 @@ async fn main() -> std::io::Result<()> {
 	let app_config_data = web::Data::new(app_config);
 	let tidal_manager_data = web::Data::new(tidal_manager);
 	let db_manager_data = web::Data::new(db_manager);
+	let reads = web::Data::new(api::subsonic::reads::Reads::default());
 	let metrics_data = web::Data::new(metrics);
 	let metrics_server_data = metrics_data.clone();
 
@@ -168,13 +176,17 @@ async fn main() -> std::io::Result<()> {
 				))
 				.app_data(web::JsonConfig::default().limit(JSON_PAYLOAD_LIMIT))
 				.app_data(web::FormConfig::default().limit(FORM_PAYLOAD_LIMIT))
+				.app_data(reads.clone())
 				.app_data(app_config_data.clone())
 				.app_data(tidal_manager_data.clone())
 				.app_data(db_manager_data.clone())
 				.app_data(metrics_data.clone())
 				.configure(configure_routes)
 		})
+		.h1_write_buffer_size(api::subsonic::reads::CHUNK)
 		.workers(http_workers)
+		.backlog(4096)
+		.max_connections(connections_per_worker)
 		.shutdown_timeout(30)
 		.bind(bind_addr)?
 		.run()
@@ -187,13 +199,17 @@ async fn main() -> std::io::Result<()> {
 				))
 				.app_data(web::JsonConfig::default().limit(JSON_PAYLOAD_LIMIT))
 				.app_data(web::FormConfig::default().limit(FORM_PAYLOAD_LIMIT))
+				.app_data(reads.clone())
 				.app_data(app_config_data.clone())
 				.app_data(tidal_manager_data.clone())
 				.app_data(db_manager_data.clone())
 				.app_data(metrics_data.clone())
 				.configure(configure_routes)
 		})
+		.h1_write_buffer_size(api::subsonic::reads::CHUNK)
 		.workers(http_workers)
+		.backlog(4096)
+		.max_connections(connections_per_worker)
 		.shutdown_timeout(30)
 		.bind(bind_addr)?
 		.run()

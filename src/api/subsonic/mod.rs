@@ -14,6 +14,7 @@ mod playback_tests;
 pub mod playlists;
 #[cfg(test)]
 mod rating_tests;
+pub(crate) mod reads;
 mod report_playback;
 pub mod search;
 pub mod starred;

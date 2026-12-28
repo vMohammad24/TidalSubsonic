@@ -350,6 +350,17 @@ impl TidalClientManager {
 		self.metrics
 			.record_cache_access("tidal_user", "miss", self.user_clients.entry_count());
 
+		Box::pin(self.load_uncached_client(tidal_user_id, load)).await
+	}
+
+	async fn load_uncached_client<F>(
+		&self,
+		tidal_user_id: &str,
+		load: impl FnOnce() -> F,
+	) -> Result<Arc<Session>, TidalError>
+	where
+		F: Future<Output = Result<Option<StoredTokens>, sqlx::Error>>,
+	{
 		let _guard = self.lock_session(tidal_user_id).await;
 		if let Some(client) = self.user_clients.get(tidal_user_id) {
 			return Ok(client);
