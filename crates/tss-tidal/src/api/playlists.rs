@@ -1,7 +1,9 @@
 use super::album_tracks::{TrackSource, shared_track};
 use super::openapi::{Document, Index, Link, Replacement, Resource, TRACK_INCLUDE, prefixed};
 use super::pagination::{Pager, page};
-use super::{TidalApi, best_artwork_url_owned, encode_path_segment, playlist_public};
+use super::{
+	CollectionPage, TidalApi, best_artwork_url_owned, encode_path_segment, playlist_public,
+};
 use crate::error::TidalError;
 use crate::models::{
 	MixEndpointResponse, MixIncluded, MixPlaylistInfo, MixPlaylistResource, Playlist,
@@ -16,9 +18,85 @@ use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-const MIX_CONCURRENCY: usize = 4;
+const MIX_CONCURRENCY: usize = 8;
 const MAX_MIX_CONTINUATIONS: usize = 32;
 const MAX_PLAYLIST_CONTINUATIONS: usize = 512;
+
+pub struct MixTotals {
+	pub id: String,
+	pub last_updated: String,
+	pub song_count: i32,
+	pub duration_secs: i64,
+}
+
+impl MixTotals {
+	fn matches(&self, id: &str, revision: Option<&str>) -> bool {
+		self.id == id
+			&& self.song_count > 0
+			&& self.duration_secs > 0
+			&& revision == Some(self.last_updated.as_str())
+			&& !self.last_updated.is_empty()
+	}
+
+	pub(super) fn needs_update(saved: &[Self], mixes: &[MixPlaylistInfo]) -> bool {
+		let mut changed = saved.len() != mixes.len();
+		for mix in mixes {
+			if mix.song_count <= 0
+				|| mix.duration_secs <= 0
+				|| mix
+					.last_updated
+					.as_deref()
+					.is_none_or(|s| chrono::DateTime::parse_from_rfc3339(s).is_err())
+			{
+				return false;
+			}
+			changed |= !saved.iter().any(|t| {
+				t.matches(&mix.id, mix.last_updated.as_deref())
+					&& t.song_count == mix.song_count
+					&& t.duration_secs == mix.duration_secs
+			});
+		}
+		changed
+	}
+}
+
+pub trait MixTotalsStore: Sync {
+	fn load(&self, user_id: i64, country: &str) -> impl Future<Output = Vec<MixTotals>> + Send;
+	fn save(
+		&self,
+		user_id: i64,
+		country: &str,
+		mixes: &[MixPlaylistInfo],
+	) -> impl Future<Output = ()> + Send;
+}
+
+impl MixTotalsStore for () {
+	async fn load(&self, _: i64, _: &str) -> Vec<MixTotals> {
+		Vec::new()
+	}
+
+	async fn save(&self, _: i64, _: &str, _: &[MixPlaylistInfo]) {}
+}
+
+#[derive(Deserialize)]
+struct MixEntry {
+	#[serde(rename = "type")]
+	kind: MixEntryKind,
+	item: MixTrack,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MixEntryKind {
+	Track,
+	Video,
+}
+
+#[derive(Deserialize)]
+struct MixTrack {
+	id: i64,
+	duration: i64,
+}
 
 #[derive(Deserialize)]
 struct PlaylistDocument {
@@ -163,8 +241,15 @@ impl TidalApi {
 		let mut page = match first {
 			Some(items) if items.data.is_some() => items,
 			_ => {
+				let include = [("include", "items")];
 				self.session
-					.request(Method::GET, path, None, None, ApiVersion::OpenApi)
+					.request(
+						Method::GET,
+						path,
+						lengths.is_some().then_some(&include[..]),
+						None,
+						ApiVersion::OpenApi,
+					)
 					.await?
 			}
 		};
@@ -187,14 +272,17 @@ impl TidalApi {
 				.ok_or_else(|| TidalError::Unexpected("Missing Tidal playlist items".into()))?;
 			for item in items {
 				if matches!(item.kind, ItemKind::Track) {
-					let seconds = lengths
-						.and_then(|durations| {
-							durations
-								.get(&item.id)
-								.or_else(|| page_lengths.get(&item.id))
-						})
-						.copied()
-						.unwrap_or_default();
+					let seconds = match lengths {
+						Some(durations) => durations
+							.get(&item.id)
+							.or_else(|| page_lengths.get(&item.id))
+							.copied()
+							.filter(|length| *length > 0)
+							.ok_or_else(|| {
+								TidalError::Unexpected("Missing mix track duration".into())
+							})?,
+						None => 0,
+					};
 					visit(item.id, seconds);
 				}
 			}
@@ -223,13 +311,14 @@ impl TidalApi {
 	pub(super) async fn fetch_mix_endpoint(
 		&self,
 		endpoint: &'static str,
+		saved: &[MixTotals],
 	) -> Result<Vec<MixPlaylistInfo>, TidalError> {
 		let response = self
 			.session
 			.request::<MixEndpointResponse>(
 				Method::GET,
 				endpoint,
-				Some(&[("include", "items,items.coverArt,items.items")]),
+				Some(&[("include", "items,items.coverArt")]),
 				None,
 				ApiVersion::OpenApi,
 			)
@@ -258,7 +347,7 @@ impl TidalApi {
 			}
 		}
 		let mixes = stream::iter(playlists)
-			.map(|pl| self.mix_summary(pl, &covers, &lengths))
+			.map(|pl| self.mix_summary(pl, &covers, &lengths, saved))
 			.buffered(MIX_CONCURRENCY)
 			.collect()
 			.await;
@@ -270,6 +359,7 @@ impl TidalApi {
 		pl: MixPlaylistResource,
 		covers: &HashMap<String, String>,
 		lengths: &HashMap<String, i64>,
+		saved: &[MixTotals],
 	) -> MixPlaylistInfo {
 		let attrs = pl.attributes;
 		let mut count = attrs.number_of_track_items.or(attrs.number_of_items);
@@ -278,34 +368,28 @@ impl TidalApi {
 			.relationships
 			.map(|r| (r.cover_art, r.items))
 			.unwrap_or_default();
-		if (count.is_none() || duration.is_none())
-			&& count != Some(0)
-			&& let Some(page) = items.filter(|page| page.data.is_some())
-			&& let Ok(id) = encode_path_segment(&pl.id)
-		{
-			let mut path = StackStr::<96>::new();
-			path.push_str("/playlists/");
-			path.push_str(&id);
-			path.push_str("/relationships/items");
-			let mut tracks = 0i32;
-			let mut seconds = 0i64;
-			let result = self
-				.walk_playlist_tracks(
-					path.as_str(),
-					Some(*page),
-					MAX_MIX_CONTINUATIONS,
+		if (count.is_none() || duration.is_none()) && count != Some(0) {
+			let prior = saved.iter().find(|t| {
+				t.matches(&pl.id, attrs.last_modified_at.as_deref())
+					&& count.is_none_or(|n| n == t.song_count)
+					&& duration.is_none_or(|n| n == t.duration_secs)
+			});
+			let totals = if let Some(prior) = prior {
+				Ok((prior.song_count, prior.duration_secs))
+			} else {
+				self.mix_totals(
+					&pl.id,
+					items.map(|p| *p),
 					duration.is_none().then_some(lengths),
-					|_, length| {
-						tracks = tracks.saturating_add(1);
-						seconds = seconds.saturating_add(length);
-					},
 				)
-				.await;
-			match result {
-				Ok(()) => {
+				.await
+			};
+			match totals {
+				Ok((tracks, seconds)) if count.is_none_or(|n| n == tracks) => {
 					count.get_or_insert(tracks);
 					duration.get_or_insert(seconds);
 				}
+				Ok(_) => tracing::debug!("Inconsistent mix totals"),
 				Err(error) => tracing::debug!(%error, "Skipped incomplete mix totals"),
 			}
 		}
@@ -323,6 +407,74 @@ impl TidalApi {
 				.and_then(|data| data.into_iter().next())
 				.and_then(|link| covers.get(&link.id).cloned()),
 		}
+	}
+
+	async fn mix_totals(
+		&self,
+		id: &str,
+		first: Option<Items>,
+		lengths: Option<&HashMap<String, i64>>,
+	) -> Result<(i32, i64), TidalError> {
+		if first.as_ref().is_none_or(|p| p.data.is_none())
+			&& let Some(totals) = self.bulk_mix_totals(id).await?
+		{
+			return Ok(totals);
+		}
+		let path = playlist_path(id, true)?;
+		let mut tracks = 0i32;
+		let mut seconds = 0i64;
+		self.walk_playlist_tracks(
+			path.as_str(),
+			first,
+			MAX_MIX_CONTINUATIONS,
+			lengths,
+			|_, length| {
+				tracks = tracks.saturating_add(1);
+				seconds = seconds.saturating_add(length);
+			},
+		)
+		.await?;
+		Ok((tracks, seconds))
+	}
+
+	async fn bulk_mix_totals(&self, id: &str) -> Result<Option<(i32, i64)>, TidalError> {
+		let mut path = StackStr::<96>::new();
+		path.push_str("/mixes/");
+		path.push_str(&encode_path_segment(id)?);
+		path.push_str("/items");
+		let page = match self
+			.session
+			.request::<CollectionPage<MixEntry>>(
+				Method::GET,
+				path.as_str(),
+				Some(&[("limit", "100"), ("offset", "0")]),
+				None,
+				ApiVersion::V1,
+			)
+			.await
+		{
+			Ok(page) => page,
+			Err(
+				TidalError::ResourceNotFound(..) | TidalError::ApiError(400 | 405 | 410 | 422, _),
+			) => return Ok(None),
+			Err(TidalError::Parse(error)) if error.is_data() => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		if page.offset != Some(0)
+			|| page.items.len() > 100
+			|| page.limit.is_some_and(|n| n < page.items.len() as i32)
+			|| page.total_number_of_items != Some(page.items.len() as i32)
+		{
+			return Ok(None);
+		}
+		Ok(page
+			.items
+			.iter()
+			.filter(|row| matches!(row.kind, MixEntryKind::Track))
+			.try_fold((0, 0i64), |(n, seconds), row| {
+				(row.item.id > 0 && row.item.duration > 0).then_some(())?;
+				Some((n + 1, seconds.checked_add(row.item.duration)?))
+			}))
 	}
 
 	pub async fn get_openapi_playlist_detail(
@@ -899,6 +1051,116 @@ mod tests {
 	};
 
 	#[tokio::test]
+	async fn unchanged_mix_totals_reuse_the_revision_but_get_fresh_headers() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let seen = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			seen.fetch_add(1, Ordering::SeqCst);
+			async move {
+				if req.path.starts_with("/userDailyMixes/me?") {
+					assert!(req.path.contains("items.coverArt"));
+					assert!(!req.path.contains("items.items"));
+					return MockResponse::json(
+						200,
+						r#"{"included":[
+						{"type":"playlists","id":"a","attributes":{"name":"Renamed",
+						 "lastModifiedAt":"2026-12-27T02:00:00Z"}},
+						{"type":"playlists","id":"b","attributes":{"name":"Updated",
+						 "lastModifiedAt":"2026-12-28T02:00:00Z"}}
+					]}"#,
+					);
+				}
+				assert!(req.path.starts_with("/mixes/b/items?"));
+				assert!(req.path.contains("limit=100&offset=0"));
+				MockResponse::json(
+					200,
+					r#"{"offset":0,"limit":100,"totalNumberOfItems":3,"items":[
+					{"type":"track","item":{"id":15,"duration":31}},
+					{"type":"video","item":{"id":16,"duration":40}},
+					{"type":"track","item":{"id":15,"duration":31}}
+				]}"#,
+				)
+			}
+		})
+		.await;
+		let saved = ["a", "b"].map(|id| MixTotals {
+			id: id.into(),
+			last_updated: "2026-12-27T02:00:00Z".into(),
+			song_count: 40,
+			duration_secs: 8901,
+		});
+		let api = browsing_api(&server, "US");
+		let mixes = api
+			.fetch_mix_endpoint("/userDailyMixes/me", &saved)
+			.await
+			.expect("mixes");
+		assert_eq!(mixes.len(), 2);
+		assert_eq!(mixes[0].name, "Renamed");
+		assert_eq!((mixes[0].song_count, mixes[0].duration_secs), (40, 8901));
+		assert_eq!((mixes[1].song_count, mixes[1].duration_secs), (2, 62));
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+		assert!(MixTotals::needs_update(&saved, &mixes));
+		assert!(!MixTotals::needs_update(&saved[..1], &mixes[..1]));
+	}
+
+	#[tokio::test]
+	async fn incomplete_bulk_mixes_restart_from_the_first_public_page() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/mixes/") {
+				return MockResponse::json(
+					200,
+					r#"{"offset":0,"totalNumberOfItems":2,
+					"items":[{"type":"track","item":{"id":1,"duration":30}}]}"#,
+				);
+			}
+			assert!(req.path.starts_with("/playlists/a/relationships/items?"));
+			assert!(req.path.contains("include=items"));
+			assert!(!req.path.contains("cursor"));
+			MockResponse::json(
+				200,
+				r#"{"data":[{"type":"tracks","id":"2"}],
+				"included":[{"type":"tracks","id":"2","attributes":{"duration":"PT25S"}}]}"#,
+			)
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let totals = api
+			.mix_totals("a", None, Some(&HashMap::new()))
+			.await
+			.expect("fallback");
+		assert_eq!(totals, (1, 25));
+	}
+
+	#[tokio::test]
+	async fn missing_mix_durations_do_not_persist_partial_sums() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.path.starts_with("/userDailyMixes/") {
+				return MockResponse::json(
+					200,
+					r#"{"included":[{"type":"playlists","id":"missing",
+					"attributes":{"lastModifiedAt":"2026-12-27T02:00:00Z"}}]}"#,
+				);
+			}
+			if req.path.starts_with("/mixes/") {
+				return MockResponse::json(404, "{}");
+			}
+			MockResponse::json(
+				200,
+				r#"{"data":[{"type":"tracks","id":"1"},{"type":"tracks","id":"2"}],
+				"included":[{"type":"tracks","id":"1","attributes":{"duration":"PT30S"}}]}"#,
+			)
+		})
+		.await;
+		let api = browsing_api(&server, "US");
+		let mixes = api
+			.fetch_mix_endpoint("/userDailyMixes/me", &[])
+			.await
+			.expect("headers");
+		assert_eq!(mixes[0].duration_secs, 0);
+		assert!(!MixTotals::needs_update(&[], &mixes));
+	}
+
+	#[tokio::test]
 	async fn mix_continuations_run_concurrently_in_playlist_order() {
 		let group = Arc::new(tokio::sync::Barrier::new(MIX_CONCURRENCY));
 		let server = MockServer::start(move |req: MockRequest| {
@@ -928,7 +1190,7 @@ mod tests {
 		let api = browsing_api(&server, "US");
 		let mixes = tokio::time::timeout(
 			std::time::Duration::from_secs(5),
-			api.fetch_mix_endpoint("/userDailyMixes/me"),
+			api.fetch_mix_endpoint("/userDailyMixes/me", &[]),
 		)
 		.await
 		.expect("concurrent reads")
@@ -948,7 +1210,7 @@ mod tests {
 			let n = observed.fetch_add(1, Ordering::SeqCst);
 			async move {
 				if n == 0 {
-					assert!(req.path.contains("items.items"));
+					assert!(!req.path.contains("items.items"));
 					return MockResponse::json(
 						200,
 						r#"{"included":[
@@ -978,7 +1240,7 @@ mod tests {
 		.await;
 		let api = browsing_api(&server, "US");
 		let mixes = api
-			.fetch_mix_endpoint("/userDailyMixes/me")
+			.fetch_mix_endpoint("/userDailyMixes/me", &[])
 			.await
 			.expect("mixes");
 		assert_eq!(mixes[0].song_count, 4);
@@ -1008,7 +1270,7 @@ mod tests {
 		.await;
 		let api = browsing_api(&server, "US");
 		let mixes = api
-			.fetch_mix_endpoint("/userDailyMixes/me")
+			.fetch_mix_endpoint("/userDailyMixes/me", &[])
 			.await
 			.expect("mixes");
 		assert_eq!(mixes[0].song_count, 0);

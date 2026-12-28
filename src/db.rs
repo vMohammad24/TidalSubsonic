@@ -1,5 +1,6 @@
 mod bookmarks;
 pub(crate) mod library;
+mod mixes;
 
 use chrono::{DateTime, Utc};
 use sqlx::{

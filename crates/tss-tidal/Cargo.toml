@@ -18,7 +18,7 @@ httpdate = "1"
 moka = { version = "0.12", default-features = false, features = ["future", "sync"] }
 mp4ameta = { version = "0.13", optional = true }
 quick-xml = { version = "0.41", optional = true }
-reqwest = { version = "0.13.2", default-features = false, features = ["form", "http2", "json", "query", "rustls", "stream"] }
+reqwest = { version = "0.13.2", default-features = false, features = ["form", "gzip", "http2", "json", "query", "rustls", "stream"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"

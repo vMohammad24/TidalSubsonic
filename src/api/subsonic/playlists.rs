@@ -706,7 +706,10 @@ pub async fn get_playlists(
 				None
 			}
 		};
-		let (playlists_opt, mixes_res) = tokio::join!(user_playlists_fut, api.get_user_mixes_arc());
+		let (playlists_opt, mixes_res) = tokio::join!(
+			user_playlists_fut,
+			api.get_user_mixes_with_store(db.get_ref())
+		);
 
 		if let Some(playlists) = playlists_opt {
 			all_playlists.extend(playlists.items.into_iter().map(|playlist| {

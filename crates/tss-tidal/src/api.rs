@@ -11,6 +11,7 @@ mod relations;
 mod search;
 
 pub use genres::GenrePage;
+pub use playlists::{MixTotals, MixTotalsStore};
 
 pub const OPENAPI_PAGE_SIZE: u32 = 20;
 
@@ -698,6 +699,13 @@ impl TidalApi {
 	}
 
 	pub async fn get_user_mixes_arc(&self) -> Result<Arc<[MixPlaylistInfo]>, TidalError> {
+		self.get_user_mixes_with_store(&()).await
+	}
+
+	pub async fn get_user_mixes_with_store(
+		&self,
+		store: &impl MixTotalsStore,
+	) -> Result<Arc<[MixPlaylistInfo]>, TidalError> {
 		let user_id = self.user_id().ok_or_else(|| {
 			TidalError::Authentication("No authenticated user for mix fetch".into())
 		})?;
@@ -723,6 +731,10 @@ impl TidalApi {
 		self.session
 			.observe_cache_access("user_mixes", "miss", USER_MIXES_CACHE.entry_count());
 
+		let budget = Duration::from_millis(75);
+		let saved = tokio::time::timeout(budget, store.load(user_id, &key.1))
+			.await
+			.unwrap_or_default();
 		let endpoints = [
 			"/userDailyMixes/me",
 			"/userDiscoveryMixes/me",
@@ -731,14 +743,15 @@ impl TidalApi {
 		];
 
 		let (daily, discovery, new_release, offline) = tokio::join!(
-			self.fetch_mix_endpoint(endpoints[0]),
-			self.fetch_mix_endpoint(endpoints[1]),
-			self.fetch_mix_endpoint(endpoints[2]),
-			self.fetch_mix_endpoint(endpoints[3]),
+			self.fetch_mix_endpoint(endpoints[0], &saved),
+			self.fetch_mix_endpoint(endpoints[1], &saved),
+			self.fetch_mix_endpoint(endpoints[2], &saved),
+			self.fetch_mix_endpoint(endpoints[3], &saved),
 		);
 
 		let mut all_mixes: Vec<MixPlaylistInfo> = Vec::new();
 		let mut any_succeeded = false;
+		let mut complete = true;
 		for (endpoint, result) in [
 			(endpoints[0], daily),
 			(endpoints[1], discovery),
@@ -756,12 +769,16 @@ impl TidalApi {
 					);
 				}
 				Err(e) => {
+					complete = false;
 					tracing::warn!(endpoint = %endpoint, error = %e, "Failed to fetch mix endpoint");
 				}
 			}
 		}
 
 		let cached: Arc<[MixPlaylistInfo]> = Arc::from(all_mixes);
+		if complete && MixTotals::needs_update(&saved, &cached) {
+			let _ = tokio::time::timeout(budget, store.save(user_id, &key.1, &cached)).await;
+		}
 		if any_succeeded {
 			USER_MIXES_CACHE.insert(key, Arc::clone(&cached)).await;
 			self.session.observe_cache_access(
@@ -1765,14 +1782,14 @@ mod tests {
 				} else if req.path.starts_with("/userDiscoveryMixes/me") {
 					MockResponse::json(
 						200,
-						r#"{"included":[{"type":"playlists","id":"m-disc","attributes":{"name":"Discovery"}}]}"#,
+						r#"{"included":[{"type":"playlists","id":"m-disc","attributes":{"name":"Discovery","numberOfItems":0}}]}"#,
 					)
 				} else if req.path.starts_with("/userNewReleaseMixes/me") {
 					MockResponse::json(200, r#"{"included":[]}"#)
 				} else if req.path.starts_with("/userOfflineMixes/me") {
 					MockResponse::json(
 						200,
-						r#"{"included":[{"type":"playlists","id":"m-off","attributes":{"name":"Offline"}}]}"#,
+						r#"{"included":[{"type":"playlists","id":"m-off","attributes":{"name":"Offline","numberOfItems":0}}]}"#,
 					)
 				} else {
 					MockResponse::json(404, r#"{"error":"not_found"}"#)
@@ -1850,7 +1867,7 @@ mod tests {
 				}
 				MockResponse::json(
 					200,
-					r#"{"included":[{"type":"playlists","id":"daily","attributes":{"name":"Daily"}}]}"#,
+					r#"{"included":[{"type":"playlists","id":"daily","attributes":{"name":"Daily","numberOfItems":0}}]}"#,
 				)
 			}
 		})
