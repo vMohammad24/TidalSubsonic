@@ -23,7 +23,7 @@ use crate::api::subsonic::response::SubsonicResponder;
 use crate::db::{DbManager, LocalPlaylistWithCount};
 use crate::tidal::api::{TRACK_CACHE, cache_ttl, catalog::BATCH_SIZE};
 use crate::tidal::error::TidalError;
-use crate::tidal::models::entities::{MixPlaylistInfo, Playlist as TidalPlaylist};
+use crate::tidal::models::entities::{MixGains, MixPlaylistInfo, Playlist as TidalPlaylist};
 use crate::util::http_client::QsQuery;
 
 const EPOCH_CREATED_UTC: &str = "1970-01-01T00:00:00Z";
@@ -741,9 +741,13 @@ pub async fn get_playlist(
 			Err(_) => SubsonicResponseWrapper::error(10, "Invalid playlist ID format"),
 		}
 	} else if let Some(mix_id) = id.strip_prefix("v2_") {
-		match api.get_openapi_playlist_detail(mix_id).await {
+		match api
+			.mix_for_read(mix_id, |id| subsonic_ctx.visibility.allows_track_id(id))
+			.await
+		{
 			Ok(detail) => {
-				let (songs, _) = ordered_songs(&subsonic_ctx, &detail.track_ids, None).await;
+				let (mut songs, _) = ordered_songs(&subsonic_ctx, &detail.track_ids, None).await;
+				apply_mix_gains(&mut songs, &detail.track_gains);
 				let playlist = mix_playlist(MixPlaylistInfo {
 					id: detail.id,
 					name: detail.name,
@@ -771,6 +775,29 @@ pub async fn get_playlist(
 		}
 	};
 	SubsonicResponder(response)
+}
+
+fn apply_mix_gains(songs: &mut [Song], gains: &MixGains) {
+	if gains.is_empty() {
+		return;
+	}
+	for song in songs {
+		if let Ok(id) = song.id.parse::<i64>()
+			&& let Some(&(gain, peak)) = gains.get(&id)
+		{
+			let replay = song.replay_gain.get_or_insert_default();
+			if replay.track_gain == Some(0.0)
+				&& replay.track_peak == Some(0.0)
+				&& peak.is_some_and(|v| v > 0.0)
+			{
+				replay.track_gain = gain;
+				replay.track_peak = peak;
+				continue;
+			}
+			replay.track_gain = replay.track_gain.or(gain);
+			replay.track_peak = replay.track_peak.or(peak);
+		}
+	}
 }
 
 fn mix_playlist(mix: MixPlaylistInfo) -> SubsonicPlaylist {
@@ -834,14 +861,24 @@ async fn tidal_playlist(
 		api.resolved_playlist_tracks_arc(&playlist).await
 	};
 	let songs = match tracks {
-		Ok(tracks) => map_tidal_tracks_ref_batch(
-			tracks
-				.iter()
-				.map(Arc::as_ref)
-				.filter(|track| ctx.visibility.allows_track(track)),
-			ctx,
-			None,
-		),
+		Ok(tracks) => {
+			if ctx.favorites_were_pending()
+				&& let Some(reads) = api.pending_favorite_reads()
+				&& tracks.iter().any(|track| {
+					track.album.artist.is_none()
+						&& track.album.artists.as_deref().is_none_or(<[_]>::is_empty)
+				}) {
+				reads.wait_for_albums(Duration::from_millis(750)).await;
+			}
+			map_tidal_tracks_ref_batch(
+				tracks
+					.iter()
+					.map(Arc::as_ref)
+					.filter(|track| ctx.visibility.allows_track(track)),
+				ctx,
+				None,
+			)
+		}
 		Err(error) => {
 			let Some(ids) = submitted else {
 				return map_tidal_playlist_error(&error);
@@ -879,6 +916,35 @@ async fn with_entries(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn mix_gains_follow_visible_ids_and_only_fill_missing_values() {
+		let mut songs = ["32", "11", "32", "7"].map(|id| Song {
+			id: id.to_owned(),
+			..Default::default()
+		});
+		songs[0].replay_gain.get_or_insert_default().track_gain = Some(-8.0);
+		songs[1].replay_gain.get_or_insert_default().track_peak = Some(0.81);
+		let gains = MixGains::from([
+			(11, (Some(-2.0), Some(0.97))),
+			(15, (Some(-3.0), None)),
+			(32, (Some(-5.0), Some(0.93))),
+		]);
+		apply_mix_gains(&mut songs, &gains);
+		let first = songs[0].replay_gain.as_ref().expect("first gain");
+		assert_eq!(
+			(first.track_gain, first.track_peak),
+			(Some(-8.0), Some(0.93))
+		);
+		let second = songs[1].replay_gain.as_ref().expect("second gain");
+		assert_eq!(
+			(second.track_gain, second.track_peak),
+			(Some(-2.0), Some(0.81))
+		);
+		let duplicate = songs[2].replay_gain.as_ref().expect("duplicate gain");
+		assert_eq!((duplicate.track_gain, duplicate.track_peak), gains[&32]);
+		assert!(songs[3].replay_gain.is_none());
+	}
 
 	#[test]
 	fn mix_metadata_is_preserved_with_readonly_and_visibility_flags() {

@@ -102,10 +102,14 @@ impl VisibilityPolicy {
 
 	#[inline]
 	pub fn allows_artist(&self, artist: &Artist) -> bool {
-		let Some(inner) = &self.inner else {
-			return true;
-		};
-		inner.blocked_artists.is_empty() || !inner.blocked_artists.contains(&artist.id)
+		self.allows_artist_id(artist.id)
+	}
+
+	#[inline]
+	pub(super) fn allows_artist_id(&self, id: i64) -> bool {
+		self.inner
+			.as_ref()
+			.is_none_or(|p| !p.blocked_artists.contains(&id))
 	}
 
 	#[inline]

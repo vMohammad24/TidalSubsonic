@@ -73,7 +73,17 @@ async fn catalog_cover_url(
 			return Ok(Some(url));
 		}
 	}
-	if let Some(album) = cover_lookup(api.get_album_arc(id).await)? {
+	let album = api.get_album_arc(id);
+	let confirmed = tokio::sync::Notify::new();
+	let artist = api.get_artist_arc_when(id, confirmed.notified());
+	let allowed = ctx.visibility.allows_artist_id(id);
+	tokio::pin!(album, artist);
+	let (album, early) = tokio::select! {
+		biased;
+		result = &mut album => (result, None),
+		result = &mut artist, if allowed => (album.await, Some(result)),
+	};
+	if let Some(album) = cover_lookup(album)? {
 		if !ctx.visibility.allows_album(&album) {
 			return Ok(None);
 		}
@@ -81,7 +91,17 @@ async fn catalog_cover_url(
 			return Ok(Some(url));
 		}
 	}
-	Ok(cover_lookup(api.get_artist_arc(id).await)?
+	if !allowed {
+		return Ok(None);
+	}
+	let artist = match early {
+		Some(result) => result,
+		None => {
+			confirmed.notify_one();
+			artist.await
+		}
+	};
+	Ok(cover_lookup(artist)?
 		.filter(|artist| ctx.visibility.allows_artist(artist))
 		.and_then(|artist| {
 			artist

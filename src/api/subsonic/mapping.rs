@@ -598,6 +598,7 @@ pub(crate) fn map_tidal_track_ref_with_starred(
 	map_track(Cow::Borrowed(track), starred, album_attrs, artists)
 }
 
+#[cfg(test)]
 pub(crate) fn map_tidal_track_into_subsonic_with_starred(
 	track: TidalTrack,
 	starred: &StarredGuard<'_>,

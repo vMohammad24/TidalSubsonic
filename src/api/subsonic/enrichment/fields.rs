@@ -212,20 +212,20 @@ impl Fields {
 		match kind {
 			ItemKind::Song => Self::Song(Arc::new(SongFields::new(data))),
 			ItemKind::Album => Self::Album(Arc::new(AlbumFields::new(data))),
-			ItemKind::Artist => {
-				let roles: Vec<_> = data
-					.roles
-					.iter()
-					.map(|role| role.trim())
-					.filter(|role| !role.is_empty())
-					.map(str::to_ascii_lowercase)
-					.collect();
-				if roles.is_empty() {
-					Self::Empty
-				} else {
-					Self::Artist(roles.into())
-				}
-			}
+			ItemKind::Artist => Self::from_roles(data.roles.iter().map(AsRef::as_ref)),
+		}
+	}
+
+	pub(super) fn from_roles<'a>(roles: impl Iterator<Item = &'a str>) -> Self {
+		let roles: Vec<_> = roles
+			.map(str::trim)
+			.filter(|role| !role.is_empty())
+			.map(str::to_ascii_lowercase)
+			.collect();
+		if roles.is_empty() {
+			Self::Empty
+		} else {
+			Self::Artist(roles.into())
 		}
 	}
 

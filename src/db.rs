@@ -1,6 +1,8 @@
 mod bookmarks;
+mod catalog;
 pub(crate) mod library;
 mod mixes;
+mod pages;
 
 use chrono::{DateTime, Utc};
 use sqlx::{

@@ -232,11 +232,18 @@ pub struct SubsonicContextInner {
 }
 
 #[derive(Clone)]
-pub struct SubsonicContext(Arc<SubsonicContextInner>);
+pub struct SubsonicContext(Arc<SubsonicContextInner>, bool);
 
 impl SubsonicContext {
 	pub fn new(inner: SubsonicContextInner) -> Self {
-		Self(Arc::new(inner))
+		let pending = !inner.use_favorites
+			&& inner.tidal_api.user_id().is_some()
+			&& !inner.tidal_api.favorites_ready();
+		Self(Arc::new(inner), pending)
+	}
+
+	pub(super) fn favorites_were_pending(&self) -> bool {
+		self.1
 	}
 
 	pub(crate) fn starred_lookup(&self) -> StarredLookup {
@@ -728,6 +735,7 @@ where
 			let discovery = path.ends_with("/getOpenSubsonicExtensions");
 			let cover_art = path.ends_with("/getCoverArt");
 			let connecting = path.ends_with("/ping") || path.ends_with("/getMusicFolders");
+			let album_list = path.ends_with("/getAlbumList") || path.ends_with("/getAlbumList2");
 			let authenticate = |req: &ServiceRequest, query: &str| {
 				if discovery {
 					FastAuthOutcome::Public
@@ -952,6 +960,9 @@ where
 					{
 						Ok(session) => {
 							let api = super::enrichment::tidal_api(session);
+							if !album_list {
+								api.preload_if_needed();
+							}
 							if connecting && !details.use_playlists {
 								api.preload_user_mixes(Arc::clone(&manager.db));
 							}

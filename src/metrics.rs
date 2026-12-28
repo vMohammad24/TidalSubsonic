@@ -332,6 +332,12 @@ impl TidalObserver for MetricsInner {
 		self.cache_catalog.record(hits, misses, entries);
 	}
 
+	fn page_cache_access(&self, hit: bool) {
+		self.cache_accesses
+			.with_label_values(&["catalog_pages", if hit { "hit" } else { "miss" }])
+			.inc();
+	}
+
 	fn cache_access(&self, cache: &'static str, result: &'static str, entries: u64) {
 		if matches!(result, "hit" | "miss") {
 			self.record_cache_access(cache, result, entries);
@@ -513,6 +519,12 @@ impl TidalObserver for Metrics {
 	fn catalog_cache_accesses(&self, hits: u64, misses: u64, entries: u64) {
 		if let Some(inner) = &self.inner {
 			inner.catalog_cache_accesses(hits, misses, entries);
+		}
+	}
+
+	fn page_cache_access(&self, hit: bool) {
+		if let Some(inner) = &self.inner {
+			inner.page_cache_access(hit);
 		}
 	}
 

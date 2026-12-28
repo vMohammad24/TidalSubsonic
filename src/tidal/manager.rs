@@ -380,6 +380,9 @@ impl TidalClientManager {
 			.observe_tidal_session(Session::new(options, Some(self.token_update_tx.clone())));
 		if let Ok(id) = tidal_user_id.parse::<i64>() {
 			session.user_id = Some(id);
+			if id > 0 && stored_tokens.is_some() {
+				session = session.with_catalog_pages(self.db.clone());
+			}
 		}
 		let client = Arc::new(session);
 

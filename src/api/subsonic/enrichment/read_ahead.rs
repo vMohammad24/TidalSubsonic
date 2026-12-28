@@ -93,7 +93,7 @@ pub(super) fn observe(ctx: &SubsonicContext, id: i64) {
 	let Ok(permit) = SLOTS.try_acquire() else {
 		return;
 	};
-	let api = ctx.tidal_api.clone();
+	let ctx = ctx.clone();
 	tokio::spawn(async move {
 		let _permit = permit;
 		tokio::time::sleep(Duration::from_millis(12)).await;
@@ -102,14 +102,14 @@ pub(super) fn observe(ctx: &SubsonicContext, id: i64) {
 			.filter(|i| seen & (1 << i) == 0)
 			.map(|i| page.albums[i]);
 		let work = stream::iter(pending).for_each_concurrent(WINDOW, |id| {
-			let api = &api;
+			let ctx = &ctx;
 			async move {
 				let tracks = async {
-					if let Ok(tracks) = api.album_tracks_arc(id).await {
-						catalog::prime_songs(api, tracks.iter().map(|track| track.id)).await;
+					if let Ok(tracks) = ctx.tidal_api.album_tracks_arc(id).await {
+						catalog::prime_songs(ctx, tracks.iter().map(|track| track.id)).await;
 					}
 				};
-				tokio::join!(catalog::prime_album(api, id), tracks);
+				tokio::join!(catalog::prime_album(ctx, id), tracks);
 			}
 		});
 		let _ = tokio::time::timeout(Duration::from_secs(2), work).await;

@@ -26,12 +26,15 @@ use crate::tidal::models::entities::{
 use crate::util::http_client::QsQuery;
 use actix_web::{Responder, web};
 use chrono::Datelike;
+use futures_util::future::Either;
 use futures_util::{StreamExt, stream};
 use moka::sync::Cache;
 use rand::seq::{IteratorRandom, SliceRandom};
 use serde::Deserialize;
+use tokio::sync::Notify;
 
 const DEFAULT_RANDOM_GENRE: &str = "Pop";
+const GENRE_COUNT_CONCURRENCY: usize = 20;
 const MUSIC_FOLDER_ID: i32 = 1;
 const IGNORED_ARTICLES: &str = "The A An";
 
@@ -389,12 +392,38 @@ fn album_artist(album: &TidalAlbum) -> Option<&TidalArtist> {
 		.or_else(|| album.artists.as_deref()?.first())
 }
 
-async fn resolve_artist(ctx: &SubsonicContext, id: i64) -> Result<Arc<TidalArtist>, TidalError> {
-	let api = &ctx.tidal_api;
-	match api.get_artist_arc(id).await {
-		Err(TidalError::ResourceNotFound(..)) => {}
-		result => return result,
+async fn resolve_artist<T>(
+	visibility: &VisibilityPolicy,
+	mut id: i64,
+	lookup: impl AsyncFn(i64) -> Result<Arc<TidalArtist>, TidalError>,
+	alias: impl Future<Output = Result<i64, TidalError>>,
+	details: impl AsyncFn(i64) -> T,
+) -> Option<(Arc<TidalArtist>, T)> {
+	let mut alias = Some(alias);
+	loop {
+		let result = tokio::try_join!(lookup(id), async {
+			Ok(if visibility.allows_artist_id(id) {
+				Some(details(id).await)
+			} else {
+				None
+			})
+		});
+		match result {
+			Ok((artist, extra)) if visibility.allows_artist(&artist) => {
+				let extra = match extra {
+					Some(extra) if artist.id == id => extra,
+					_ => details(artist.id).await,
+				};
+				return Some((artist, extra));
+			}
+			Err(TidalError::ResourceNotFound(..)) => id = alias.take()?.await.ok()?,
+			_ => return None,
+		}
 	}
+}
+
+async fn artist_alias(ctx: &SubsonicContext, id: i64) -> Result<i64, TidalError> {
+	let api = &ctx.tidal_api;
 	let artist_id = match api.get_album_arc(id).await {
 		Ok(album) => album_artist(&album)
 			.filter(|_| ctx.visibility.allows_album(&album))
@@ -407,53 +436,142 @@ async fn resolve_artist(ctx: &SubsonicContext, id: i64) -> Result<Arc<TidalArtis
 		}
 		Err(error) => return Err(error),
 	};
-	let id = artist_id
+	artist_id
 		.filter(|&id| id > 0)
-		.ok_or_else(|| TidalError::ResourceNotFound("artist".to_string(), id.to_string()))?;
-	api.get_artist_arc(id).await
+		.ok_or_else(|| TidalError::ResourceNotFound("artist".to_string(), id.to_string()))
+}
+
+async fn prefer_album<A, B>(
+	album: impl Future<Output = Result<A, TidalError>>,
+	hint: &Notify,
+	alias: impl Future<Output = B>,
+	missing: impl Fn(&TidalError) -> bool,
+) -> Result<Either<A, B>, TidalError> {
+	let alias = async {
+		hint.notified().await;
+		alias.await
+	};
+	tokio::pin!(album, alias);
+	let (result, early) = tokio::select! {
+		biased;
+		result = &mut album => (result, None),
+		value = &mut alias => (album.await, Some(value)),
+	};
+	match result {
+		Err(error) if missing(&error) => {
+			let value = match early {
+				Some(value) => value,
+				None => {
+					hint.notify_one();
+					alias.await
+				}
+			};
+			Ok(Either::Right(value))
+		}
+		other => other.map(Either::Left),
+	}
+}
+
+async fn album_info(
+	ctx: &SubsonicContext,
+	id: i64,
+) -> Result<Option<super::models::AlbumInfo>, TidalError> {
+	let api = &ctx.tidal_api;
+	reviewed_album(&ctx.visibility, id, api.get_album_arc(id), async |id| {
+		api.get_album_review(id).await.ok().flatten()
+	})
+	.await
+}
+
+async fn reviewed_album(
+	visibility: &VisibilityPolicy,
+	id: i64,
+	album: impl Future<Output = Result<Arc<TidalAlbum>, TidalError>>,
+	review: impl AsyncFn(i64) -> Option<Arc<str>>,
+) -> Result<Option<super::models::AlbumInfo>, TidalError> {
+	let (album, early) = tokio::try_join!(album, async {
+		Ok(if visibility.is_empty() {
+			Some(review(id).await)
+		} else {
+			None
+		})
+	})?;
+	if !visibility.allows_album(&album) {
+		return Ok(None);
+	}
+	let review = match early {
+		Some(notes) if album.id == id => notes,
+		_ => review(album.id).await,
+	};
+	Ok(Some(album_info_fields(&album, review)))
+}
+
+fn album_info_fields(album: &TidalAlbum, review: Option<Arc<str>>) -> super::models::AlbumInfo {
+	let cover = album.cover.as_deref();
+	let notes = review
+		.map(|text| clean_artist_bio(&text))
+		.filter(|notes| !notes.is_empty());
+	super::models::AlbumInfo {
+		notes,
+		music_brainz_id: None,
+		small_image_url: cover.map(|c| mapping::build_tidal_image_url(c, "/320x320.jpg")),
+		medium_image_url: cover.map(|c| mapping::build_tidal_image_url(c, "/750x750.jpg")),
+		large_image_url: cover.map(|c| mapping::build_tidal_image_url(c, "/1280x1280.jpg")),
+		last_fm_url: None,
+	}
+}
+
+async fn track_album_info(ctx: &SubsonicContext, id: i64) -> Option<super::models::AlbumInfo> {
+	let api = &ctx.tidal_api;
+	let track = api.get_track_arc(id).await.ok()?;
+	if !ctx.visibility.allows_track(&track) {
+		return None;
+	}
+	let album = &track.album;
+	if ctx.visibility.is_empty()
+		&& album.id > 0
+		&& album.id != id
+		&& album
+			.cover
+			.as_deref()
+			.is_some_and(|cover| !cover.is_empty())
+		&& album.duration.is_some()
+		&& album.number_of_tracks.is_some()
+		&& !ALBUM_CACHE.contains_key(&album.id)
+	{
+		let review = api.get_album_review(album.id).await.ok().flatten();
+		return Some(album_info_fields(album, review));
+	}
+	album_info(ctx, album.id).await.ok().flatten()
 }
 
 pub async fn get_album_info(
 	query: QsQuery<IdQuery>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
 ) -> impl Responder {
-	let api = &subsonic_ctx.tidal_api;
-
 	if let Ok(id) = query.id.parse::<i64>() {
-		let album = match api.get_album_arc(id).await {
-			Ok(album) => Some(album),
-			Err(TidalError::ResourceNotFound(..)) => {
-				if let Ok(track) = api.get_track_arc(id).await
-					&& subsonic_ctx.visibility.allows_track(&track)
-				{
-					api.get_album_arc(track.album.id).await.ok()
-				} else {
-					None
-				}
-			}
+		let hint = Notify::new();
+		if subsonic_ctx.visibility.is_empty()
+			&& TRACK_CACHE.contains_key(&id)
+			&& !ALBUM_CACHE.contains_key(&id)
+		{
+			hint.notify_one();
+		}
+		let info = match prefer_album(
+			album_info(&subsonic_ctx, id),
+			&hint,
+			track_album_info(&subsonic_ctx, id),
+			|error| matches!(error, TidalError::ResourceNotFound(..)),
+		)
+		.await
+		{
+			Ok(Either::Left(info) | Either::Right(info)) => info,
 			Err(error) => {
 				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
 			}
 		};
 
-		if let Some(album) = album.filter(|album| subsonic_ctx.visibility.allows_album(album)) {
-			let cover = album.cover.as_deref();
-			let notes = api
-				.get_album_review(album.id)
-				.await
-				.ok()
-				.flatten()
-				.map(|text| clean_artist_bio(&text))
-				.filter(|notes| !notes.is_empty());
-			let info = crate::api::subsonic::models::AlbumInfo {
-				notes,
-				music_brainz_id: None,
-				small_image_url: cover.map(|c| mapping::build_tidal_image_url(c, "/320x320.jpg")),
-				medium_image_url: cover.map(|c| mapping::build_tidal_image_url(c, "/750x750.jpg")),
-				large_image_url: cover.map(|c| mapping::build_tidal_image_url(c, "/1280x1280.jpg")),
-				last_fm_url: None,
-			};
-
+		if let Some(info) = info {
 			let mut resp = SubsonicResponseWrapper::ok();
 			resp.response.album_info = Some(info);
 			return SubsonicResponder(resp);
@@ -482,27 +600,31 @@ pub async fn get_artist_info(
 	let api = &subsonic_ctx.tidal_api;
 	let similar_limit = resolve_artist_info_similar_limit(query.count);
 
+	let details = async |id| {
+		tokio::join!(api.get_artist_bio_arc(id), async {
+			if similar_limit == 0 {
+				None
+			} else {
+				api.get_similar_artists(id, similar_limit, 0).await.ok()
+			}
+		})
+	};
 	if let Ok(id) = query.id.parse::<i64>()
-		&& let Ok(artist) = resolve_artist(&subsonic_ctx, id).await
-		&& subsonic_ctx.visibility.allows_artist(&artist)
+		&& let Some((artist, (bio_res, similars))) = resolve_artist(
+			&subsonic_ctx.visibility,
+			id,
+			|id| api.get_artist_arc(id),
+			artist_alias(&subsonic_ctx, id),
+			details,
+		)
+		.await
 	{
-		let artist_id = artist.id;
-		let (bio_res, similars_res) = if similar_limit == 0 {
-			(api.get_artist_bio_arc(artist_id).await, None)
-		} else {
-			let (bio_res, similars_res) = tokio::join!(
-				api.get_artist_bio_arc(artist_id),
-				api.get_similar_artists(artist_id, similar_limit, 0),
-			);
-			(bio_res, Some(similars_res))
-		};
-
 		let bio_str = bio_res
 			.ok()
 			.map(|bio| clean_artist_bio(&bio.text))
 			.filter(|bio| !bio.is_empty());
 
-		let similar_artists = if let Some(Ok(similars)) = similars_res {
+		let similar_artists = if let Some(similars) = similars {
 			mapping::map_tidal_artists_batch(
 				similars
 					.items
@@ -571,14 +693,6 @@ impl RandomSongsQuery {
 			})
 			.or_else(|| mapping::extract_year(track.stream_start_date.as_deref()));
 		album_matches_year_filter(year, self.from_year, self.to_year)
-	}
-}
-
-fn eq_case_insensitive(a: &str, b: &str) -> bool {
-	if a.is_ascii() && b.is_ascii() {
-		a.eq_ignore_ascii_case(b)
-	} else {
-		a.to_lowercase() == b.to_lowercase()
 	}
 }
 
@@ -700,38 +814,6 @@ fn clean_artist_bio(text: &str) -> String {
 	}
 }
 
-fn genre_key(value: &str) -> impl Iterator<Item = char> + '_ {
-	value
-		.chars()
-		.filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '/'))
-		.flat_map(char::to_lowercase)
-}
-
-fn resolve_genre_path<'a>(genre: &'a str, categories: &'a [Category]) -> &'a str {
-	let trimmed = genre.trim();
-	if trimmed.is_empty() {
-		return "";
-	}
-
-	let mut alias = None;
-	for category in categories {
-		let path = category.path.trim();
-		if path.is_empty() {
-			continue;
-		}
-		let name = category.name.trim();
-		if eq_case_insensitive(name, trimmed) || eq_case_insensitive(path, trimmed) {
-			return path;
-		}
-		if alias.is_none()
-			&& (genre_key(name).eq(genre_key(trimmed)) || genre_key(path).eq(genre_key(trimmed)))
-		{
-			alias = Some(path);
-		}
-	}
-	alias.unwrap_or(trimmed)
-}
-
 fn pick_random_genre_path<'a>(categories: &'a [Category], rng: &mut impl rand::Rng) -> &'a str {
 	categories
 		.iter()
@@ -844,6 +926,50 @@ where
 	Ok((map(&items), total))
 }
 
+async fn next_random_genre<'a>(
+	ctx: &SubsonicContext,
+	categories: &'a [Category],
+	limit: u32,
+) -> &'a str {
+	use crate::tidal::session::{CatalogPages, PageKey};
+	static READ_AHEAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+	let draw = || pick_random_genre_path(categories, &mut rand::rng());
+	let api = &ctx.tidal_api;
+	let (Some(db), Some(account)) = (
+		&ctx.db,
+		api.user_id()
+			.filter(|_| limit <= 50 && !categories.is_empty()),
+	) else {
+		return draw();
+	};
+	let country = api.catalog_country();
+	let key = PageKey::NextGenre(limit);
+	let saved = db.load(account, &country, key).await;
+	let selected = saved
+		.as_deref()
+		.and_then(|path| {
+			categories
+				.iter()
+				.filter(|cat| cat.has_tracks != Some(false))
+				.map(|cat| cat.path.trim())
+				.find(|candidate| !candidate.is_empty() && candidate.as_bytes() == path)
+		})
+		.unwrap_or_else(draw);
+	if let Ok(slot) = READ_AHEAD.try_acquire() {
+		let next = draw().to_owned();
+		let db = db.clone();
+		let api = api.clone();
+		tokio::spawn(async move {
+			let _slot = slot;
+			if api.get_genre_tracks_arc(&next, limit, 0).await.is_ok() {
+				db.save(account, &country, key, next.as_bytes()).await;
+			}
+		});
+	}
+	selected
+}
+
 pub async fn get_random_songs(
 	query: QsQuery<RandomSongsQuery>,
 	subsonic_ctx: web::ReqData<SubsonicContext>,
@@ -857,18 +983,19 @@ pub async fn get_random_songs(
 	let mut songs = Vec::new();
 	if size > 0 {
 		let api = &subsonic_ctx.tidal_api;
-		let categories = api.get_categories_arc().await.unwrap_or_default();
 		let requested = q.genre.as_deref().map(str::trim).filter(|g| !g.is_empty());
-		let path = match requested {
-			Some(genre) => resolve_genre_path(genre, &categories),
-			None => pick_random_genre_path(&categories, &mut rand::rng()),
+		let genre = api.named_genre(requested.unwrap_or_default());
+		let limit = (size as u32 * 2).clamp(50, 500);
+		let (path, page) = if requested.is_some() {
+			let page = genre.tracks(limit, 0).await;
+			(genre.path().await, page)
+		} else {
+			let path = next_random_genre(&subsonic_ctx, genre.categories().await, limit).await;
+			(path, api.get_genre_tracks_arc(path, limit, 0).await)
 		};
 		let visible =
 			|track: &Track| subsonic_ctx.visibility.allows_track(track) && q.matches_year(track);
-		match api
-			.get_genre_tracks_arc(path, (size as u32 * 2).clamp(50, 500), 0)
-			.await
-		{
+		match page {
 			Ok(page) => {
 				let mut rng = rand::rng();
 				let mut tracks = page
@@ -879,7 +1006,7 @@ pub async fn get_random_songs(
 					.sample(&mut rng, size);
 				tracks.shuffle(&mut rng);
 				songs = mapping::map_tidal_tracks_ref_batch(tracks, &subsonic_ctx, None);
-				let genre = genre_name(path, &categories);
+				let genre = genre_name(path, genre.categories().await);
 				for song in &mut songs {
 					song.add_genre(genre);
 				}
@@ -933,13 +1060,12 @@ pub async fn get_songs_by_genre(
 		.map(str::trim)
 		.filter(|g| !g.is_empty())
 	{
-		let categories = api.get_categories_arc().await.unwrap_or_default();
-		let path = resolve_genre_path(genre, &categories);
+		let genre = api.named_genre(genre);
 		match map_genre_page(
 			offset,
 			count,
 			!subsonic_ctx.visibility.is_empty(),
-			|limit, offset| api.get_genre_tracks_arc(path, limit, offset),
+			|limit, offset| genre.tracks(limit, offset),
 			|track| subsonic_ctx.visibility.allows_track(track),
 			|tracks| {
 				mapping::map_tidal_tracks_ref_batch(
@@ -952,13 +1078,14 @@ pub async fn get_songs_by_genre(
 		.await
 		{
 			Ok((mut songs, _)) => {
-				let name = genre_name(path, &categories);
+				let name = genre_name(genre.path().await, genre.categories().await);
 				for song in &mut songs {
 					song.add_genre(name);
 				}
 				songs
 			}
 			Err(error) => {
+				let path = genre.path().await;
 				tracing::warn!(genre = path, %error, "Failed to fetch Tidal genre tracks for getSongsByGenre");
 				Vec::new()
 			}
@@ -1008,7 +1135,7 @@ pub async fn get_genres(
 		.collect();
 	let mut counts = stream::iter(visible.enumerate())
 		.map(|(index, cat)| async move { (index, api.get_genre_totals(cat).await) })
-		.buffer_unordered(4);
+		.buffer_unordered(GENRE_COUNT_CONCURRENCY);
 	let fetch_counts = async {
 		while let Some((index, result)) = counts.next().await {
 			match result {
@@ -1526,6 +1653,9 @@ pub async fn get_album_list(
 	} else {
 		list_query.r#type.as_str()
 	};
+	if effective_type != "starred" || subsonic_ctx.use_favorites {
+		api.preload_if_needed();
+	}
 
 	tracing::debug!(
 		user = %subsonic_ctx.user,
@@ -1610,16 +1740,12 @@ pub async fn get_album_list(
 				return SubsonicResponder(SubsonicResponseWrapper::error(10, "Missing genre"))
 					.customize();
 			};
-			let categories = api.get_categories_arc().await.unwrap_or_default();
-			let path = resolve_genre_path(genre, &categories);
-			if path.contains('/') && !categories.is_empty() {
-				return album_list_response(req.path(), Vec::new(), Some(0), &subsonic_ctx).await;
-			}
-			match map_genre_page(
+			let named = api.named_genre(genre);
+			let page = map_genre_page(
 				offset,
 				size,
 				subsonic_ctx.visibility.filters_albums(),
-				|limit, offset| api.get_genre_albums_arc(path, limit, offset),
+				|limit, offset| named.albums(limit, offset),
 				|album| subsonic_ctx.visibility.allows_album(album),
 				|albums| {
 					mapping::map_tidal_albums_ref_batch(
@@ -1629,12 +1755,17 @@ pub async fn get_album_list(
 					)
 				},
 			)
-			.await
-			{
+			.await;
+			let path = named.path().await;
+			let categories = named.categories().await;
+			if path.contains('/') && !categories.is_empty() {
+				return album_list_response(req.path(), Vec::new(), Some(0), &subsonic_ctx).await;
+			}
+			match page {
 				Ok((albums, total)) => {
 					total_count = total;
 					subsonic_albums = albums;
-					let genre = genre_name(path, &categories);
+					let genre = genre_name(path, categories);
 					for album in &mut subsonic_albums {
 						album.add_genre(genre);
 					}
@@ -1796,20 +1927,54 @@ fn visible_songs(
 	)
 }
 
+struct AlbumTracks {
+	album: Arc<TidalAlbum>,
+	tracks: Result<Arc<[Arc<Track>]>, Arc<TidalError>>,
+}
+
+async fn album_tracks(
+	ctx: &SubsonicContext,
+	album_id: i64,
+	missing: impl Fn(),
+) -> Result<Option<AlbumTracks>, TidalError> {
+	let api = &ctx.tidal_api;
+	let (album, tracks) = if ctx.visibility.is_empty() {
+		api.album_with_track_preview(album_id, |tracks| {
+			let Some(tracks) = tracks else {
+				return missing();
+			};
+			if ctx.db.is_none()
+				|| tracks.len() <= OPENAPI_PAGE_SIZE as usize
+				|| tracks.len() > super::enrichment::MAX_IDS_PER_KIND
+			{
+				return;
+			}
+			let (embedded, tail) = tracks.split_at(OPENAPI_PAGE_SIZE as usize);
+			let ids = tail
+				.iter()
+				.map(|track| track.id)
+				.filter(|id| !embedded.iter().any(|track| track.id == *id));
+			super::enrichment::prime_library(ctx, crate::db::library::ItemKind::Song, ids);
+		})
+		.await?
+	} else {
+		let album = api.get_album_arc(album_id).await?;
+		if !ctx.visibility.allows_album(&album) {
+			return Ok(None);
+		}
+		(album, api.album_tracks_arc(album_id).await)
+	};
+	Ok(Some(AlbumTracks { album, tracks }))
+}
+
 async fn album_response(
 	ctx: &SubsonicContext,
 	album_id: i64,
 ) -> Result<SubsonicResponseWrapper, AppError> {
-	let api = &ctx.tidal_api;
-	let (album, tracks) = if ctx.visibility.is_empty() {
-		api.album_with_tracks(album_id).await?
-	} else {
-		let album = api.get_album_arc(album_id).await?;
-		if !ctx.visibility.allows_album(&album) {
-			return Err(AppError::NotFound("Album not found".into()));
-		}
-		(album, api.album_tracks_arc(album_id).await?)
-	};
+	let AlbumTracks { album, tracks } = album_tracks(ctx, album_id, || {})
+		.await?
+		.ok_or_else(|| AppError::NotFound("Album not found".into()))?;
+	let tracks = tracks?;
 
 	let songs = visible_songs(ctx, Some(&album), &tracks);
 	let mut result =
@@ -1836,6 +2001,22 @@ pub async fn get_album(query: QsQuery<IdQuery>, ctx: web::ReqData<SubsonicContex
 	})
 }
 
+async fn artist_with_releases<R, P>(
+	artist: impl Future<Output = Result<Arc<TidalArtist>, TidalError>>,
+	releases: impl Future<Output = R>,
+	prime: impl FnOnce(&R) -> Option<P>,
+) -> Result<(Arc<TidalArtist>, R, Option<P>), TidalError> {
+	tokio::pin!(artist, releases);
+	tokio::select! {
+		biased;
+		result = &mut artist => Ok((result?, releases.await, None)),
+		albums = &mut releases => {
+			let prefetch = prime(&albums);
+			Ok((artist.await?, albums, prefetch))
+		}
+	}
+}
+
 pub async fn get_artist(
 	query: QsQuery<IdQuery>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
@@ -1847,16 +2028,23 @@ pub async fn get_artist(
 			let Ok(artist_id @ 1..) = query.id.parse::<i64>() else {
 				return Err(AppError::BadRequest("Invalid artist ID".into()));
 			};
-			let releases = discography::releases(&subsonic_ctx, artist_id);
-			let (tidal_artist, releases) = if subsonic_ctx.visibility.is_empty() {
-				tokio::try_join!(api.get_artist_arc(artist_id), async { Ok(releases.await) })?
-			} else {
-				let artist = api.get_artist_arc(artist_id).await?;
-				if !subsonic_ctx.visibility.allows_artist(&artist) {
-					return Err(AppError::NotFound("Artist not found".into()));
-				}
-				(artist, releases.await)
-			};
+			if !subsonic_ctx.visibility.allows_artist_id(artist_id) {
+				return Err(AppError::NotFound("Artist not found".into()));
+			}
+			let (tidal_artist, releases, _prefetch) = artist_with_releases(
+				api.get_artist_arc(artist_id),
+				discography::releases(&subsonic_ctx, artist_id),
+				|albums| {
+					super::enrichment::prime_albums(
+						&subsonic_ctx,
+						albums.iter().map(|album| album.id),
+					)
+				},
+			)
+			.await?;
+			if !subsonic_ctx.visibility.allows_artist(&tidal_artist) {
+				return Err(AppError::NotFound("Artist not found".into()));
+			}
 			let albums = discography::map_releases(&subsonic_ctx, &tidal_artist, &releases);
 			super::enrichment::remember_albums(&subsonic_ctx, &albums);
 
@@ -1918,6 +2106,17 @@ fn directory_starred(ctx: &SubsonicContext, id: i64) -> Option<String> {
 		.filter(|date| !date.is_empty())
 }
 
+fn directory_album_missing(error: &TidalError, missing: &Notify) -> bool {
+	if !matches!(
+		error,
+		TidalError::ResourceNotFound(..) | TidalError::ApiError(404, _)
+	) {
+		return false;
+	}
+	missing.notify_waiters();
+	true
+}
+
 pub async fn get_music_directory(
 	query: QsQuery<IdQuery>,
 	subsonic_ctx: actix_web::web::ReqData<SubsonicContext>,
@@ -1956,21 +2155,72 @@ pub async fn get_music_directory(
 
 	if let Ok(num_id) = query.id.parse::<i64>() {
 		let folder_id = query.0.id;
-		let album = match api.get_album_arc(num_id).await {
-			Ok(album) => Some(album),
-			Err(TidalError::ResourceNotFound(..) | TidalError::ApiError(404, _)) => None,
-			Err(error) => {
-				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
+		let hint = Notify::new();
+		let missing = Notify::new();
+		let confirm_artist = missing.notified();
+		let start_releases = missing.notified();
+		let artist = async {
+			if !subsonic_ctx.visibility.allows_artist_id(num_id) {
+				return None;
+			}
+			if subsonic_ctx.visibility.is_empty() {
+				Some(
+					artist_with_releases(
+						api.get_artist_arc_when(num_id, confirm_artist),
+						async {
+							start_releases.await;
+							discography::releases(&subsonic_ctx, num_id).await
+						},
+						|albums| {
+							super::enrichment::prime_albums(
+								&subsonic_ctx,
+								albums.iter().map(|album| album.id),
+							)
+						},
+					)
+					.await,
+				)
+			} else {
+				match api.get_artist_arc(num_id).await {
+					Ok(artist) if subsonic_ctx.visibility.allows_artist(&artist) => {
+						let releases = discography::releases(&subsonic_ctx, artist.id).await;
+						Some(Ok((artist, releases, None)))
+					}
+					Ok(_) => None,
+					Err(error) => Some(Err(error)),
+				}
 			}
 		};
-		if let Some(tidal_album) = album {
-			if !subsonic_ctx.visibility.allows_album(&tidal_album) {
+		let target = match prefer_album(
+			album_tracks(&subsonic_ctx, num_id, || {
+				if num_id > 0 {
+					hint.notify_one();
+				}
+			}),
+			&hint,
+			Box::pin(artist),
+			|error| directory_album_missing(error, &missing),
+		)
+		.await
+		{
+			Ok(Either::Left(Some(album))) => Either::Left(album),
+			Ok(Either::Right(Some(artist))) => Either::Right(artist),
+			Ok(_) => {
 				return SubsonicResponder(SubsonicResponseWrapper::error(
 					70,
 					"Directory not found",
 				));
 			}
-			let tracks = match api.album_tracks_arc(num_id).await {
+			Err(error) => {
+				return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
+			}
+		};
+		if let Either::Left(AlbumTracks {
+			album: tidal_album,
+			tracks,
+		}) = target
+		{
+			let tracks = match tracks {
 				Ok(tracks) => tracks,
 				Err(error) => {
 					return SubsonicResponder(SubsonicResponseWrapper::from_upstream_error(&error));
@@ -1998,14 +2248,7 @@ pub async fn get_music_directory(
 			return SubsonicResponder(resp);
 		}
 
-		if let Ok(tidal_artist) = api.get_artist_arc(num_id).await {
-			if !subsonic_ctx.visibility.allows_artist(&tidal_artist) {
-				return SubsonicResponder(SubsonicResponseWrapper::error(
-					70,
-					"Directory not found",
-				));
-			}
-			let releases = discography::releases(&subsonic_ctx, tidal_artist.id).await;
+		if let Either::Right(Ok((tidal_artist, releases, _prefetch))) = target {
 			let albums = discography::map_releases(&subsonic_ctx, &tidal_artist, &releases);
 			let children: Vec<_> = albums
 				.into_iter()
@@ -2045,8 +2288,161 @@ pub async fn get_internet_radio_stations() -> impl Responder {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::tidal::api::resolve_genre_path;
 	use actix_web::body::to_bytes;
 	use actix_web::test::TestRequest;
+
+	#[tokio::test]
+	async fn album_info_uses_the_resolved_review_and_skips_hidden_albums() {
+		let review =
+			async |id: i64| Some(Arc::<str>::from(if id == 9 { "resolved" } else { "alias" }));
+		let album = || {
+			std::future::ready(Ok(Arc::new(TidalAlbum {
+				id: 9,
+				..Default::default()
+			})))
+		};
+		let info = reviewed_album(&VisibilityPolicy::default(), 8, album(), review)
+			.await
+			.expect("lookup")
+			.expect("visible album");
+		assert_eq!(info.notes.as_deref(), Some("resolved"));
+		let hidden = reviewed_album(
+			&VisibilityPolicy::new([], [9], []),
+			8,
+			album(),
+			async |_| panic!("unexpected review for hidden album"),
+		)
+		.await
+		.expect("lookup");
+		assert!(hidden.is_none());
+	}
+
+	#[tokio::test]
+	async fn releases_prime_metadata_while_the_artist_is_still_pending() {
+		let primed = Notify::new();
+		let lookup = artist_with_releases(
+			async {
+				primed.notified().await;
+				Ok(Arc::new(TidalArtist {
+					id: 9,
+					..Default::default()
+				}))
+			},
+			async { [31, 42] },
+			|ids| {
+				assert_eq!(ids, &[31, 42]);
+				primed.notify_one();
+				Some(7)
+			},
+		);
+		let (artist, releases, held) = tokio::time::timeout(Duration::from_secs(1), lookup)
+			.await
+			.expect("metadata overlapped the artist read")
+			.expect("artist");
+		assert_eq!(artist.id, 9);
+		assert_eq!(releases, [31, 42]);
+		assert_eq!(held, Some(7));
+	}
+
+	#[tokio::test]
+	async fn directory_hint_only_publishes_an_artist_after_an_album_miss() {
+		for (hinted, result) in [
+			(
+				false,
+				Err(TidalError::ResourceNotFound("album".into(), "9".into())),
+			),
+			(true, Err(TidalError::ApiError(404, String::new()))),
+			(true, Err(TidalError::RateLimit)),
+			(true, Ok(9)),
+		] {
+			let hint = Notify::new();
+			let started = Notify::new();
+			let missing = Notify::new();
+			let publish = missing.notified();
+			let releases = missing.notified();
+			let fallback = matches!(
+				result,
+				Err(TidalError::ResourceNotFound(..) | TidalError::ApiError(404, _))
+			);
+			let lookup = prefer_album(
+				async {
+					if hinted {
+						hint.notify_one();
+						started.notified().await;
+					}
+					result
+				},
+				&hint,
+				async {
+					started.notify_one();
+					tokio::join!(publish, releases);
+					assert!(fallback);
+				},
+				|error| directory_album_missing(error, &missing),
+			);
+			let target = tokio::time::timeout(Duration::from_secs(1), lookup)
+				.await
+				.expect("directory lookup completed");
+			if fallback {
+				assert!(matches!(target, Ok(Either::Right(()))));
+			} else {
+				assert!(matches!(
+					target,
+					Ok(Either::Left(9)) | Err(TidalError::RateLimit)
+				));
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn album_alias_waits_for_a_hint_and_never_overrides_a_direct_result() {
+		let hint = Notify::new();
+		let direct = prefer_album(
+			async {
+				tokio::task::yield_now().await;
+				Ok(1)
+			},
+			&hint,
+			async { panic!("direct lookup started an alias") },
+			|_| true,
+		)
+		.await;
+		assert!(matches!(direct, Ok(Either::Left(1))));
+
+		for result in [
+			Ok(1),
+			Err(TidalError::RateLimit),
+			Err(TidalError::ResourceNotFound("album".into(), "1".into())),
+		] {
+			let started = Notify::new();
+			let expected = result.is_ok();
+			let missing = matches!(result, Err(TidalError::ResourceNotFound(..)));
+			let lookup = prefer_album(
+				async {
+					hint.notify_one();
+					started.notified().await;
+					result
+				},
+				&hint,
+				async {
+					started.notify_one();
+					2
+				},
+				|e| matches!(e, TidalError::ResourceNotFound(..)),
+			);
+			let resolved = tokio::time::timeout(Duration::from_secs(1), lookup)
+				.await
+				.expect("alias overlapped");
+			if expected {
+				assert!(matches!(resolved, Ok(Either::Left(1))));
+			} else if missing {
+				assert!(matches!(resolved, Ok(Either::Right(2))));
+			} else {
+				assert!(matches!(resolved, Err(TidalError::RateLimit)));
+			}
+		}
+	}
 
 	#[test]
 	fn music_folder_filters_validate_every_requested_id() {
@@ -2848,6 +3244,96 @@ mod tests {
 			let picked = pick_random_genre_path(&mixed, &mut rng);
 			assert!(picked == "indie-rock" || picked == "jazz");
 		}
+	}
+
+	#[tokio::test]
+	async fn artist_info_starts_details_during_resolution_and_uses_canonical_ids() {
+		let started = std::cell::Cell::new(false);
+		let (artist, details) = resolve_artist(
+			&VisibilityPolicy::default(),
+			11,
+			async |id| {
+				tokio::task::yield_now().await;
+				assert!(started.get());
+				Ok(Arc::new(TidalArtist {
+					id: id + 1,
+					..Default::default()
+				}))
+			},
+			async { panic!("unexpected alias") },
+			async |id| {
+				started.set(true);
+				id
+			},
+		)
+		.await
+		.expect("artist");
+		assert_eq!(artist.id, 12);
+		assert_eq!(details, 12);
+	}
+
+	#[tokio::test]
+	async fn artist_info_cancels_pending_details_before_resolving_an_alias() {
+		let visibility = VisibilityPolicy::default();
+		let request = resolve_artist(
+			&visibility,
+			21,
+			async |id| {
+				if id == 21 {
+					tokio::task::yield_now().await;
+					return Err(TidalError::ResourceNotFound(
+						"artist".into(),
+						id.to_string(),
+					));
+				}
+				Ok(Arc::new(TidalArtist {
+					id,
+					..Default::default()
+				}))
+			},
+			async { Ok(22) },
+			async |id| {
+				if id == 21 {
+					std::future::pending::<()>().await;
+				}
+				id
+			},
+		);
+		let (artist, details) = tokio::time::timeout(Duration::from_secs(1), request)
+			.await
+			.expect("pending lookup cancelled")
+			.expect("artist");
+		assert_eq!(artist.id, 22);
+		assert_eq!(details, 22);
+	}
+
+	#[tokio::test]
+	async fn artist_info_skips_blocked_details_and_never_retries_transient_errors_as_aliases() {
+		let calls = std::cell::Cell::new(0);
+		for id in [31, 32] {
+			let result = resolve_artist(
+				&VisibilityPolicy::new([31], [], []),
+				id,
+				async |id| {
+					if id == 32 {
+						return Err(TidalError::RateLimit);
+					}
+					Ok(Arc::new(TidalArtist {
+						id,
+						..Default::default()
+					}))
+				},
+				async { panic!("unexpected alias") },
+				async |id| {
+					if id == 31 {
+						calls.set(calls.get() + 1);
+					}
+				},
+			)
+			.await;
+			assert!(result.is_none());
+		}
+		assert_eq!(calls.get(), 0);
 	}
 
 	#[test]

@@ -90,23 +90,34 @@ async fn handle_search(
 		}
 	};
 
+	let mut preview = None;
 	let (songs, albums, artists): (Vec<_>, Vec<_>, Vec<_>) = if let Some(q) = query
 		.query
 		.as_deref()
 		.filter(|q| !q.trim().is_empty() && q.trim() != "\"\"")
 	{
-		match fetch_visible_search_results(
-			api,
-			q,
-			&subsonic_ctx.visibility,
-			SearchTargets {
-				songs: target(song_offset, song_limit),
-				albums: target(album_offset, album_limit),
-				artists: target(artist_offset, artist_limit),
-			},
-		)
-		.await
-		{
+		let targets = SearchTargets {
+			songs: target(song_offset, song_limit),
+			albums: target(album_offset, album_limit),
+			artists: target(artist_offset, artist_limit),
+		};
+		let primary = fetch_visible_search_results(api, q, &subsonic_ctx.visibility, targets);
+		tokio::pin!(primary);
+		let result = tokio::select! {
+			biased;
+			result = &mut primary => result,
+			() = async {
+				preview = super::enrichment::SearchPreview::new(
+					&subsonic_ctx,
+					q,
+					[targets.songs, targets.albums, targets.artists],
+				);
+				if let Some(plan) = &preview {
+					plan.start().await;
+				}
+			} => primary.await,
+		};
+		match result {
 			Ok(results) => {
 				let starred_lookup = subsonic_ctx.starred_lookup();
 				let starred = starred_lookup.read();
@@ -221,7 +232,7 @@ async fn handle_search(
 		});
 	}
 
-	resp.enrich(&subsonic_ctx).await;
+	resp.enrich_search(&subsonic_ctx, preview.as_ref()).await;
 	SubsonicResponder(resp)
 		.customize()
 		.insert_header(("X-Total-Count", total_count.to_string()))
