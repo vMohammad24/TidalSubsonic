@@ -6,12 +6,12 @@ edition = "2024"
 [features]
 default = []
 actix-web = ["dep:actix-web"]
-media = ["dep:bytes", "dep:mp4ameta", "dep:quick-xml", "tokio/net", "tokio/rt", "tokio/time"]
+media = ["dep:mp4ameta", "dep:quick-xml", "tokio/net", "tokio/rt", "tokio/time"]
 
 [dependencies]
 actix-web = { version = "4.13", default-features = false, optional = true }
 base64 = "0.23"
-bytes = { version = "1", optional = true }
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
 httpdate = "1"

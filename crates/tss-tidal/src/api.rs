@@ -2,6 +2,7 @@ mod album_tracks;
 pub mod catalog;
 mod collections;
 mod details;
+mod favorite_reads;
 mod genres;
 mod miss_gate;
 mod openapi;
@@ -10,7 +11,8 @@ mod playlists;
 mod relations;
 mod search;
 
-pub use genres::GenrePage;
+pub use favorite_reads::FavoriteReads;
+pub use genres::{GenrePage, NamedGenre, resolve_genre_path};
 pub use playlists::{MixTotals, MixTotalsStore};
 
 pub const OPENAPI_PAGE_SIZE: u32 = 20;
@@ -20,20 +22,19 @@ use self::search::SearchScope;
 use crate::stack_buf::{IntBuf, StackStr};
 use crate::tidal::{
 	error::TidalError,
-	favorites::{CompactDate, get_favorites_count, set_favorites_compact_map},
 	models::{
 		Album, Artist, ArtistBio, Category, Lyrics, MixPlaylistInfo, SearchResult,
 		SearchResultItems, SharedSearchResult, Track, TrackContributor, entities::ArtworkAttrs,
 	},
 	session::{ApiVersion, Session},
 };
+use futures_util::{StreamExt, stream};
 use moka::future::Cache;
 use moka::sync::Cache as SyncCache;
 use moka::{Equivalent, Expiry};
 use reqwest::Method;
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -181,7 +182,16 @@ pub static ARTIST_ALBUM_COUNT_CACHE: LazyLock<SyncCache<i64, i32>> = LazyLock::n
 		.build()
 });
 
-static PRELOAD_CACHE: LazyLock<SyncCache<i64, ()>> = LazyLock::new(|| {
+#[derive(Default)]
+struct LibraryHints {
+	complete: bool,
+	playlists: Box<[uuid::Uuid]>,
+	gains: crate::models::MixGains,
+}
+
+type PlaylistPreload = tokio::sync::watch::Receiver<Arc<LibraryHints>>;
+
+static PRELOAD_CACHE: LazyLock<SyncCache<(i64, Arc<str>), PlaylistPreload>> = LazyLock::new(|| {
 	SyncCache::builder()
 		.expire_after(ConfigurableTtlExpiry { multiplier: 1 })
 		.max_capacity(PRELOAD_CACHE_MAX_ENTRIES)
@@ -390,6 +400,7 @@ where
 pub struct TidalApi {
 	session: Arc<Session>,
 	track_metadata: Option<catalog::TrackMetadataSink>,
+	artist_roles: Option<fn(&TidalApi, i64, &[String])>,
 }
 
 fn playlist_public(access_type: Option<&str>) -> Option<bool> {
@@ -413,15 +424,18 @@ impl TidalApi {
 		let api = Self {
 			session,
 			track_metadata,
+			artist_roles: None,
 		};
 
-		if preload
-			&& let Some(user_id) = api.user_id()
-			&& get_favorites_count(user_id) == 0
-		{
-			api.preload();
+		if preload {
+			api.preload_if_needed();
 		}
 		api
+	}
+
+	pub fn with_artist_roles(mut self, sink: fn(&TidalApi, i64, &[String])) -> Self {
+		self.artist_roles = Some(sink);
+		self
 	}
 
 	pub fn configure_cache_ttl(ttl: Duration) {
@@ -432,19 +446,30 @@ impl TidalApi {
 		self.session.user_id
 	}
 
+	pub fn preload_if_needed(&self) {
+		if self.user_id().is_some() && !self.favorites_ready() {
+			self.preload();
+		}
+	}
+
 	pub fn preload(&self) {
 		if let Some(user_id) = self.user_id() {
 			let Ok(handle) = tokio::runtime::Handle::try_current() else {
 				tracing::debug!(user = %user_id, "Skipping preload without active Tokio runtime");
 				return;
 			};
-			let mut should_start = false;
-			PRELOAD_CACHE.get_with(user_id, || {
-				should_start = true;
+			let mut start = None;
+			PRELOAD_CACHE.get_with((user_id, self.session.country_code_arc()), || {
+				let (sender, receiver) = tokio::sync::watch::channel(Arc::default());
+				start = Some(sender);
+				receiver
 			});
-			if !should_start {
+			let Some(sender) = start else {
+				if let Some(reads) = self.retry_favorites() {
+					handle.spawn(reads.preload());
+				}
 				return;
-			}
+			};
 			tracing::info!(user = %user_id, "Preloading user");
 			let genres = self.clone();
 			handle.spawn(async move {
@@ -453,69 +478,47 @@ impl TidalApi {
 				}
 			});
 
+			let Some(reads) = self.favorite_reads() else {
+				return;
+			};
 			let api = self.clone();
 			handle.spawn(async move {
-				let (albums_res, tracks_res, artists_res) = tokio::join!(
-					api.get_all_favorite_albums(),
-					api.get_all_favorite_tracks(),
-					api.get_all_favorite_artists(),
-				);
-
-				let cap = albums_res.as_ref().map_or(0, Vec::len)
-					+ tracks_res.as_ref().map_or(0, Vec::len)
-					+ artists_res.as_ref().map_or(0, Vec::len);
-				let mut favorites: HashMap<i64, CompactDate> = HashMap::with_capacity(cap);
-				let mut favorite_track_ids: Vec<i64> = Vec::with_capacity(5);
-				let mut favorite_artist_ids: Vec<i64> = Vec::with_capacity(20);
-
-				if let Ok(albums) = albums_res {
-					for album in albums {
-						let id = album.item.id;
-						album.item.cache_owned();
-						favorites.insert(id, CompactDate::from_string(album.created));
-					}
-				}
-
-				if let Ok(tracks) = tracks_res {
-					for track in tracks {
-						let id = track.item.id;
-						track.item.cache_owned();
-						favorites.insert(id, CompactDate::from_string(track.created));
-						if favorite_track_ids.len() < 5 {
-							favorite_track_ids.push(id);
+				let playlists = async {
+					let mut list = match api.owned_playlists(user_id).await {
+						Ok(headers) => headers,
+						Err(error) => {
+							tracing::debug!(%error, "Failed to preload playlists");
+							return (Box::default(), Vec::new(), false);
 						}
-					}
-				}
-
-				if let Ok(artists) = artists_res {
-					for artist in artists {
-						let id = artist.item.id;
-						artist.item.cache_owned();
-						favorites.insert(id, CompactDate::from_string(artist.created));
-						if favorite_artist_ids.len() < 20 {
-							favorite_artist_ids.push(id);
-						}
-					}
-				}
-
-				set_favorites_compact_map(user_id, favorites);
-
-				match api.owned_playlists(user_id).await {
-					Ok(list) => {
-						for header in list {
-							let playlist = &header.1;
-							if let Err(error) = api.playlist_tracks_arc(playlist).await {
-								tracing::warn!(
-									%error,
-									playlist_id = %playlist.uuid,
-									"Failed to preload Tidal playlist tracks"
-								);
-							}
-						}
-					}
-					Err(e) => tracing::debug!(error = %e, "Failed to preload playlists"),
-				}
-
+					};
+					list.sort_by_key(|h| h.1.number_of_tracks <= OPENAPI_PAGE_SIZE as i32);
+					let split =
+						list.partition_point(|h| h.1.number_of_tracks > OPENAPI_PAGE_SIZE as i32);
+					let ids = list[..split]
+						.iter()
+						.filter_map(|h| uuid::Uuid::try_parse(&h.1.uuid).ok())
+						.collect();
+					let complete = stream::iter(list.drain(..split))
+						.map(|h| api.preload_playlist(h))
+						.buffer_unordered(4)
+						.fold(true, |all, ok| std::future::ready(all && ok))
+						.await;
+					(ids, list, complete)
+				};
+				let (
+					(favorite_track_ids, favorite_artist_ids, gains),
+					(playlists, small, complete),
+				) = tokio::join!(reads.preload(), playlists);
+				let _ = sender.send(Arc::new(LibraryHints {
+					playlists,
+					gains,
+					complete: complete && api.favorites_ready(),
+				}));
+				stream::iter(small)
+					.for_each_concurrent(2, |h| async {
+						api.preload_playlist(h).await;
+					})
+					.await;
 				tokio::join!(
 					async {
 						for fav_track_id in &favorite_track_ids {
@@ -532,6 +535,14 @@ impl TidalApi {
 		} else {
 			tracing::debug!("No user id available for preload");
 		}
+	}
+
+	async fn preload_playlist(&self, header: Arc<album_tracks::Header>) -> bool {
+		if let Err(error) = self.playlist_tracks_arc(&header.1).await {
+			tracing::warn!(%error, playlist_id = %header.1.uuid, "Failed to preload Tidal playlist tracks");
+			return false;
+		}
+		true
 	}
 
 	async fn get_cached_entity_arc<T, F, Fut>(
@@ -671,6 +682,15 @@ impl TidalApi {
 	}
 
 	pub async fn get_artist_arc(&self, artist_id: i64) -> Result<Arc<Artist>, TidalError> {
+		self.get_artist_arc_when(artist_id, std::future::ready(()))
+			.await
+	}
+
+	pub async fn get_artist_arc_when(
+		&self,
+		artist_id: i64,
+		confirmed: impl Future<Output = ()>,
+	) -> Result<Arc<Artist>, TidalError> {
 		self.get_cached_entity_arc(
 			"artist",
 			&ARTIST_CACHE,
@@ -680,10 +700,11 @@ impl TidalApi {
 				let mut path = StackStr::<64>::new();
 				path.push_str("/artists/");
 				path.push_i64(artist_id);
-				self.open_entity(
+				self.open_entity_when(
 					path.as_str(),
 					artist_id,
 					openapi::ARTIST_INCLUDE,
+					confirmed,
 					|index, data| index.decode_artist(data),
 				)
 				.await
@@ -997,17 +1018,21 @@ impl TidalApi {
 		category: &Category,
 	) -> Result<GenreTotals, Arc<TidalError>> {
 		let path = category.path.trim();
-		let mut totals = GenreTotals::default();
-		if category.has_tracks != Some(false) {
-			totals.songs = self.genre_total::<Track>(path).await?;
-		}
-		if category.has_albums != Some(false) {
-			totals.albums = self.genre_total::<Album>(path).await?;
-		}
-		Ok(totals)
+		let (songs, albums) = tokio::try_join!(
+			self.genre_total::<Track>(path, category.has_tracks),
+			self.genre_total::<Album>(path, category.has_albums),
+		)?;
+		Ok(GenreTotals { songs, albums })
 	}
 
-	async fn genre_total<T: genres::GenreItem>(&self, path: &str) -> Result<i32, Arc<TidalError>> {
+	async fn genre_total<T: genres::GenreItem>(
+		&self,
+		path: &str,
+		available: Option<bool>,
+	) -> Result<i32, Arc<TidalError>> {
+		if available == Some(false) {
+			return Ok(0);
+		}
 		let key = (
 			self.user_id(),
 			self.session.country_code_arc(),
@@ -1049,24 +1074,32 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<SearchResultItems<T>, TidalError> {
+		let page = self
+			.request_genre_items::<T>(genre_id, limit, offset)
+			.await?;
+		self.remember_genre_total(genre_id, limit, &page).await;
+		Ok(page)
+	}
+
+	async fn request_genre_items<T: genres::GenreItem>(
+		&self,
+		genre_id: &str,
+		limit: u32,
+		offset: u32,
+	) -> Result<SearchResultItems<T>, TidalError> {
 		let mut path = StackStr::<96>::new();
 		path.push_str("/genres/");
 		path.push_str(&encode_path_segment(genre_id)?);
 		path.push_str(T::SUFFIX);
 		let mut limit_buf = IntBuf::new();
 		let mut offset_buf = IntBuf::new();
-		let page = self
+		let params = [
+			("limit", limit_buf.format_u32(limit)),
+			("offset", offset_buf.format_u32(offset)),
+		];
+		let (page, pending) = self
 			.session
-			.request::<CollectionPage<T>>(
-				Method::GET,
-				path.as_str(),
-				Some(&[
-					("limit", limit_buf.format_u32(limit)),
-					("offset", offset_buf.format_u32(offset)),
-				]),
-				None,
-				ApiVersion::V1,
-			)
+			.catalog_get::<CollectionPage<T>>(ApiVersion::V1, path.as_str(), &params)
 			.await?;
 		let received = page.items.len();
 		if page.offset.is_some_and(|n| u32::try_from(n) != Ok(offset))
@@ -1079,6 +1112,18 @@ impl TidalApi {
 			}) {
 			return Err(TidalError::Unexpected("Invalid genre page".into()));
 		}
+		if let Some(pending) = pending {
+			pending.save().await;
+		}
+		Ok(page.into())
+	}
+
+	async fn remember_genre_total<T: genres::GenreItem>(
+		&self,
+		genre_id: &str,
+		limit: u32,
+		page: &SearchResultItems<T>,
+	) {
 		if limit > 0
 			&& let Some(total) = page.total_number_of_items
 		{
@@ -1090,7 +1135,6 @@ impl TidalApi {
 			);
 			GENRE_TOTALS.insert(key, total).await;
 		}
-		Ok(page.into())
 	}
 
 	pub async fn get_categories_arc(&self) -> Result<Arc<[Category]>, TidalError> {
@@ -1122,15 +1166,21 @@ impl TidalApi {
 			Object { items: Vec<Category> },
 		}
 
-		let response = self
+		let (response, pending) = self
 			.session
-			.request::<Response>(Method::GET, "/genres", None, None, ApiVersion::V1)
+			.catalog_get::<Response>(ApiVersion::V1, "/genres", &[])
 			.await?;
 
 		let items = match response {
 			Response::Array(arr) => arr,
 			Response::Object { items } => items,
 		};
+		if let Some(pending) = pending
+			&& !items.is_empty()
+			&& items.iter().all(|item| !item.path.is_empty())
+		{
+			pending.save().await;
+		}
 		let categories: Arc<[Category]> = Arc::from(items);
 		CATEGORIES_CACHE
 			.insert(country_code, Arc::clone(&categories))
@@ -2140,9 +2190,11 @@ mod tests {
 		for _ in 0..8 {
 			api.preload();
 		}
+		let reads = api.pending_favorite_reads().expect("preloading");
 		tokio::time::timeout(Duration::from_secs(3), ready.wait())
 			.await
 			.expect("favorites load while the genre response is pending");
+		reads.albums().await.expect("preloaded albums");
 		let genres = api.get_categories_arc().await.expect("preloaded genres");
 		assert_eq!(genres[0].path, "jazz");
 		assert_eq!(genre_calls.load(Ordering::SeqCst), 1);

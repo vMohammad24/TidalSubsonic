@@ -1,9 +1,10 @@
 use super::{ConfigurableTtlExpiry, TidalApi, clamp_weight};
 use crate::error::TidalError;
-use crate::models::{Album, SearchResultItems, Track};
+use crate::models::{Album, Category, SearchResultItems, Track};
+use futures_util::FutureExt;
 use moka::{Equivalent, future::Cache, sync::Cache as SyncCache};
-use serde::de::DeserializeOwned;
 use std::sync::{Arc, LazyLock};
+use tokio::sync::{Notify, OnceCell};
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -92,19 +93,15 @@ impl<T: Send + Sync + 'static> Pages<T> {
 static TRACKS: LazyLock<Pages<Track>> = LazyLock::new(|| Pages::new(Track::estimated_bytes));
 static ALBUMS: LazyLock<Pages<Album>> = LazyLock::new(|| Pages::new(Album::estimated_bytes));
 
-pub(super) trait GenreItem: DeserializeOwned + Send + Sync + 'static {
+pub(super) trait GenreItem: super::openapi::CatalogEntity + Send + Sync + 'static {
 	const SUFFIX: &'static str;
 	const METRIC: &'static str;
-	fn id(&self) -> i64;
 	fn share(self) -> Arc<Self>;
 }
 
 impl GenreItem for Track {
 	const SUFFIX: &'static str = "/tracks";
 	const METRIC: &'static str = "genre_tracks";
-	fn id(&self) -> i64 {
-		self.id
-	}
 	fn share(self) -> Arc<Self> {
 		self.into_cached_arc()
 	}
@@ -113,22 +110,142 @@ impl GenreItem for Track {
 impl GenreItem for Album {
 	const SUFFIX: &'static str = "/albums";
 	const METRIC: &'static str = "genre_albums";
-	fn id(&self) -> i64 {
-		self.id
-	}
 	fn share(self) -> Arc<Self> {
 		self.into_cached_arc()
 	}
 }
 
+fn eq_case_insensitive(a: &str, b: &str) -> bool {
+	if a.is_ascii() && b.is_ascii() {
+		a.eq_ignore_ascii_case(b)
+	} else {
+		a.to_lowercase() == b.to_lowercase()
+	}
+}
+
+fn genre_key(value: &str) -> impl Iterator<Item = char> + '_ {
+	value
+		.chars()
+		.filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '/'))
+		.flat_map(char::to_lowercase)
+}
+
+pub fn resolve_genre_path<'a>(genre: &'a str, categories: &'a [Category]) -> &'a str {
+	let trimmed = genre.trim();
+	if trimmed.is_empty() {
+		return "";
+	}
+
+	let mut alias = None;
+	for category in categories {
+		let path = category.path.trim();
+		if path.is_empty() {
+			continue;
+		}
+		let name = category.name.trim();
+		if eq_case_insensitive(name, trimmed) || eq_case_insensitive(path, trimmed) {
+			return path;
+		}
+		if alias.is_none()
+			&& (genre_key(name).eq(genre_key(trimmed)) || genre_key(path).eq(genre_key(trimmed)))
+		{
+			alias = Some(path);
+		}
+	}
+	alias.unwrap_or(trimmed)
+}
+
+pub struct NamedGenre<'a> {
+	api: &'a TidalApi,
+	name: &'a str,
+	categories: OnceCell<Arc<[Category]>>,
+}
+
+impl NamedGenre<'_> {
+	pub async fn categories(&self) -> &[Category] {
+		self.categories
+			.get_or_init(|| async { self.api.get_categories_arc().await.unwrap_or_default() })
+			.await
+	}
+
+	pub async fn path(&self) -> &str {
+		resolve_genre_path(self.name, self.categories().await)
+	}
+
+	pub async fn tracks(&self, limit: u32, offset: u32) -> Result<GenrePage<Track>, TidalError> {
+		self.page(&TRACKS, limit, offset).await
+	}
+
+	pub async fn albums(&self, limit: u32, offset: u32) -> Result<GenrePage<Album>, TidalError> {
+		self.page(&ALBUMS, limit, offset).await
+	}
+
+	async fn page<T: GenreItem>(
+		&self,
+		cache: &Pages<T>,
+		limit: u32,
+		offset: u32,
+	) -> Result<GenrePage<T>, TidalError> {
+		if limit > 0
+			&& !self.name.is_empty()
+			&& self
+				.name
+				.bytes()
+				.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+		{
+			let resolve = self.path();
+			tokio::pin!(resolve);
+			if resolve.as_mut().now_or_never().is_none() {
+				let confirmed = Notify::new();
+				let candidate =
+					self.api
+						.genre_page(cache, self.name, limit, offset, confirmed.notified());
+				tokio::pin!(candidate);
+				tokio::select! {
+					biased;
+					path = &mut resolve => {
+						if path == self.name {
+							confirmed.notify_one();
+							return candidate.await;
+						}
+					}
+					page = &mut candidate => {
+						if resolve.await == self.name {
+							return page;
+						}
+					}
+				}
+			}
+		}
+		self.api
+			.genre_page(
+				cache,
+				self.path().await,
+				limit,
+				offset,
+				std::future::ready(()),
+			)
+			.await
+	}
+}
+
 impl TidalApi {
+	pub fn named_genre<'a>(&'a self, name: &'a str) -> NamedGenre<'a> {
+		NamedGenre {
+			api: self,
+			name: name.trim(),
+			categories: OnceCell::new(),
+		}
+	}
+
 	pub async fn get_genre_tracks_arc(
 		&self,
 		path: &str,
 		limit: u32,
 		offset: u32,
 	) -> Result<GenrePage<Track>, TidalError> {
-		self.genre_page(&TRACKS, path, limit, offset).await
+		self.genre_page(&TRACKS, path, limit, offset, std::future::ready(()))
+			.await
 	}
 
 	pub async fn get_genre_albums_arc(
@@ -137,7 +254,8 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 	) -> Result<GenrePage<Album>, TidalError> {
-		self.genre_page(&ALBUMS, path, limit, offset).await
+		self.genre_page(&ALBUMS, path, limit, offset, std::future::ready(()))
+			.await
 	}
 
 	async fn genre_page<T: GenreItem>(
@@ -146,9 +264,12 @@ impl TidalApi {
 		path: &str,
 		limit: u32,
 		offset: u32,
+		confirmed: impl Future<Output = ()>,
 	) -> Result<GenrePage<T>, TidalError> {
 		let Some(account) = self.user_id().filter(|&id| id > 0 && limit > 0) else {
-			return self.fetch_genre_page(path, limit, offset, Arc::new).await;
+			return self
+				.fetch_genre_page(path, limit, offset, Arc::new, confirmed)
+				.await;
 		};
 		let key = Key {
 			account,
@@ -176,7 +297,7 @@ impl TidalApi {
 		let entry = cache
 			.pages
 			.entry(key.clone())
-			.or_try_insert_with(self.fetch_genre_page(path, limit, offset, T::share))
+			.or_try_insert_with(self.fetch_genre_page(path, limit, offset, T::share, confirmed))
 			.await
 			.map_err(TidalError::from_shared)?;
 		if entry.is_fresh() {
@@ -194,8 +315,11 @@ impl TidalApi {
 		limit: u32,
 		offset: u32,
 		share: fn(T) -> Arc<T>,
+		confirmed: impl Future<Output = ()>,
 	) -> Result<GenrePage<T>, TidalError> {
-		let page = self.get_genre_items::<T>(path, limit, offset).await?;
+		let page = self.request_genre_items::<T>(path, limit, offset).await?;
+		confirmed.await;
+		self.remember_genre_total(path, limit, &page).await;
 		Ok(Arc::new(SearchResultItems {
 			items: page.items.into_iter().map(share).collect(),
 			limit: page.limit,
@@ -209,9 +333,11 @@ impl TidalApi {
 mod tests {
 	use super::super::tests::browsing_api;
 	use super::*;
-	use crate::models::Category;
 	use crate::session::test_http::{MockRequest, MockResponse, MockServer};
 	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::time::Duration;
+	use tokio::sync::Barrier;
+	use tokio::time::timeout;
 
 	fn scoped(server: &MockServer, country: &str, account: i64) -> TidalApi {
 		let mut api = browsing_api(server, country);
@@ -219,6 +345,165 @@ mod tests {
 			.expect("unshared session")
 			.user_id = Some(account);
 		api
+	}
+
+	#[tokio::test]
+	async fn available_counts_run_together_and_skip_absent_types() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let both = Arc::new(Barrier::new(2));
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			let both = Arc::clone(&both);
+			async move {
+				assert!(req.path.contains("limit=0"));
+				both.wait().await;
+				let count = if req.path.contains("/tracks?") {
+					13
+				} else {
+					25
+				};
+				MockResponse::json(
+					200,
+					format!(r#"{{"items":[],"totalNumberOfItems":{count}}}"#),
+				)
+			}
+		})
+		.await;
+		let api = scoped(&server, "GENRE_BOTH_COUNTS", 1);
+		let category = Category {
+			path: "pop".into(),
+			has_tracks: Some(true),
+			..Category::default()
+		};
+		let totals = timeout(Duration::from_secs(3), api.get_genre_totals(&category))
+			.await
+			.expect("counts requested together")
+			.expect("counts");
+		assert_eq!((totals.songs, totals.albums), (13, 25));
+		let absent = Category {
+			path: "absent".into(),
+			has_tracks: Some(false),
+			has_albums: Some(false),
+			..Category::default()
+		};
+		let totals = timeout(Duration::from_secs(3), api.get_genre_totals(&absent))
+			.await
+			.expect("absent genres skip the network")
+			.expect("absent counts");
+		assert_eq!((totals.songs, totals.albums), (0, 0));
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
+	async fn named_tracks_resolve_categories_and_fetch_one_shared_page_concurrently() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let both = Arc::new(Barrier::new(2));
+		let server = MockServer::start(move |req: MockRequest| {
+			observed.fetch_add(1, Ordering::SeqCst);
+			let both = Arc::clone(&both);
+			async move {
+				both.wait().await;
+				if req.path.starts_with("/genres/Pop/tracks?") {
+					assert!(req.path.contains("offset=2"));
+					assert!(req.path.contains("limit=2"));
+					MockResponse::json(
+						200,
+						r#"{"offset":2,"totalNumberOfItems":4,"items":[{"id":972061},{"id":972062}]}"#,
+					)
+				} else {
+					assert!(req.path.starts_with("/genres?") || req.path == "/genres");
+					MockResponse::json(200, r#"[{"path":"Pop","name":"Popular"}]"#)
+				}
+			}
+		})
+		.await;
+		let api = scoped(&server, "GENRE_NAMED_TRACKS", 1);
+		let a = api.named_genre(" Pop ");
+		let b = api.named_genre("Pop");
+		let (first, second) = timeout(Duration::from_secs(3), async {
+			tokio::try_join!(a.tracks(2, 2), b.tracks(2, 2))
+		})
+		.await
+		.expect("parallel page lookup")
+		.expect("shared tracks");
+		assert!(Arc::ptr_eq(&first, &second));
+		assert_eq!(first.items[0].id, 972061);
+		assert_eq!(first.items[1].id, 972062);
+		assert_eq!(first.total_number_of_items, Some(4));
+		assert_eq!(a.path().await, "Pop");
+		assert_eq!(b.categories().await[0].name, "Popular");
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
+	}
+
+	#[tokio::test]
+	async fn rejected_genre_candidates_never_publish_entities_pages_or_counts() {
+		let candidate = Arc::new(Notify::new());
+		let server = MockServer::start(move |req: MockRequest| {
+			let candidate = Arc::clone(&candidate);
+			async move {
+				if req.path.starts_with("/genres/Soul/albums?") {
+					candidate.notify_one();
+					MockResponse::json(200, r#"{"items":[{"id":972063}],"totalNumberOfItems":42}"#)
+				} else if req.path.starts_with("/genres/RnB/albums?") {
+					MockResponse::json(200, r#"{"items":[{"id":972064}],"totalNumberOfItems":1}"#)
+				} else {
+					candidate.notified().await;
+					MockResponse::json(200, r#"[{"path":"RnB","name":"Soul"}]"#)
+				}
+			}
+		})
+		.await;
+		let api = scoped(&server, "GENRE_ALBUM_ALIAS", 1);
+		let named = api.named_genre("Soul");
+		let albums = timeout(Duration::from_secs(3), named.albums(1, 0))
+			.await
+			.expect("album lookup")
+			.expect("canonical album");
+		assert_eq!(named.path().await, "RnB");
+		assert_eq!(albums.items[0].id, 972064);
+		assert_eq!(albums.total_number_of_items, Some(1));
+		assert!(crate::api::ALBUM_CACHE.get(&972063).is_none());
+		let key = Key {
+			account: 1,
+			country: api.session.country_code_arc(),
+			path: "Soul",
+			limit: 1,
+			offset: 0,
+		};
+		assert!(ALBUMS.lookup(&key).await.is_none());
+		assert!(!super::super::GENRE_TOTALS.contains_key(&(
+			Some(1),
+			key.country,
+			"Soul".into(),
+			Album::SUFFIX
+		)));
+	}
+
+	#[tokio::test]
+	async fn slash_aliases_use_only_the_resolved_path() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |req: MockRequest| {
+			let index = observed.fetch_add(1, Ordering::SeqCst);
+			async move {
+				if index == 0 {
+					assert!(req.path.starts_with("/genres?") || req.path == "/genres");
+					MockResponse::json(200, r#"[{"path":"HipHop","name":"Hip Hop / Rap"}]"#)
+				} else {
+					assert!(req.path.starts_with("/genres/HipHop/tracks?"));
+					MockResponse::json(200, r#"{"items":[{"id":972065}]}"#)
+				}
+			}
+		})
+		.await;
+		let api = scoped(&server, "GENRE_SLASH_ALIAS", 1);
+		let named = api.named_genre("Hip Hop/Rap");
+		let tracks = named.tracks(1, 0).await.expect("canonical tracks");
+		assert_eq!(named.path().await, "HipHop");
+		assert_eq!(tracks.items[0].id, 972065);
+		assert_eq!(calls.load(Ordering::SeqCst), 2);
 	}
 
 	#[tokio::test]

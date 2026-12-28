@@ -1,13 +1,14 @@
 use super::album_tracks::{TrackSource, shared_track};
-use super::openapi::{ALBUM_INCLUDE, ARTIST_INCLUDE, Index, Link, TRACK_INCLUDE, prefixed};
-use super::pagination::{self, Pager};
+use super::openapi::{
+	ALBUM_INCLUDE, ARTIST_INCLUDE, Document, Index, Link, TRACK_INCLUDE, prefixed,
+};
+use super::pagination::Pager;
 use super::{
 	Album, Artist, CollectionPage, SearchResultItems, StackStr, TidalApi, TidalError, Track,
 };
 use crate::models::RecommendationItem;
 use crate::session::ApiVersion;
 use crate::stack_buf::IntBuf;
-use reqwest::Method;
 use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -78,6 +79,7 @@ impl TidalApi {
 			("include", include),
 			("collapseBy", "FINGERPRINT"),
 			("includeLinkage", linkage),
+			("", ""),
 		];
 		let mut count = if matches!(relation, Relation::Top) {
 			2
@@ -88,7 +90,6 @@ impl TidalApi {
 			params[count] = params[2];
 			count += 1;
 		}
-		let params = &params[..count];
 		let mut pager = Pager::default();
 		let mut items = Vec::new();
 		let mut total = None;
@@ -97,15 +98,28 @@ impl TidalApi {
 		let mut release_ids = HashSet::new();
 		let filter_releases = matches!(relation, Relation::Releases(_));
 		loop {
-			let doc =
-				pagination::page::<Vec<Link>>(self, path.as_str(), params, pager.cursor()).await?;
+			let mut query = params;
+			let mut len = count;
+			if let Some(cursor) = pager.cursor() {
+				query[len] = ("page[cursor]", cursor);
+				len += 1;
+			}
+			let (doc, pending) = self
+				.session
+				.catalog_get::<Document<Vec<Link>>>(
+					ApiVersion::OpenApi,
+					path.as_str(),
+					&query[..len],
+				)
+				.await?;
 			if let Some(count) = doc.meta.total {
 				if count < 0 || total.is_some_and(|n| n != count) {
 					return Err(incomplete());
 				}
 				total = Some(count);
 			}
-			let more = pager.advance(doc.links)?;
+			let next = pager.checked_next(doc.links)?;
+			let more = next.is_some();
 			raw += doc.data.len();
 			if (more && doc.data.is_empty())
 				|| total.is_some_and(|n| raw > n as usize || (!more && raw != n as usize))
@@ -148,7 +162,12 @@ impl TidalApi {
 				}
 				matched += 1;
 			}
-			if !more || items.len() == limit as usize {
+			if let Some(pending) = pending
+				&& items.len() == raw
+			{
+				pending.save().await;
+			}
+			if !pager.set_next(next) || items.len() == limit as usize {
 				let count = if !more {
 					Some(i32::try_from(matched).map_err(|_| incomplete())?)
 				} else if matches!(relation, Relation::Items) || filter_releases {
@@ -173,26 +192,32 @@ impl TidalApi {
 		offset: u32,
 		prefer_bulk: bool,
 		map: impl Fn(Track) -> T,
+		preview: impl Fn(Option<&[T]>),
 	) -> Result<SearchResultItems<T>, TidalError> {
 		let end = offset.saturating_add(limit);
 		if limit > 0 && end > super::OPENAPI_PAGE_SIZE {
 			let expected = super::ALBUM_CACHE
 				.get(&album_id)
 				.and_then(|album| album.number_of_tracks);
-			if (prefer_bulk
+			if prefer_bulk
 				|| offset >= super::OPENAPI_PAGE_SIZE
 				|| (end > INLINE_TRACK_LIMIT
-					&& expected.is_some_and(|n| n > INLINE_TRACK_LIMIT as i32)))
-				&& let Some(page) = self
-					.v1_ordered_tracks(TrackSource::Album(album_id), limit, offset, expected, &map)
-					.await? && (!prefer_bulk
-				|| self
-					.get_album_arc(album_id)
-					.await?
-					.number_of_tracks
-					.is_none_or(|n| page.total_number_of_items == Some(n)))
+					&& expected.is_some_and(|n| n > INLINE_TRACK_LIMIT as i32))
 			{
-				return Ok(page);
+				let page = self
+					.v1_ordered_tracks(TrackSource::Album(album_id), limit, offset, expected, &map)
+					.await?;
+				let count = if prefer_bulk {
+					preview(page.as_ref().map(|page| page.items.as_slice()));
+					self.get_album_arc(album_id).await?.number_of_tracks
+				} else {
+					None
+				};
+				if let Some(page) = page
+					&& count.is_none_or(|n| page.total_number_of_items == Some(n))
+				{
+					return Ok(page);
+				}
 			}
 		}
 		self.relation(
@@ -222,7 +247,14 @@ impl TidalApi {
 		offset: u32,
 	) -> Result<SearchResultItems<Track>, TidalError> {
 		let mut page = self
-			.album_tracks_page(album_id, limit, offset, false, std::convert::identity)
+			.album_tracks_page(
+				album_id,
+				limit,
+				offset,
+				false,
+				std::convert::identity,
+				|_| {},
+			)
 			.await?;
 		if page.total_number_of_items.is_none() {
 			page.total_number_of_items = page
@@ -237,9 +269,10 @@ impl TidalApi {
 		&self,
 		album_id: i64,
 		prefer_bulk: bool,
+		preview: impl Fn(Option<&[Arc<Track>]>),
 	) -> Result<Vec<Arc<Track>>, TidalError> {
 		let page = self
-			.album_tracks_page(album_id, 10_000, 0, prefer_bulk, shared_track)
+			.album_tracks_page(album_id, 10_000, 0, prefer_bulk, shared_track, preview)
 			.await?;
 		if page.total_number_of_items != Some(page.items.len() as i32) {
 			return Err(incomplete());
@@ -277,15 +310,9 @@ impl TidalApi {
 		} else {
 			2
 		};
-		let page = match self
+		let (page, pending) = match self
 			.session
-			.request::<CollectionPage<T>>(
-				Method::GET,
-				path.as_str(),
-				Some(&params[..count]),
-				None,
-				ApiVersion::V1,
-			)
+			.catalog_get::<CollectionPage<T>>(ApiVersion::V1, path.as_str(), &params[..count])
 			.await
 		{
 			Ok(page) => page,
@@ -315,6 +342,13 @@ impl TidalApi {
 					|| (received > 0 && offset.saturating_add(received as u32) > total as u32)
 			}) {
 			return Err(incomplete());
+		}
+		if let Some(pending) = pending
+			&& offset == 0
+			&& (page.total_number_of_items == Some(received as i32)
+				|| (!matches!(relation, Relation::Releases(_)) && received == limit as usize))
+		{
+			pending.save().await;
 		}
 		Ok(Some(page.into()))
 	}
@@ -501,7 +535,7 @@ impl TidalApi {
 			artist_id,
 			limit,
 			offset,
-			|index, link| index.artist(&link.id),
+			|index, link| index.linked_artist(&link.id, true),
 			|_| true,
 		)
 		.await
@@ -619,8 +653,76 @@ mod tests {
 	use super::*;
 	use crate::api::tests::browsing_api;
 	use crate::session::test_http::{MockRequest, MockResponse, MockServer};
+	use crate::session::{CatalogPages, PageKey};
+	use bytes::Bytes;
+	use futures_util::future::BoxFuture;
 	use serde_json::json;
 	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	#[derive(Default)]
+	struct Ranking(std::sync::Mutex<Bytes>);
+
+	impl CatalogPages for Ranking {
+		fn load<'a>(&'a self, _: i64, _: &'a str, _: PageKey<'a>) -> BoxFuture<'a, Option<Bytes>> {
+			Box::pin(async { Some(self.0.lock().expect("ranking").clone()) })
+		}
+
+		fn save<'a>(
+			&'a self,
+			_: i64,
+			_: &'a str,
+			_: PageKey<'a>,
+			body: &'a [u8],
+		) -> BoxFuture<'a, ()> {
+			Box::pin(async move {
+				*self.0.lock().expect("ranking") = Bytes::copy_from_slice(body);
+			})
+		}
+	}
+
+	#[tokio::test]
+	async fn rankings_retry_incomplete_responses_and_only_save_verified_pages() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let observed = Arc::clone(&calls);
+		let server = MockServer::start(move |_: MockRequest| {
+			let call = observed.fetch_add(1, Ordering::Relaxed);
+			async move {
+				let mut page = tracks(13, &[41]);
+				match call {
+					0 => page["meta"] = json!({"total": 2}),
+					1 => page["included"] = json!([]),
+					2 => page["data"]
+						.as_array_mut()
+						.expect("links")
+						.push(json!({"type":"tracks", "id":"42"})),
+					_ => {}
+				}
+				MockResponse::json(200, page.to_string())
+			}
+		})
+		.await;
+		let mut api = browsing_api(&server, "US");
+		let pages = Arc::new(Ranking::default());
+		let mut session = api
+			.session
+			.as_ref()
+			.clone()
+			.with_catalog_pages(pages.clone());
+		session.user_id = Some(8839403);
+		api.session = Arc::new(session);
+		for _ in 0..2 {
+			assert!(api.get_artist_top_tracks(10, 1, 0).await.is_err());
+			assert!(pages.0.lock().expect("ranking").is_empty());
+		}
+		let seed = api.get_artist_top_tracks(10, 1, 0).await.expect("seed");
+		assert_eq!(seed.items[0].id, 41);
+		assert!(pages.0.lock().expect("ranking").is_empty());
+		for _ in 0..2 {
+			let page = api.get_artist_top_tracks(10, 20, 0).await.expect("top");
+			assert_eq!(page.items[0].id, 41);
+		}
+		assert_eq!(calls.load(Ordering::Relaxed), 4);
+	}
 
 	#[tokio::test]
 	async fn known_long_albums_use_a_single_ordered_bulk_request() -> Result<(), TidalError> {
@@ -641,7 +743,7 @@ mod tests {
 		})
 		.await;
 		let page = browsing_api(&server, "US")
-			.fetch_album_tracks(album_id, false)
+			.fetch_album_tracks(album_id, false, |_| {})
 			.await?;
 		assert!(page.iter().map(|track| track.id).eq((1..=41).rev()));
 		Ok(())

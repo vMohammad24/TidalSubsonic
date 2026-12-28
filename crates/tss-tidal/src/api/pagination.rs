@@ -75,8 +75,13 @@ impl<'a> Pager<'a> {
 	}
 
 	pub(super) fn advance(&mut self, links: Continuation) -> Result<bool, TidalError> {
+		let next = self.checked_next(links)?;
+		Ok(self.set_next(next))
+	}
+
+	pub(super) fn checked_next(&self, links: Continuation) -> Result<Option<String>, TidalError> {
 		let Some(next) = links.0 else {
-			return Ok(false);
+			return Ok(None);
 		};
 		if self.cursor() == Some(next.as_str()) || self.previous.contains(next.as_str()) {
 			return Err(TidalError::Unexpected("Repeated Tidal page cursor".into()));
@@ -84,10 +89,17 @@ impl<'a> Pager<'a> {
 		if self.previous.len() >= MAX_PAGES - 2 {
 			return Err(TidalError::Unexpected("Too many Tidal pages".into()));
 		}
+		Ok(Some(next))
+	}
+
+	pub(super) fn set_next(&mut self, next: Option<String>) -> bool {
+		let Some(next) = next else {
+			return false;
+		};
 		if let Some(previous) = self.current.replace(Cow::Owned(next)) {
 			self.previous.insert(previous);
 		}
-		Ok(true)
+		true
 	}
 }
 

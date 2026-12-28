@@ -168,7 +168,7 @@ const ALBUM_READER: Reader<Album> = Reader {
 const ARTIST_READER: Reader<Artist> = Reader {
 	collection: &ARTISTS,
 	id: |item| item.id,
-	decode: |index, id| index.artist(id),
+	decode: |index, id| index.linked_artist(id, true),
 };
 
 impl TidalApi {
@@ -468,6 +468,7 @@ impl TidalApi {
 					ApiVersion::OpenApi,
 				)
 				.await?;
+			super::favorite_reads::invalidate(user_id);
 			let mut now = None;
 			let mut buf = IntBuf::new();
 			for &id in ids {
@@ -699,6 +700,7 @@ mod tests {
 	#[tokio::test]
 	async fn collection_pages_preserve_order_dates_and_total_across_windows()
 	-> Result<(), TidalError> {
+		static ROLES: AtomicUsize = AtomicUsize::new(0);
 		let calls = Arc::new(AtomicUsize::new(0));
 		let observed = Arc::clone(&calls);
 		let server = MockServer::start(move |req: MockRequest| {
@@ -734,7 +736,9 @@ mod tests {
 								{"type":"artists","id":"1","meta":{"addedAt":"2025-03-03T00:00:00Z"}}
 							],"links":{"meta":{"nextCursor":"abc+1="}},
 						"included":[
-							{"type":"artists","id":"1","attributes":{"name":"A"}},
+							{"type":"artists","id":"1","attributes":{"name":"A"},
+							 "relationships":{"roles":{"data":[{"id":"7","type":"artistRoles"}]}}},
+							{"type":"artistRoles","id":"7","attributes":{"name":"Composer"}},
 							{"type":"artists","id":"2","attributes":{"name":"B"}}
 						]}"#,
 					);
@@ -755,8 +759,13 @@ mod tests {
 			}
 		})
 		.await;
-		let api = client(&server, 77);
+		let api = client(&server, 77).with_artist_roles(|_, id, roles| {
+			assert_eq!(id, 1);
+			assert_eq!(roles, ["Composer"]);
+			ROLES.fetch_add(1, Ordering::Relaxed);
+		});
 		let window = api.get_favorite_artists(77, 2, 1).await?;
+		assert_eq!(ROLES.load(Ordering::Relaxed), 1);
 		assert_eq!(
 			(window.offset, window.limit, window.total_number_of_items),
 			(Some(1), Some(2), Some(4))

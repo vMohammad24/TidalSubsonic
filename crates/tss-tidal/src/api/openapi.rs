@@ -6,7 +6,6 @@ use crate::models::{
 };
 use crate::session::ApiVersion;
 use crate::stack_buf::IntBuf;
-use reqwest::Method;
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -21,12 +20,44 @@ pub(super) const ALBUM_TRACK_DETAILS: &str =
 pub(super) const TRACK_DETAILS: &str =
 	"artists.profileArt,albums.artists.profileArt,albums.coverArt,genres,credits";
 
+pub(super) trait CatalogEntity: serde::de::DeserializeOwned {
+	fn id(&self) -> i64;
+}
+
+impl CatalogEntity for Track {
+	fn id(&self) -> i64 {
+		self.id
+	}
+}
+impl CatalogEntity for Album {
+	fn id(&self) -> i64 {
+		self.id
+	}
+}
+impl CatalogEntity for Artist {
+	fn id(&self) -> i64 {
+		self.id
+	}
+}
+
 impl TidalApi {
-	pub(super) async fn open_entity<T: serde::de::DeserializeOwned>(
+	pub(super) async fn open_entity<T: CatalogEntity>(
 		&self,
 		path: &str,
 		id: i64,
 		include: &'static str,
+		decode: impl FnOnce(&Index<'_>, Resource) -> Option<T>,
+	) -> Result<T, TidalError> {
+		self.open_entity_when(path, id, include, std::future::ready(()), decode)
+			.await
+	}
+
+	pub(super) async fn open_entity_when<T: CatalogEntity>(
+		&self,
+		path: &str,
+		id: i64,
+		include: &'static str,
+		confirmed: impl Future<Output = ()>,
 		decode: impl FnOnce(&Index<'_>, Resource) -> Option<T>,
 	) -> Result<T, TidalError> {
 		let linkage = match include {
@@ -40,14 +71,20 @@ impl TidalApi {
 		} else {
 			1
 		};
-		let page =
-			super::pagination::page::<Option<Resource>>(self, path, &params[..fields], None).await;
+		let page = self
+			.session
+			.catalog_get::<Document<Option<Resource>>>(ApiVersion::OpenApi, path, &params[..fields])
+			.await;
+		confirmed.await;
 		match page {
-			Ok(doc) => {
+			Ok((doc, pending)) => {
 				if let Some(data) = doc.data
 					&& data.id.parse::<i64>() == Ok(id)
 					&& let Some(entity) = decode(&Index::with_metadata(self, &doc.included), data)
 				{
+					if let Some(pending) = pending {
+						pending.save().await;
+					}
 					return Ok(entity);
 				}
 			}
@@ -55,9 +92,17 @@ impl TidalApi {
 			Err(TidalError::ApiError(400 | 422, ref message)) if message.contains("include") => {}
 			Err(error) => return Err(error),
 		}
-		self.session
-			.request(Method::GET, path, None, None, ApiVersion::V1)
-			.await
+		let (entity, pending) = self
+			.session
+			.catalog_get::<T>(ApiVersion::V1, path, &[])
+			.await?;
+		if entity.id() != id {
+			return Err(TidalError::Unexpected("Mismatched Tidal entity".into()));
+		}
+		if let Some(pending) = pending {
+			pending.save().await;
+		}
+		Ok(entity)
 	}
 }
 
@@ -273,6 +318,20 @@ struct Links {
 	data: Vec<Link>,
 }
 
+#[derive(Default, Deserialize)]
+struct RoleLinks {
+	data: Option<Vec<Link>>,
+	#[serde(default, rename = "links", deserialize_with = "continued_roles")]
+	continued: bool,
+	#[serde(default)]
+	meta: super::pagination::Meta,
+}
+
+fn continued_roles<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+	Ok(Option::<crate::models::PlaylistLinks>::deserialize(d)?
+		.is_some_and(|links| !matches!(links.cursor(), Ok(None))))
+}
+
 #[derive(Deserialize)]
 struct CreditArtist {
 	data: Option<ArtistId>,
@@ -293,14 +352,14 @@ struct Relationships {
 	profile_art: Links,
 	credits: Links,
 	genres: Links,
-	roles: Links,
+	roles: RoleLinks,
 	owners: Links,
 	owner_profiles: Links,
 }
 
 pub(super) struct Index<'a> {
 	resources: HashMap<(&'a str, &'a str), &'a Resource>,
-	sink: Option<(&'a TidalApi, TrackMetadataSink)>,
+	api: Option<&'a TidalApi>,
 }
 
 impl<'a> Index<'a> {
@@ -310,15 +369,20 @@ impl<'a> Index<'a> {
 				.iter()
 				.map(|r| ((r.kind.as_str(), r.id.as_str()), r))
 				.collect(),
-			sink: None,
+			api: None,
 		}
 	}
 
 	pub(super) fn with_metadata(api: &'a TidalApi, included: &'a [Resource]) -> Self {
 		Self {
-			sink: api.track_metadata.map(|sink| (api, sink)),
+			api: Some(api),
 			..Self::new(included)
 		}
+	}
+
+	fn track_sink(&self) -> Option<(&'a TidalApi, TrackMetadataSink)> {
+		let api = self.api?;
+		Some((api, api.track_metadata?))
 	}
 
 	fn get(&self, kind: &str, id: &str) -> Option<&'a Resource> {
@@ -326,11 +390,16 @@ impl<'a> Index<'a> {
 	}
 
 	pub(super) fn artist(&self, id: &str) -> Option<Artist> {
+		self.linked_artist(id, false)
+	}
+
+	pub(super) fn linked_artist(&self, id: &str, requested_roles: bool) -> Option<Artist> {
 		let r = self.get("artists", id)?;
 		self.artist_data(
 			r.numeric_id("artists")?,
 			Fields::Shared(&r.attributes),
 			r.relationships.as_deref(),
+			requested_roles,
 		)
 	}
 
@@ -418,6 +487,7 @@ impl<'a> Index<'a> {
 			r.numeric_id("artists")?,
 			Fields::Owned(&mut r.attributes),
 			r.relationships.as_deref(),
+			true,
 		)?;
 		if artist.picture.is_none()
 			&& r.relationships
@@ -433,17 +503,35 @@ impl<'a> Index<'a> {
 		id: i64,
 		mut a: Fields<'_>,
 		rel: Option<&Relationships>,
+		requested_roles: bool,
 	) -> Option<Artist> {
-		let roles = rel.map(|rel| {
-			rel.roles
-				.data
+		let name = field!(a.name).filter(|s| !s.trim().is_empty())?;
+		let roles = rel.and_then(|rel| {
+			let links = rel.roles.data.as_ref()?;
+			let roles = links
 				.iter()
+				.filter(|link| link.kind == "artistRoles")
 				.filter_map(|link| self.get("artistRoles", &link.id)?.attributes.name.clone())
-				.collect::<Vec<_>>()
+				.filter(|role| !role.trim().is_empty())
+				.collect::<Vec<_>>();
+			if requested_roles
+				&& !rel.roles.continued
+				&& roles.len() == links.len()
+				&& rel
+					.roles
+					.meta
+					.total
+					.is_none_or(|total| usize::try_from(total) == Ok(roles.len()))
+				&& let Some(api) = self.api
+				&& let Some(sink) = api.artist_roles
+			{
+				sink(api, id, &roles);
+			}
+			Some(roles)
 		});
 		Some(Artist {
 			id,
-			name: field!(a.name).filter(|s| !s.trim().is_empty())?,
+			name,
 			picture: rel.and_then(|rel| self.image(&rel.profile_art)),
 			url: a.take_url(),
 			popularity: a.popularity.map(|p| (100. * p).round() as i32),
@@ -497,16 +585,20 @@ impl<'a> Index<'a> {
 		})
 	}
 
-	pub(super) fn decode_track(&self, mut r: Resource) -> Option<Track> {
-		let track = self.track_data(
+	pub(super) fn decode_track(&self, r: Resource) -> Option<Track> {
+		self.mix_track(r)
+			.filter(|track| track.audio_quality.is_some())
+	}
+
+	pub(super) fn mix_track(&self, mut r: Resource) -> Option<Track> {
+		self.track_data(
 			r.numeric_id("tracks")?,
 			Fields::Owned(&mut r.attributes),
 			r.relationships.as_deref()?,
 			None,
 			0,
 			0,
-		)?;
-		track.audio_quality.is_some().then_some(track)
+		)
 	}
 
 	fn track_position(
@@ -528,7 +620,9 @@ impl<'a> Index<'a> {
 	}
 
 	pub(super) fn remember_album_tracks(&self, album: &Album) {
-		let Some((api, sink)) = self.sink else { return };
+		let Some((api, sink)) = self.track_sink() else {
+			return;
+		};
 		for resource in self.resources.values() {
 			if let Some(id) = resource.numeric_id("tracks")
 				&& let Some(rel) = resource.relationships.as_deref()
@@ -618,7 +712,7 @@ impl<'a> Index<'a> {
 		let duration = a.duration?;
 		let explicit = a.explicit?;
 		let artist = artists.first()?.clone();
-		if let Some((api, sink)) = self.sink {
+		if let Some((api, sink)) = self.track_sink() {
 			sink(api, id, &|| self.track_fields(&a, rel, &album));
 		}
 		let contributors: Vec<_> = rel
@@ -891,6 +985,50 @@ pub(super) mod tests {
 		json!({"data":data,"included":included}).to_string()
 	}
 
+	#[test]
+	fn artist_role_sink_only_receives_complete_requested_relationships() {
+		use crate::session::{Session, SessionOptions};
+		static READS: AtomicUsize = AtomicUsize::new(0);
+		fn receive(_: &TidalApi, id: i64, roles: &[String]) {
+			match id {
+				20 | 21 => assert_eq!(roles, ["Artist"]),
+				22 => assert!(roles.is_empty()),
+				_ => panic!("unexpected role data"),
+			}
+			READS.fetch_add(1, Ordering::Relaxed);
+		}
+		let api = TidalApi::new(
+			Arc::new(Session::new(SessionOptions::default(), None)),
+			false,
+		)
+		.with_artist_roles(receive);
+		let doc: Document<Resource> = serde_json::from_str(&sample("tracks", 40)).expect("track");
+		let index = Index::with_metadata(&api, &doc.included);
+		assert!(index.artist("20").is_some());
+		assert_eq!(READS.load(Ordering::Relaxed), 0);
+		assert!(index.linked_artist("20", true).is_some());
+		let role = json!({"id":"-1","type":"artistRoles"});
+		for (id, roles) in [
+			(21, json!({"data":[role]})),
+			(22, json!({"data":[]})),
+			(23, json!({})),
+			(24, json!({"data":[role,{"id":"-2","type":"artistRoles"}]})),
+			(
+				25,
+				json!({"data":[role],"links":{"next":"?page[cursor]=2"}}),
+			),
+			(26, json!({"data":[role],"meta":{"total":2}})),
+		] {
+			let data: Resource = serde_json::from_value(json!({
+				"id":id.to_string(),"type":"artists","attributes":{"name":"Sample"},
+				"relationships":{"roles":roles}
+			}))
+			.expect("artist");
+			assert!(index.decode_artist(data).is_some());
+		}
+		assert_eq!(READS.load(Ordering::Relaxed), 3);
+	}
+
 	#[tokio::test]
 	async fn direct_album_opens_share_header_credits_and_check_bulk_counts() {
 		use crate::api::relations::fixtures::{tracks, v1_tracks};
@@ -997,6 +1135,35 @@ pub(super) mod tests {
 		let track = api.get_track_arc(872305).await?;
 		assert_eq!(track.title, "Sample");
 		assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn discarded_cover_fallback_never_publishes_an_artist_or_roles() -> Result<(), TidalError>
+	{
+		const ID: i64 = 872411;
+		static ROLES: AtomicUsize = AtomicUsize::new(0);
+		let server = MockServer::start(|_: MockRequest| async {
+			MockResponse::json(200, sample("artists", ID))
+		})
+		.await;
+		let api = browsing_api(&server, "US").with_artist_roles(|_, _, _| {
+			ROLES.fetch_add(1, Ordering::Relaxed);
+		});
+		let waiting = tokio::sync::Notify::new();
+		let gate = async {
+			waiting.notify_one();
+			std::future::pending().await
+		};
+		tokio::select! {
+			_ = waiting.notified() => {}
+			_ = api.get_artist_arc_when(ID, gate) => panic!("artist completed before confirmation"),
+		}
+		assert!(!crate::api::ARTIST_CACHE.contains_key(&ID));
+		assert_eq!(ROLES.load(Ordering::Relaxed), 0);
+		assert_eq!(api.get_artist_arc(ID).await?.id, ID);
+		assert_eq!(ROLES.load(Ordering::Relaxed), 1);
+		crate::api::ARTIST_CACHE.invalidate(&ID);
 		Ok(())
 	}
 

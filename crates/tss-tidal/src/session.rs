@@ -1,3 +1,7 @@
+mod pages;
+
+pub use pages::{CatalogPages, PageKey};
+
 use crate::observability::{NoopTidalObserver, TidalObserver};
 use crate::stack_buf::StackStr;
 use crate::tidal::{
@@ -197,6 +201,7 @@ pub struct Session {
 	pub user_id: Option<i64>,
 	pub token_update_tx: Option<Sender<TokenUpdate>>,
 	observer: Arc<dyn TidalObserver>,
+	pages: Option<Arc<dyn CatalogPages>>,
 	refresh_lock: Arc<Mutex<()>>,
 	header_cache: Arc<RwLock<CachedSessionHeaders>>,
 	#[cfg(test)]
@@ -351,6 +356,7 @@ impl Session {
 			user_id: None,
 			token_update_tx,
 			observer: Arc::new(NoopTidalObserver),
+			pages: None,
 			refresh_lock: Arc::new(Mutex::new(())),
 			header_cache: Arc::new(RwLock::new(CachedSessionHeaders::default())),
 			#[cfg(test)]
@@ -761,6 +767,7 @@ impl Session {
 	) -> Result<T, TidalError> {
 		self.request_observed::<T, ()>(method, path, query, form, None, api_version)
 			.await
+			.map(|(value, ..)| value)
 	}
 
 	pub(crate) async fn request_json<T: for<'de> Deserialize<'de>, B: Serialize + ?Sized>(
@@ -773,6 +780,7 @@ impl Session {
 	) -> Result<T, TidalError> {
 		self.request_observed(method, path, query, None, Some(json), api_version)
 			.await
+			.map(|(value, ..)| value)
 	}
 
 	pub async fn request_full<T: for<'de> Deserialize<'de>>(
@@ -786,6 +794,7 @@ impl Session {
 	) -> Result<T, TidalError> {
 		self.request_observed(method, path, query, form, json.as_ref(), api_version)
 			.await
+			.map(|(value, ..)| value)
 	}
 
 	async fn request_observed<T: for<'de> Deserialize<'de>, B: Serialize + ?Sized>(
@@ -796,14 +805,20 @@ impl Session {
 		form: Option<&[(&str, String)]>,
 		json: Option<&B>,
 		api_version: ApiVersion,
-	) -> Result<T, TidalError> {
-		let api_version_label = api_version.as_label();
-		let method_label = method_label(&method);
-		let observation =
-			RequestObservation::new(self.observer.as_ref(), api_version_label, method_label);
-		let result = self
-			.request_full_inner(method, path, query, form, json, api_version)
+	) -> Result<(T, bytes::Bytes, Arc<str>), TidalError> {
+		let observation = RequestObservation::new(
+			self.observer.as_ref(),
+			api_version.as_label(),
+			method_label(&method),
+		);
+		let response = self
+			.send_with_retries(method, path, query, form, json, api_version)
 			.await;
+		let result = response.and_then(|(body, country)| {
+			let data = body.as_ref();
+			let value = serde_json::from_slice(if data.is_empty() { b"null" } else { data })?;
+			Ok((value, body, country))
+		});
 		let outcome = match &result {
 			Ok(_) => "success",
 			Err(TidalError::Authentication(_)) => "authentication_error",
@@ -817,7 +832,7 @@ impl Session {
 		result
 	}
 
-	async fn request_full_inner<T: for<'de> Deserialize<'de>, B: Serialize + ?Sized>(
+	async fn send_with_retries<B: Serialize + ?Sized>(
 		&self,
 		method: Method,
 		path: &str,
@@ -825,7 +840,7 @@ impl Session {
 		form: Option<&[(&str, String)]>,
 		json: Option<&B>,
 		api_version: ApiVersion,
-	) -> Result<T, TidalError> {
+	) -> Result<(bytes::Bytes, Arc<str>), TidalError> {
 		let mut url_buf = StackStr::<128>::new();
 		url_buf.push_str(self.api_base_url(api_version));
 		url_buf.push_str(path);
@@ -914,12 +929,7 @@ impl Session {
 						return Err(TidalError::ApiError(status.as_u16(), text));
 					}
 
-					let body = res.bytes().await?;
-					if body.is_empty() {
-						return serde_json::from_slice(b"null").map_err(Into::into);
-					}
-
-					return serde_json::from_slice(&body).map_err(Into::into);
+					return Ok((res.bytes().await?, snapshot.country_code));
 				}
 				Ok(Err(TidalError::Http(err))) if err.is_timeout() => {
 					if retries < max_retries {

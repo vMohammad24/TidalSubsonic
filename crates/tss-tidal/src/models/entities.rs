@@ -156,6 +156,8 @@ pub struct PlaylistAttributesV2 {
 	#[serde(rename = "lastModifiedAt", alias = "lastUpdated")]
 	pub last_updated: Option<String>,
 	pub duration: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub number_of_track_items: Option<i32>,
 	pub number_of_items: Option<i32>,
 	pub number_of_followers: Option<i32>,
 }
@@ -179,6 +181,8 @@ pub struct ArtworkAttrs {
 	pub files: Option<Vec<ArtworkFile>>,
 }
 
+pub type MixGains = std::collections::HashMap<i64, (Option<f64>, Option<f64>)>;
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PlaylistDetail {
 	pub id: String,
@@ -191,6 +195,8 @@ pub struct PlaylistDetail {
 	pub duration_secs: i64,
 	pub cover_art: Option<String>,
 	pub track_ids: Vec<String>,
+	#[serde(skip)]
+	pub track_gains: MixGains,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
