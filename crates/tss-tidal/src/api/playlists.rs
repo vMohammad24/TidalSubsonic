@@ -750,7 +750,8 @@ impl TidalApi {
 				},
 			},
 		};
-		self.session
+		let result = self
+			.session
 			.request_json::<IgnoredAny, _>(
 				Method::PATCH,
 				path.as_str(),
@@ -758,8 +759,9 @@ impl TidalApi {
 				&body,
 				ApiVersion::OpenApi,
 			)
-			.await?;
-		Ok(())
+			.await;
+		self.forget_playlist_tracks(playlist_id).await;
+		result.map(|_| ())
 	}
 
 	async fn append_tracks<S: AsRef<str>>(&self, path: &str, ids: &[S]) -> Result<(), TidalError> {
@@ -1575,12 +1577,26 @@ mod tests {
 		.expect("coalesced");
 		assert!(Arc::ptr_eq(&a, &b));
 		assert!(a.iter().map(|t| t.id).eq([2, 1, 2]));
+		let header = api
+			.playlist_for_read(&playlist.uuid)
+			.await
+			.expect("cached header");
+		assert_eq!(header.uuid, playlist.uuid);
+		assert_eq!(header.last_updated, playlist.last_updated);
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
 		playlist.last_updated = Some("2026-12-27T20:00:00.004Z".into());
 		let revised = api
 			.playlist_tracks_arc(&playlist)
 			.await
 			.expect("new timestamp");
 		assert!(!Arc::ptr_eq(&a, &revised));
+		assert_eq!(
+			api.playlist_for_read(&playlist.uuid)
+				.await
+				.expect("new header")
+				.last_updated,
+			playlist.last_updated
+		);
 		api.add_tracks_to_playlist(&playlist.uuid, &["7"])
 			.await
 			.expect("edit");

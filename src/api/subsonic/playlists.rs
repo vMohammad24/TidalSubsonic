@@ -757,7 +757,7 @@ pub async fn get_playlist(
 			Err(error) => map_tidal_playlist_error(&error),
 		}
 	} else {
-		match api.get_playlist(id).await {
+		match api.playlist_for_read(id).await {
 			Ok(playlist) => tidal_playlist(playlist, None, &subsonic_ctx).await,
 			Err(error) => map_tidal_playlist_error(&error),
 		}

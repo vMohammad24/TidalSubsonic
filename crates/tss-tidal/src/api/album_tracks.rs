@@ -3,9 +3,11 @@ use crate::error::TidalError;
 use crate::models::{Playlist, Track, share_cached_arc};
 use moka::future::Cache;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const PLAYLIST_RECHECK: Duration = Duration::from_secs(5);
 
 type Tracks = Arc<[Arc<Track>]>;
 type CacheKey = (i64, Arc<str>, Listing);
@@ -25,6 +27,7 @@ struct Revision {
 #[derive(Clone)]
 struct Snapshot {
 	revision: Option<Revision>,
+	summary: Option<Arc<(Instant, Playlist)>>,
 	tracks: Tracks,
 }
 
@@ -35,7 +38,9 @@ static LISTS: LazyLock<Cache<CacheKey, Snapshot>> = LazyLock::new(|| {
 			let bytes = size_of::<CacheKey>()
 				+ size_of::<Snapshot>()
 				+ key.1.len()
-				+ size_of_val(page.tracks.as_ref())
+				+ page.summary.as_deref().map_or(0, |entry| {
+					size_of_val(entry) + entry.1.heap_bytes() + 2 * size_of::<usize>()
+				}) + size_of_val(page.tracks.as_ref())
 				+ page
 					.tracks
 					.iter()
@@ -51,7 +56,7 @@ impl TidalApi {
 	async fn ordered_tracks<F, Fut>(
 		&self,
 		listing: Listing,
-		revision: Option<Revision>,
+		playlist: Option<(Revision, &Playlist)>,
 		fetch: F,
 	) -> Result<Tracks, Arc<TidalError>>
 	where
@@ -62,6 +67,7 @@ impl TidalApi {
 			return Ok(fetch().await?.into());
 		};
 		let key = (account, self.session.country_code_arc(), listing);
+		let revision = playlist.map(|(revision, _)| revision);
 		let name = match listing {
 			Listing::Album(_) => "album_tracks",
 			Listing::Playlist(_) => "playlist_tracks",
@@ -78,9 +84,11 @@ impl TidalApi {
 			.observe_cache_access(name, "miss", LISTS.entry_count());
 		let page = LISTS
 			.try_get_with(key, async {
+				let started = Instant::now();
 				let tracks = fetch().await?;
 				Ok(Snapshot {
 					revision,
+					summary: playlist.map(|(_, playlist)| Arc::new((started, playlist.clone()))),
 					tracks: tracks
 						.into_iter()
 						.map(|track| share_cached_arc(&TRACK_CACHE, track.id, track))
@@ -124,8 +132,25 @@ impl TidalApi {
 			modified,
 			count: playlist.number_of_tracks,
 		};
-		self.ordered_tracks(Listing::Playlist(id), Some(revision), fetch)
+		self.ordered_tracks(Listing::Playlist(id), Some((revision, playlist)), fetch)
 			.await
+	}
+
+	pub async fn playlist_for_read(&self, playlist_id: &str) -> Result<Playlist, TidalError> {
+		if let (Some(account), Ok(id)) = (self.user_id(), Uuid::try_parse(playlist_id))
+			&& let Some(page) = LISTS
+				.get(&(
+					account,
+					self.session.country_code_arc(),
+					Listing::Playlist(id),
+				))
+				.await && let Some(summary) = page.summary
+			&& summary.0.elapsed() < PLAYLIST_RECHECK
+			&& summary.1.uuid == playlist_id
+		{
+			return Ok(summary.1.clone());
+		}
+		self.get_playlist(playlist_id).await
 	}
 
 	pub(super) async fn forget_playlist_tracks(&self, playlist_id: &str) {
@@ -157,6 +182,52 @@ mod tests {
 			.expect("unique session")
 			.user_id = Some(user);
 		api
+	}
+
+	#[tokio::test]
+	async fn playlist_headers_are_scoped_expire_and_bypass_the_edit_path() {
+		let server = MockServer::start(|req: MockRequest| async move {
+			if req.method == "PATCH" {
+				return MockResponse::json(200, "{}");
+			}
+			MockResponse::json(404, "{}")
+		})
+		.await;
+		let api = album_api(&server, "US", 877892);
+		let id = Uuid::new_v4();
+		let playlist = Playlist {
+			uuid: id.to_string(),
+			last_updated: Some("2026-12-27T00:00:00Z".into()),
+			..Default::default()
+		};
+		let key = (
+			877892,
+			api.session.country_code_arc(),
+			Listing::Playlist(id),
+		);
+		let put = |when| Snapshot {
+			revision: None,
+			summary: Some(Arc::new((when, playlist.clone()))),
+			tracks: Arc::default(),
+		};
+		LISTS.insert(key.clone(), put(Instant::now())).await;
+		assert!(api.playlist_for_read(&playlist.uuid).await.is_ok());
+		assert!(api.get_playlist(&playlist.uuid).await.is_err());
+		for other in [
+			album_api(&server, "GB", 877892),
+			album_api(&server, "US", 877893),
+		] {
+			assert!(other.playlist_for_read(&playlist.uuid).await.is_err());
+		}
+		LISTS
+			.insert(key.clone(), put(Instant::now() - PLAYLIST_RECHECK))
+			.await;
+		assert!(api.playlist_for_read(&playlist.uuid).await.is_err());
+		LISTS.insert(key.clone(), put(Instant::now())).await;
+		api.update_playlist(&playlist.uuid, Some("Renamed"), None)
+			.await
+			.expect("edit");
+		assert!(!LISTS.contains_key(&key));
 	}
 
 	#[tokio::test]
