@@ -16,11 +16,12 @@ use std::{
 };
 use tokio::sync::watch;
 
-pub(crate) const CHUNK: usize = 6 * 1024;
+pub(crate) const WRITE_BUFFER: usize = 6 * 1024;
+const CHUNK: usize = 8 * 1024;
 const MAX_OVERLAP: Duration = Duration::from_secs(1);
 
 fn body(bytes: Bytes, lease: Option<Arc<Lease>>) -> BoxBody {
-	if bytes.len() <= CHUNK {
+	if bytes.len() <= WRITE_BUFFER {
 		return BoxBody::new(bytes);
 	}
 	let len = bytes.len() as u64;
@@ -244,7 +245,9 @@ where
 		Err(b) => return Ok(ServiceResponse::new(req, head.set_body(b)).map_into_left_body()),
 	};
 	let lease = leader.map(|(lease, sender)| {
-		if head.status() == StatusCode::OK && (bytes.len() > CHUNK || sender.receiver_count() > 1) {
+		if head.status() == StatusCode::OK
+			&& (bytes.len() > WRITE_BUFFER || sender.receiver_count() > 1)
+		{
 			let _ = sender.send(Some(Reply {
 				bytes: bytes.clone(),
 				headers: head.headers().clone(),
@@ -326,7 +329,7 @@ mod tests {
 			let mut offset = 0;
 			while let Some(chunk) = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
 				let chunk = chunk.expect("chunk");
-				assert!(chunk.len() <= CHUNK);
+				assert_eq!(chunk.len(), (payload.len() - offset).min(8 * 1024));
 				assert_eq!(chunk.as_ptr(), payload[offset..].as_ptr());
 				offset += chunk.len();
 			}

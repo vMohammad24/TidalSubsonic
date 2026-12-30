@@ -878,6 +878,44 @@ fn estimate_response_capacity(resp: &SubsonicResponse) -> usize {
 	cap
 }
 
+fn serialize_subsonic_xml_into(
+	response: &mut SubsonicResponse,
+	out: &mut String,
+) -> Result<(), quick_xml::se::SeError> {
+	let (queue, name) = match (&mut response.play_queue, &mut response.play_queue_by_index) {
+		(Some(queue), None) => (queue, "playQueue"),
+		(None, Some(queue)) => (queue, "playQueueByIndex"),
+		_ => return quick_xml::se::to_writer(out, response).map(drop),
+	};
+	let Some(entries) = queue.entry.take_if(|v| !v.is_empty()) else {
+		return quick_xml::se::to_writer(out, response).map(drop);
+	};
+	let start = out.len();
+	let result = quick_xml::se::to_writer(&mut *out, response);
+	let entries = match (&mut response.play_queue, &mut response.play_queue_by_index) {
+		(Some(queue), None) | (None, Some(queue)) => &*queue.entry.insert(entries),
+		_ => return result.map(drop),
+	};
+	result?;
+	const END: &str = "/></subsonic-response>";
+	if let Some(prefix) = out.strip_suffix(END)
+		&& let Some((_, element)) = prefix.rsplit_once('<')
+		&& element.split_once(' ').is_some_and(|(tag, _)| tag == name)
+	{
+		out.truncate(prefix.len());
+		out.push('>');
+		for entry in entries {
+			quick_xml::se::to_writer_with_root(&mut *out, "entry", entry)?;
+		}
+		out.push_str("</");
+		out.push_str(name);
+		out.push_str("></subsonic-response>");
+		return Ok(());
+	}
+	out.truncate(start);
+	quick_xml::se::to_writer(out, response).map(drop)
+}
+
 impl Responder for SubsonicResponder {
 	type Body = BoxBody;
 
@@ -894,7 +932,7 @@ impl Responder for SubsonicResponder {
 			self.0.response.xmlns = Some(Cow::Borrowed("http://subsonic.org/restapi"));
 			let mut xml_buf = String::with_capacity(XML_DECLARATION.len() + estimated_cap);
 			xml_buf.push_str(XML_DECLARATION);
-			return match quick_xml::se::to_writer(&mut xml_buf, &self.0.response) {
+			return match serialize_subsonic_xml_into(&mut self.0.response, &mut xml_buf) {
 				Ok(_) => HttpResponse::Ok()
 					.content_type(ContentType::xml())
 					.body(xml_buf),
@@ -986,6 +1024,50 @@ mod tests {
 		});
 
 		assert_eq!(actual, expected);
+	}
+
+	#[actix_web::test]
+	async fn queue_xml_matches_nested_serialization() -> Result<(), quick_xml::se::SeError> {
+		use crate::api::subsonic::models::{Bookmarks, PlayQueue, Song};
+
+		for indexed in [false, true] {
+			let mut response = SubsonicResponseWrapper::ok().response;
+			response.xmlns = Some(Cow::Borrowed("http://subsonic.org/restapi"));
+			for count in [0, 1, 128] {
+				let queue = PlayQueue {
+					current: (!indexed).then(|| "123".to_owned()),
+					current_index: indexed.then_some(0),
+					position: Some(456),
+					username: "a&b".to_owned(),
+					changed: Cow::Borrowed("1970-01-01T00:00:00Z"),
+					changed_by: r#"client "test" /> <x>"#.to_owned(),
+					changed_schema: (!indexed).then_some(0),
+					entry: Some(vec![
+						Song {
+							title: "é <entry/> & 'test'".to_owned(),
+							isrc: Some(["A&B".to_owned()]),
+							..Song::default()
+						};
+						count
+					]),
+				};
+				if indexed {
+					response.play_queue_by_index = Some(queue);
+				} else {
+					response.play_queue = Some(queue);
+				}
+				for sibling in [false, true] {
+					response.bookmarks = sibling.then(|| Bookmarks {
+						bookmark: Vec::new(),
+					});
+					let expected = quick_xml::se::to_string(&response)?;
+					let mut actual = XML_DECLARATION.to_owned();
+					serialize_subsonic_xml_into(&mut response, &mut actual)?;
+					assert_eq!(&actual[XML_DECLARATION.len()..], expected);
+				}
+			}
+		}
+		Ok(())
 	}
 
 	#[actix_web::test]
