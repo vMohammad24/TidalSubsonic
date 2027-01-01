@@ -62,7 +62,18 @@
             inherit cargoArtifacts;
             pname = "tss";
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-            cargoTestExtraArgs = "-- --skip db::tests";
+            nativeCheckInputs = [pkgs.postgresql_18];
+            preCheck = ''
+              tssTestDb=$(mktemp -d)
+              initdb -D "$tssTestDb/data" --no-sync --username=tss_test --encoding=UTF8 --locale=C --auth-local=trust --auth-host=reject >/dev/null
+              pg_ctl -D "$tssTestDb/data" -l "$tssTestDb/server.log" \
+                -o "-F -k $tssTestDb -c listen_addresses= -c unix_socket_permissions=0700" -w start
+              export DATABASE_URL="postgresql://tss_test@localhost/postgres?host=$tssTestDb"
+            '';
+            postCheck = ''
+              pg_ctl -D "$tssTestDb/data" -m fast -w stop
+              unset DATABASE_URL
+            '';
           });
       in {
         packages = {
