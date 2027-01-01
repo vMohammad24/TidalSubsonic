@@ -81,17 +81,9 @@ mod tests {
 		assert!(parsed.get("error").is_none());
 	}
 
-	#[actix_web::test]
-	async fn test_health_check_endpoint() {
-		dotenvy::dotenv().ok();
-		let Ok(db_url) = std::env::var("DATABASE_URL") else {
-			return;
-		};
-		let Ok(db) = DbManager::new(&db_url).await else {
-			return;
-		};
-
-		let app_data = web::Data::new(db);
+	#[sqlx::test]
+	async fn test_health_check_endpoint(pool: sqlx::PgPool) {
+		let app_data = web::Data::new(DbManager { pool });
 		let resp = health_check(app_data)
 			.await
 			.respond_to(&test::TestRequest::get().uri("/health").to_http_request());

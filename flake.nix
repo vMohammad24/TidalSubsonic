@@ -57,25 +57,34 @@
 
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
-        app = craneLib.buildPackage (commonArgs
+        testArgs =
+          commonArgs
           // {
             inherit cargoArtifacts;
-            pname = "tss";
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-            nativeCheckInputs = [pkgs.postgresql_18];
-            preCheck = ''
-              tssTestDb=$(mktemp -d)
-              initdb -D "$tssTestDb/data" --no-sync --username=tss_test --encoding=UTF8 --locale=C --auth-local=trust --auth-host=reject >/dev/null
-              pg_ctl -D "$tssTestDb/data" -l "$tssTestDb/server.log" \
-                -o "-F -k $tssTestDb -c listen_addresses= -c unix_socket_permissions=0700" -w start
-              export DATABASE_URL="postgresql://tss_test@localhost/postgres?host=$tssTestDb"
-            '';
-            postCheck = ''
-              pg_ctl -D "$tssTestDb/data" -m fast -w stop
-              unset DATABASE_URL
+          };
+
+        app = craneLib.buildPackage (testArgs
+          // {
+            pname = "tss";
+            cargoTestExtraArgs = "--workspace";
+            postPatch = ''
+              find src -name '*.rs' -exec sed -i '/^[[:space:]]*#\[sqlx::test/ a #[ignore = "requires PostgreSQL"]' {} +
             '';
           });
       in {
+        checks = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          postgres = craneLib.cargoTest (testArgs
+            // {
+              cargoTestExtraArgs = "--workspace --all-features";
+              nativeCheckInputs = [pkgs.postgresql_18 pkgs.postgresqlTestHook];
+              postgresqlTestUserOptions = "LOGIN CREATEDB";
+              postgresqlTestSetupPost = ''
+                export DATABASE_URL="postgresql://$PGUSER@localhost/$PGDATABASE?host=$PGHOST"
+              '';
+            });
+        };
+
         packages = {
           default = app;
 
@@ -121,7 +130,8 @@
         pkgs,
         ...
       }:
-        with lib; let
+        with lib;
+        let
           cfg = config.services.tss;
         in {
           options.services.tss = {

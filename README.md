@@ -83,6 +83,8 @@ nix build .#container
 nix develop
 ```
 
+Regular Nix builds run workspace tests that do not need PostgreSQL. On Linux, `nix flake check` runs the full workspace suite with all features against a temporary PostgreSQL instance.
+
 On NixOS, the flake exports `nixosModules.default` with a hardened systemd service:
 
 ```nix
